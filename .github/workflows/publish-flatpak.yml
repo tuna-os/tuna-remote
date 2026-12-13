@@ -28,4 +28,5 @@ jobs:
       archs: '["x86_64"]'
       attach-bundles: true
       app-tarball: tuna-remote
+      flatpak-builder-image: gnome-51
       publish: false

@@ -260,9 +260,17 @@ impl SessionEndpoint {
         use zeroize::Zeroize;
         self.secret_bytes.zeroize();
         let ep = self.endpoint;
-        tokio::spawn(async move {
-            ep.close().await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                ep.close().await;
+            });
+        }
+    }
+
+    pub async fn close_and_zeroize_async(mut self) {
+        use zeroize::Zeroize;
+        self.secret_bytes.zeroize();
+        self.endpoint.close().await;
     }
 }
 

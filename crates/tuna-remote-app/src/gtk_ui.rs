@@ -414,7 +414,11 @@ fn build_helper_page(
 
     let viewer = gtk4::Picture::builder()
         .can_shrink(true)
-        .height_request(280)
+        .width_request(560)
+        .height_request(315)
+        .halign(gtk4::Align::Center)
+        .content_fit(gtk4::ContentFit::Cover)
+        .overflow(gtk4::Overflow::Hidden)
         .tooltip_text("Remote screen viewer")
         .css_classes(["card"])
         .build();
@@ -530,7 +534,7 @@ fn populate_audit_group(list_group: &adw::PreferencesGroup, extra_store: Option<
                 let row = adw::ActionRow::builder()
                     .title(&s.session_id)
                     .subtitle(format!(
-                        "{} signed events • {} • Delete local copy available",
+                        "{} signed events • {}",
                         s.event_count,
                         if s.verified {
                             "Verified Ed25519 + BLAKE3 chain"
@@ -948,7 +952,9 @@ fn run_smoke_walkthrough(
     pump_gtk_events(160);
     capture_window_png(&w.window, &out_dir.join("07-audit-log.png"));
 
-    sharer_ep.close_and_zeroize();
-    helper_ep.close_and_zeroize();
+    rt.block_on(async {
+        sharer_ep.close_and_zeroize_async().await;
+        helper_ep.close_and_zeroize_async().await;
+    });
     app.quit();
 }
