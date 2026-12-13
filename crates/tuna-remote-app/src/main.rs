@@ -36,7 +36,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(feature = "gtk-ui")]
     {
         let code = tuna_remote_app::gtk_ui::run_gtk_app(runtime.handle().clone(), smoke_dir);
-        return std::process::ExitCode::from(code as u8);
+        std::process::ExitCode::from(code as u8)
     }
 
     #[cfg(not(feature = "gtk-ui"))]

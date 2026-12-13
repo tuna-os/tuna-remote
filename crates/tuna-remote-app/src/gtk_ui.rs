@@ -101,9 +101,10 @@ fn build_main_window(
     let toolbar_view = adw::ToolbarView::new();
     toolbar_view.add_top_bar(&header);
 
-    // Non-fine-print plain-language relay consent banner (`docs/security-model.md` §3).
+    // Concise one-line plain-language relay notice (`docs/security-model.md` §3) with full Details dialog.
     let relay_banner = adw::Banner::builder()
-        .title(RELAY_CONSENT_NOTICE)
+        .title("Traffic is E2E encrypted. Direct P2P is tried first; relays see only session metadata.")
+        .button_label("Details")
         .revealed(true)
         .build();
     toolbar_view.add_top_bar(&relay_banner);
@@ -171,6 +172,15 @@ fn build_main_window(
 
     window.present();
 
+    let win_for_banner = window.clone();
+    relay_banner.connect_button_clicked(move |_| {
+        let dialog =
+            adw::AlertDialog::new(Some("Relay & Privacy Notice"), Some(RELAY_CONSENT_NOTICE));
+        dialog.add_response("ok", "Close");
+        dialog.set_default_response(Some("ok"));
+        dialog.present(Some(&win_for_banner));
+    });
+
     let widgets = Rc::new(AppWidgets {
         window: window.clone(),
         stack,
@@ -216,11 +226,15 @@ fn build_sharer_page(
     gtk4::Button,
     gtk4::Label,
 ) {
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .build();
     let clamp = adw::Clamp::builder().maximum_size(560).build();
     let vbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(12)
-        .margin_top(24)
+        .margin_top(18)
         .margin_bottom(24)
         .margin_start(18)
         .margin_end(18)
@@ -230,6 +244,8 @@ fn build_sharer_page(
         .icon_name("preferences-desktop-remote-desktop-symbolic")
         .title("Share Your Screen")
         .description("Enter the 8-character code your helper gives you. Nothing is shared until you approve in the system dialog.")
+        .css_classes(["compact"])
+        .vexpand(false)
         .build();
     vbox.append(&intro);
 
@@ -246,6 +262,7 @@ fn build_sharer_page(
         .wrap(true)
         .halign(gtk4::Align::Start)
         .css_classes(["heading"])
+        .visible(false)
         .build();
     vbox.append(&status_label);
 
@@ -254,6 +271,7 @@ fn build_sharer_page(
         .selectable(true)
         .halign(gtk4::Align::Start)
         .css_classes(["monospace", "caption"])
+        .visible(false)
         .build();
     vbox.append(&identity_label);
 
@@ -261,6 +279,7 @@ fn build_sharer_page(
         .wrap(true)
         .halign(gtk4::Align::Start)
         .css_classes(["caption"])
+        .visible(false)
         .build();
     vbox.append(&chat_label);
 
@@ -303,14 +322,17 @@ fn build_sharer_page(
         match m.validate_code_input(&raw) {
             Some(_) => {
                 status_c.set_text(&format!("{VIEW_CONSENT_TITLE} — {VIEW_CONSENT_BODY}"));
+                status_c.set_visible(true);
                 m.on_peer_connected("sr-PENDING", &[0xA1; 32], None);
                 if let Some(line) = &m.identity_line {
                     id_c.set_text(line);
+                    id_c.set_visible(true);
                 }
                 revoke_c.set_visible(true);
             }
             None => {
                 status_c.set_text(m.code_error.as_deref().unwrap_or("that code did not work"));
+                status_c.set_visible(true);
             }
         }
     });
@@ -321,12 +343,14 @@ fn build_sharer_page(
         let mut m = m_revoke.borrow_mut();
         m.on_revoke_result(Ok(()));
         status_r.set_text("Session ended and portal access revoked.");
+        status_r.set_visible(true);
         btn.set_visible(false);
     });
 
     clamp.set_child(Some(&vbox));
+    scroll.set_child(Some(&clamp));
     (
-        clamp.upcast(),
+        scroll.upcast(),
         code_entry,
         status_label,
         identity_label,
@@ -349,14 +373,18 @@ fn build_helper_page(
     gtk4::Button,
     gtk4::Label,
 ) {
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .build();
     let clamp = adw::Clamp::builder().maximum_size(680).build();
     let vbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(12)
         .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(16)
-        .margin_end(16)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
         .build();
 
     let code_label = gtk4::Label::builder()
@@ -395,6 +423,7 @@ fn build_helper_page(
         .wrap(true)
         .halign(gtk4::Align::Start)
         .css_classes(["caption"])
+        .visible(false)
         .build();
 
     let action_row = gtk4::Box::builder()
@@ -445,8 +474,9 @@ fn build_helper_page(
     vbox.append(&action_row);
 
     clamp.set_child(Some(&vbox));
+    scroll.set_child(Some(&clamp));
     (
-        clamp.upcast(),
+        scroll.upcast(),
         code_label,
         countdown_label,
         sid_label,
@@ -459,6 +489,10 @@ fn build_helper_page(
 }
 
 fn build_audit_page() -> (gtk4::Widget, adw::PreferencesGroup) {
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .build();
     let clamp = adw::Clamp::builder().maximum_size(640).build();
     let vbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
@@ -485,7 +519,8 @@ fn build_audit_page() -> (gtk4::Widget, adw::PreferencesGroup) {
 
     vbox.append(&list_group);
     clamp.set_child(Some(&vbox));
-    (clamp.upcast(), list_group)
+    scroll.set_child(Some(&clamp));
+    (scroll.upcast(), list_group)
 }
 
 fn populate_audit_group(list_group: &adw::PreferencesGroup, extra_store: Option<&LocalAuditStore>) {
@@ -695,26 +730,33 @@ fn run_smoke_walkthrough(
     let hid = helper_sess.log_builder.author_public_bytes();
     let hx = helper_sess.chat_cipher.own_public_bytes();
 
-    let (sharer_chan, helper_proof, helper_chan, sharer_proof) = rt.block_on(async {
+    let (helper_ep, sharer_chan, helper_proof, helper_chan, sharer_proof) = rt.block_on(async {
         let accept = tokio::spawn(async move {
-            helper_ep
-                .accept_and_authenticate(&sid_clone, &skey_clone, hid, hx, Duration::from_secs(5))
+            let res = helper_ep
+                .accept_and_authenticate(&sid_clone, &skey_clone, hid, hx, Duration::from_secs(10))
                 .await
-                .unwrap()
+                .unwrap();
+            (helper_ep, res)
         });
-        let (sc, hp, _) = sharer_ep
-            .connect_and_authenticate(
+        let (sc, hp, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            sharer_ep.connect_and_authenticate(
                 helper_addr,
                 &sharer_sess.session_id,
                 sharer_sess.session_key(),
                 sharer_sess.log_builder.author_public_bytes(),
                 sharer_sess.chat_cipher.own_public_bytes(),
                 resolved.helper_endpoint,
-            )
+            ),
+        )
+        .await
+        .expect("timed out connecting sharer endpoint")
+        .unwrap();
+        let (hep, (hc, sp, _)) = tokio::time::timeout(Duration::from_secs(10), accept)
             .await
+            .expect("timed out awaiting helper accept")
             .unwrap();
-        let (hc, sp, _) = accept.await.unwrap();
-        (sc, hp, hc, sp)
+        (hep, sc, hp, hc, sp)
     });
 
     sharer_sess
@@ -750,8 +792,10 @@ fn run_smoke_walkthrough(
         );
         w.sharer_identity_label
             .set_text(sm.identity_line.as_deref().unwrap_or_default());
+        w.sharer_identity_label.set_visible(true);
         w.sharer_status_label
             .set_text("Connected — verify session ID with your helper before sharing.");
+        w.sharer_status_label.set_visible(true);
         w.sharer_revoke_btn.set_visible(true);
     }
     let view_dialog = adw::AlertDialog::new(Some(VIEW_CONSENT_TITLE), Some(VIEW_CONSENT_BODY));
@@ -768,35 +812,39 @@ fn run_smoke_walkthrough(
     rt.block_on(sharer_sess.grant_view_consent(None)).unwrap();
     helper_sess.state_machine.grant_view().unwrap();
     rt.block_on(async {
-        let mut tx = sharer_sess
-            .channel
-            .as_ref()
-            .unwrap()
-            .open_media_sender()
-            .await
-            .unwrap();
-        let pkt = VideoFramePacket {
-            seq: 1,
-            pts_us: 16_666,
-            width: 640,
-            height: 360,
-            keyframe: true,
-            h264_au: vec![0, 0, 0, 1, 0x65],
-        };
-        AuthenticatedChannel::send_video_packet(&mut tx, &pkt)
-            .await
-            .unwrap();
-        let _ = tx.finish();
-        let mut rx = helper_sess
-            .channel
-            .as_ref()
-            .unwrap()
-            .accept_media_receiver()
-            .await
-            .unwrap();
-        let _got = AuthenticatedChannel::recv_video_packet(&mut rx)
-            .await
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut tx = sharer_sess
+                .channel
+                .as_ref()
+                .unwrap()
+                .open_media_sender()
+                .await
+                .unwrap();
+            let pkt = VideoFramePacket {
+                seq: 1,
+                pts_us: 16_666,
+                width: 640,
+                height: 360,
+                keyframe: true,
+                h264_au: vec![0, 0, 0, 1, 0x65],
+            };
+            AuthenticatedChannel::send_video_packet(&mut tx, &pkt)
+                .await
+                .unwrap();
+            let _ = tx.finish();
+            let mut rx = helper_sess
+                .channel
+                .as_ref()
+                .unwrap()
+                .accept_media_receiver()
+                .await
+                .unwrap();
+            let _got = AuthenticatedChannel::recv_video_packet(&mut rx)
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("timed out exchanging media frame over QUIC");
     });
 
     // Encrypted HPKE chat exchange
@@ -825,6 +873,7 @@ fn run_smoke_walkthrough(
         w.helper_request_ctrl_btn.set_sensitive(true);
         w.helper_chat_label
             .set_text(&format!("Encrypted Chat: {decrypted}"));
+        w.helper_chat_label.set_visible(true);
     }
     pump_gtk_events(160);
     capture_window_png(&w.window, &out_dir.join("04-helper-viewing.png"));
@@ -833,6 +882,7 @@ fn run_smoke_walkthrough(
     w.stack.set_visible_child_name("sharer");
     w.sharer_chat_label
         .set_text(&format!("Encrypted Chat (Helper): {decrypted}"));
+    w.sharer_chat_label.set_visible(true);
     let ctrl_dialog =
         adw::AlertDialog::new(Some(CONTROL_CONSENT_TITLE), Some(CONTROL_CONSENT_BODY));
     ctrl_dialog.add_response("deny", "Keep View-Only");
@@ -899,5 +949,6 @@ fn run_smoke_walkthrough(
     capture_window_png(&w.window, &out_dir.join("07-audit-log.png"));
 
     sharer_ep.close_and_zeroize();
+    helper_ep.close_and_zeroize();
     app.quit();
 }

@@ -134,11 +134,15 @@ jobs:
               >/tmp/ffmpeg.log 2>&1 &
             FF_PID=$!
             sleep 0.5
-            dbus-run-session -- flatpak run --filesystem="$PWD" \
+            set +e
+            timeout --foreground 90 dbus-run-session -- flatpak run --filesystem="$PWD" \
               "$APP" --smoke-dir "$PWD/screenshots"
+            APP_RC=$?
+            set -e
             sleep 0.5
             kill -INT "$FF_PID" || true
             wait "$FF_PID" || true
+            exit "$APP_RC"
           '
           # Also encode a lightweight looping GIF preview for README embedding
           ffmpeg -y -i screenshots/tuna-remote-demo.mp4 \
