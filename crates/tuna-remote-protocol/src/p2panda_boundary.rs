@@ -11,9 +11,11 @@ use p2panda_auth::group::{GroupAction, GroupCrdt, GroupCrdtState, GroupMember};
 use p2panda_auth::{Access, AccessLevel, GroupsOperation};
 use p2panda_core::{Hash, Topic, VerifyingKey};
 use p2panda_discovery::psi_hash::{Config as PsiConfig, PsiHashDiscoveryProtocol, PsiHashMessage};
+use p2panda_encryption::crypto::hpke::{hpke_open, hpke_seal, HpkeCiphertext};
+use p2panda_encryption::crypto::x25519::{
+    PublicKey as X25519PublicKey, SecretKey as X25519SecretKey,
+};
 use p2panda_encryption::Rng;
-use p2panda_encryption::crypto::hpke::{HpkeCiphertext, hpke_open, hpke_seal};
-use p2panda_encryption::crypto::x25519::{PublicKey as X25519PublicKey, SecretKey as X25519SecretKey};
 use p2panda_net::NetworkId;
 use p2panda_store::address_book::NodeInfo;
 use p2panda_store::topics::TopicStore;
@@ -76,11 +78,14 @@ pub struct SessionAuthGroup {
 impl SessionAuthGroup {
     /// Open the two-member session group after `session_key` proof succeeds:
     /// sharer has `Manage` (Owner) and helper initially has `Read` (ViewOnly).
-    pub fn open(sharer_identity: &[u8; 32], helper_identity: &[u8; 32]) -> Result<Self, BoundaryError> {
-        let sharer = VerifyingKey::from_bytes(sharer_identity)
-            .map_err(|_| BoundaryError::InvalidKey)?;
-        let helper = VerifyingKey::from_bytes(helper_identity)
-            .map_err(|_| BoundaryError::InvalidKey)?;
+    pub fn open(
+        sharer_identity: &[u8; 32],
+        helper_identity: &[u8; 32],
+    ) -> Result<Self, BoundaryError> {
+        let sharer =
+            VerifyingKey::from_bytes(sharer_identity).map_err(|_| BoundaryError::InvalidKey)?;
+        let helper =
+            VerifyingKey::from_bytes(helper_identity).map_err(|_| BoundaryError::InvalidKey)?;
 
         let mut state = TunaGroupCrdt::init();
         let create_action = GroupAction::Create {
@@ -166,7 +171,10 @@ impl SessionAuthGroup {
         )
     }
 
-    fn apply_sharer_action(&mut self, action: GroupAction<VerifyingKey, ()>) -> Result<(), BoundaryError> {
+    fn apply_sharer_action(
+        &mut self,
+        action: GroupAction<VerifyingKey, ()>,
+    ) -> Result<(), BoundaryError> {
         let state = self
             .state
             .take()
@@ -322,8 +330,8 @@ impl ConfidentialTopic {
         remote_identity: &[u8; 32],
         live_mode: bool,
     ) -> Result<([u8; 32], [u8; 32], bool), BoundaryError> {
-        let remote = VerifyingKey::from_bytes(remote_identity)
-            .map_err(|_| BoundaryError::InvalidKey)?;
+        let remote =
+            VerifyingKey::from_bytes(remote_identity).map_err(|_| BoundaryError::InvalidKey)?;
         let cfg = SyncSessionConfig {
             topic: self.0,
             remote,
@@ -441,7 +449,9 @@ mod tests {
 
         // Outsider / relay cannot decrypt
         let outsider = ChatGroupCipher::generate().unwrap();
-        assert!(outsider.decrypt_chat("sr-CHAT001", &author, 0, &blob).is_err());
+        assert!(outsider
+            .decrypt_chat("sr-CHAT001", &author, 0, &blob)
+            .is_err());
 
         // Swapping seq or session_id in envelope fails AAD check
         assert!(bob.decrypt_chat("sr-CHAT001", &author, 1, &blob).is_err());
@@ -466,5 +476,25 @@ mod tests {
         assert_eq!(t, topic_bytes);
         assert_eq!(r, sk.public_bytes());
         assert!(live);
+
+        // Network ID + salted PSI intersection check
+        assert_ne!(ConfidentialTopic::network_id(), [0u8; 32]);
+        let mut local = HashSet::new();
+        local.insert(topic_bytes);
+        let secret_other = [0x88; 32];
+        local.insert(secret_other);
+        let s1 = [0x11; 32];
+        let s2 = [0x22; 32];
+        let mut peer_salted = HashSet::new();
+        peer_salted.insert(psi_salt_topic(&topic_bytes, &s1, &s2));
+        let mut matched = HashSet::new();
+        for t in &local {
+            let tok = psi_salt_topic(t, &s1, &s2);
+            if peer_salted.contains(&tok) {
+                matched.insert(*t);
+            }
+        }
+        assert!(matched.contains(&topic_bytes));
+        assert!(!matched.contains(&secret_other));
     }
 }

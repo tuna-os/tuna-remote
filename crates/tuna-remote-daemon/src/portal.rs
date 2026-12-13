@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
 use ashpd::desktop::notification::{Notification, NotificationProxy};
@@ -150,7 +150,8 @@ fn classify_ashpd_error(err: ashpd::Error) -> PortalError {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("locked") || lower.contains("screensaver") {
         PortalError::ScreenLocked
-    } else if lower.contains("cancelled") || lower.contains("denied") || lower.contains("rejected") {
+    } else if lower.contains("cancelled") || lower.contains("denied") || lower.contains("rejected")
+    {
         PortalError::UserDenied
     } else {
         PortalError::Failed(msg)

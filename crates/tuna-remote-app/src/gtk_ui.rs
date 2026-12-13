@@ -17,21 +17,21 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use tuna_remote_daemon::audit::{DEFAULT_RETENTION_DAYS, LocalAuditStore};
+use tuna_remote_daemon::audit::{LocalAuditStore, DEFAULT_RETENTION_DAYS};
 use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
 use tuna_remote_daemon::portal::MockPortalBackend;
-use tuna_remote_daemon::session::{DaemonSession, now_unix_ms};
+use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
 use tuna_remote_protocol::{
-    Argon2Params, ControlMessage, InputEvent, InvitationPayload, LogComparison, PairingCode,
-    RELAY_CONSENT_NOTICE, SessionState, V1_LIMITS_NOTICE, VideoFramePacket, compare_peer_logs,
-    generate_session_id,
+    compare_peer_logs, generate_session_id, Argon2Params, ControlMessage, InputEvent,
+    InvitationPayload, LogComparison, PairingCode, SessionState, VideoFramePacket,
+    RELAY_CONSENT_NOTICE, V1_LIMITS_NOTICE,
 };
 
 use crate::controller::{
-    CONTROL_CONSENT_BODY, CONTROL_CONSENT_TITLE, HelperUiModel, SharerUiModel, VIEW_CONSENT_BODY,
-    VIEW_CONSENT_TITLE, format_countdown,
+    format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY, CONTROL_CONSENT_TITLE,
+    VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
 
 pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i32 {
@@ -102,9 +102,21 @@ fn build_main_window(
     root_box.append(&relay_banner);
 
     // --- Tab 1: Get Help (Sharer Flow, #8) ---
-    let (sharer_page, sharer_code_entry, sharer_status_label, sharer_identity_label, sharer_connect_btn, sharer_revoke_btn, sharer_chat_label) =
-        build_sharer_page(sharer_model.clone());
-    stack.add_titled_with_icon(&sharer_page, Some("sharer"), "Get Help", "computer-symbolic");
+    let (
+        sharer_page,
+        sharer_code_entry,
+        sharer_status_label,
+        sharer_identity_label,
+        sharer_connect_btn,
+        sharer_revoke_btn,
+        sharer_chat_label,
+    ) = build_sharer_page(sharer_model.clone());
+    stack.add_titled_with_icon(
+        &sharer_page,
+        Some("sharer"),
+        "Get Help",
+        "computer-symbolic",
+    );
 
     // --- Tab 2: Give Help (Helper Flow, #7) ---
     let (
@@ -586,7 +598,10 @@ fn capture_window_png(window: &adw::ApplicationWindow, path: &Path) {
             }
         }
         if std::time::Instant::now() >= deadline {
-            panic!("timed out waiting for GTK4 window frame for {}", path.display());
+            panic!(
+                "timed out waiting for GTK4 window frame for {}",
+                path.display()
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -745,7 +760,13 @@ fn run_smoke_walkthrough(
     rt.block_on(sharer_sess.grant_view_consent(None)).unwrap();
     helper_sess.state_machine.grant_view().unwrap();
     rt.block_on(async {
-        let mut tx = sharer_sess.channel.as_ref().unwrap().open_media_sender().await.unwrap();
+        let mut tx = sharer_sess
+            .channel
+            .as_ref()
+            .unwrap()
+            .open_media_sender()
+            .await
+            .unwrap();
         let pkt = VideoFramePacket {
             seq: 1,
             pts_us: 16_666,
@@ -754,10 +775,20 @@ fn run_smoke_walkthrough(
             keyframe: true,
             h264_au: vec![0, 0, 0, 1, 0x65],
         };
-        AuthenticatedChannel::send_video_packet(&mut tx, &pkt).await.unwrap();
+        AuthenticatedChannel::send_video_packet(&mut tx, &pkt)
+            .await
+            .unwrap();
         let _ = tx.finish();
-        let mut rx = helper_sess.channel.as_ref().unwrap().accept_media_receiver().await.unwrap();
-        let _got = AuthenticatedChannel::recv_video_packet(&mut rx).await.unwrap();
+        let mut rx = helper_sess
+            .channel
+            .as_ref()
+            .unwrap()
+            .accept_media_receiver()
+            .await
+            .unwrap();
+        let _got = AuthenticatedChannel::recv_video_packet(&mut rx)
+            .await
+            .unwrap();
     });
 
     // Encrypted HPKE chat exchange

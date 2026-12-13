@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use rand::RngCore;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -395,7 +395,8 @@ pub fn decrypt_invitation(
     {
         return Err(PairingError::MalformedInvitation);
     }
-    if now_ms > invitation.expires_at || now_ms.saturating_add(MAX_CLOCK_SKEW_MS) < invitation.issued_at
+    if now_ms > invitation.expires_at
+        || now_ms.saturating_add(MAX_CLOCK_SKEW_MS) < invitation.issued_at
     {
         return Err(PairingError::Expired);
     }
@@ -635,5 +636,39 @@ mod tests {
             limiter.check_allowed(&topic),
             Err(PairingError::AttemptLimitExceeded)
         );
+        assert_eq!(limiter.failure_count(&topic), 5);
+    }
+
+    #[test]
+    fn code_generation_benchmark_and_blob_malformed_checks() {
+        let generated = PairingCode::generate();
+        assert_eq!(generated.as_str().len(), PAIRING_CODE_LEN);
+        assert_eq!(
+            PairingCode::parse(&generated.formatted()).unwrap(),
+            generated
+        );
+
+        let sid = generate_session_id();
+        assert!(sid.starts_with("sr-"));
+
+        // Fast KDF benchmark smoke
+        assert!(benchmark_argon2id(Argon2Params::TEST_FAST).is_ok());
+        assert_eq!(Argon2Params::default(), Argon2Params::DEFAULT_MVP);
+
+        // Reject unsupported invitation version
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let keys = derive_pairing_keys(&code, Argon2Params::TEST_FAST).unwrap();
+        let mut inv = InvitationPayload::new(sid, [1; 32], [2; 32], [3; 32], 1_700_000_000_000);
+        inv.version = 99;
+        let blob = encrypt_invitation(&keys, &inv).unwrap();
+        assert_eq!(
+            decrypt_invitation(&keys, &blob, 1_700_000_001_000, None),
+            Err(PairingError::UnsupportedVersion(99))
+        );
+
+        let mut tracker = UsedInvitationTracker::new();
+        assert!(!tracker.is_topic_used(&keys.topic));
+        tracker.mark_used(&keys.topic, "sr-1").unwrap();
+        assert!(tracker.is_topic_used(&keys.topic));
     }
 }

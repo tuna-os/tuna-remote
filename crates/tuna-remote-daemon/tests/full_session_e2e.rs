@@ -11,11 +11,11 @@ use tuna_remote_daemon::audit::LocalAuditStore;
 use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
 use tuna_remote_daemon::media::validate_untrusted_video_packet;
 use tuna_remote_daemon::portal::{MockPortalBackend, PortalBackend, PortalError};
-use tuna_remote_daemon::session::{DaemonSession, SessionError, now_unix_ms};
+use tuna_remote_daemon::session::{now_unix_ms, DaemonSession, SessionError};
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
 use tuna_remote_protocol::{
-    Argon2Params, ControlMessage, InputEvent, InvitationPayload, LogComparison, SessionState,
-    USER_FACING_CODE_ERROR, VideoFramePacket, compare_peer_logs,
+    compare_peer_logs, Argon2Params, ControlMessage, InputEvent, InvitationPayload, LogComparison,
+    SessionState, VideoFramePacket, USER_FACING_CODE_ERROR,
 };
 
 #[tokio::test]
@@ -142,8 +142,17 @@ async fn full_attended_two_daemon_session_with_three_point_consent_and_revoke() 
         })
         .await
         .unwrap();
-    let msg = helper_sess.channel.as_mut().unwrap().recv_control().await.unwrap();
-    assert!(matches!(msg, ControlMessage::ViewConsent { granted: true, .. }));
+    let msg = helper_sess
+        .channel
+        .as_mut()
+        .unwrap()
+        .recv_control()
+        .await
+        .unwrap();
+    assert!(matches!(
+        msg,
+        ControlMessage::ViewConsent { granted: true, .. }
+    ));
 
     sharer_sess.grant_view_consent(None).await.unwrap();
     helper_sess.state_machine.grant_view().unwrap();
@@ -233,7 +242,13 @@ async fn full_attended_two_daemon_session_with_three_point_consent_and_revoke() 
         .send_control(&ControlMessage::AuditSyncRequest)
         .await
         .unwrap();
-    let _req = helper_sess.channel.as_mut().unwrap().recv_control().await.unwrap();
+    let _req = helper_sess
+        .channel
+        .as_mut()
+        .unwrap()
+        .recv_control()
+        .await
+        .unwrap();
     helper_sess
         .channel
         .as_mut()
@@ -243,7 +258,9 @@ async fn full_attended_two_daemon_session_with_three_point_consent_and_revoke() 
         })
         .await
         .unwrap();
-    let ControlMessage::AuditSyncBatch { events: synced_batch } = sharer_sess
+    let ControlMessage::AuditSyncBatch {
+        events: synced_batch,
+    } = sharer_sess
         .channel
         .as_mut()
         .unwrap()
@@ -268,9 +285,9 @@ async fn full_attended_two_daemon_session_with_three_point_consent_and_revoke() 
     // Verify full chain integrity on both sides
     let sharer_events = sharer_store.load_verified(&sharer_sess.session_id).unwrap();
     let helper_events = helper_store.load_verified(&helper_sess.session_id).unwrap();
-    assert!(sharer_events.iter().any(|e| {
-        e.event_type == tuna_remote_protocol::SessionEventType::SessionRevoked
-    }));
+    assert!(sharer_events
+        .iter()
+        .any(|e| { e.event_type == tuna_remote_protocol::SessionEventType::SessionRevoked }));
     assert!(matches!(
         compare_peer_logs(&sharer_sess.session_id, &sharer_events, &helper_events).unwrap(),
         LogComparison::PeerBehind { .. }
@@ -339,11 +356,14 @@ async fn locked_screen_fails_loudly_and_never_opens_session() {
         .unwrap();
 
     let err = sess.grant_view_consent(None).await.unwrap_err();
-    assert!(matches!(err, SessionError::Portal(PortalError::ScreenLocked)));
+    assert!(matches!(
+        err,
+        SessionError::Portal(PortalError::ScreenLocked)
+    ));
     assert_eq!(sess.state_machine.state(), SessionState::Connected);
 
     let events = store.load_verified("sr-LOCKED01").unwrap();
-    assert!(events.iter().any(|e| {
-        e.event_type == tuna_remote_protocol::SessionEventType::ConsentViewDenied
-    }));
+    assert!(events
+        .iter()
+        .any(|e| { e.event_type == tuna_remote_protocol::SessionEventType::ConsentViewDenied }));
 }

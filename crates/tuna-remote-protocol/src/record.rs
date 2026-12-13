@@ -255,7 +255,9 @@ pub fn encode_canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, RecordV
     Ok(out)
 }
 
-fn canonicalize_cbor_value(val: ciborium::value::Value) -> Result<ciborium::value::Value, RecordVerifyError> {
+fn canonicalize_cbor_value(
+    val: ciborium::value::Value,
+) -> Result<ciborium::value::Value, RecordVerifyError> {
     use ciborium::value::Value;
     match val {
         Value::Array(items) => {
@@ -278,7 +280,10 @@ fn canonicalize_cbor_value(val: ciborium::value::Value) -> Result<ciborium::valu
             // RFC 8949 deterministic CBOR ordering: length first, then lexicographical bytes.
             encoded_entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
             Ok(Value::Map(
-                encoded_entries.into_iter().map(|(_, k, v)| (k, v)).collect(),
+                encoded_entries
+                    .into_iter()
+                    .map(|(_, k, v)| (k, v))
+                    .collect(),
             ))
         }
         Value::Tag(tag, inner) => Ok(Value::Tag(tag, Box::new(canonicalize_cbor_value(*inner)?))),
@@ -435,8 +440,8 @@ pub fn verify_single_event(event: &SessionEvent) -> Result<(), RecordVerifyError
         }
     }
 
-    let vk = VerifyingKey::from_bytes(&event.author)
-        .map_err(|_| RecordVerifyError::InvalidAuthorKey)?;
+    let vk =
+        VerifyingKey::from_bytes(&event.author).map_err(|_| RecordVerifyError::InvalidAuthorKey)?;
     let sig_bytes: [u8; 64] = event
         .sig
         .as_slice()
@@ -503,9 +508,20 @@ pub fn verify_event_chain(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogComparison {
     InSync,
-    LocalBehind { author: [u8; 32], local_count: usize, peer_count: usize },
-    PeerBehind { author: [u8; 32], local_count: usize, peer_count: usize },
-    Diverged { author: [u8; 32], seq: u64 },
+    LocalBehind {
+        author: [u8; 32],
+        local_count: usize,
+        peer_count: usize,
+    },
+    PeerBehind {
+        author: [u8; 32],
+        local_count: usize,
+        peer_count: usize,
+    },
+    Diverged {
+        author: [u8; 32],
+        seq: u64,
+    },
 }
 
 pub fn compare_peer_logs(
@@ -668,7 +684,10 @@ mod tests {
         events.swap(0, 2);
         assert!(matches!(
             verify_event_chain(&sid, &events),
-            Err(RecordVerifyError::SequenceMismatch { expected: 0, got: 1 })
+            Err(RecordVerifyError::SequenceMismatch {
+                expected: 0,
+                got: 1
+            })
         ));
     }
 
@@ -685,7 +704,10 @@ mod tests {
         events2.remove(1); // Delete sharer seq 0
         assert!(matches!(
             verify_event_chain(&sid2, &events2),
-            Err(RecordVerifyError::SequenceMismatch { expected: 0, got: 1 })
+            Err(RecordVerifyError::SequenceMismatch {
+                expected: 0,
+                got: 1
+            })
         ));
     }
 
@@ -696,6 +718,82 @@ mod tests {
         assert!(matches!(
             compare_peer_logs(&sid, &truncated, &events).unwrap(),
             LogComparison::LocalBehind { .. }
+        ));
+        assert!(matches!(
+            compare_peer_logs(&sid, &events, &truncated).unwrap(),
+            LogComparison::PeerBehind { .. }
+        ));
+        assert!(matches!(
+            compare_peer_logs(&sid, &events, &events).unwrap(),
+            LogComparison::InSync
+        ));
+    }
+
+    #[test]
+    fn verifier_catches_session_mismatch_broken_chain_and_restore_tokens() {
+        let (sid, mut events) = sample_log();
+
+        // Session ID mismatch
+        assert!(matches!(
+            verify_event_chain("sr-DIFFERENT", &events),
+            Err(RecordVerifyError::SessionIdMismatch { .. })
+        ));
+
+        // Type/payload mismatch
+        events[0].event_type = SessionEventType::SessionRevoked;
+        assert!(matches!(
+            verify_event_chain(&sid, &events),
+            Err(RecordVerifyError::TypePayloadMismatch { .. })
+        ));
+
+        // Restore token prohibition
+        let mut builder = SessionLogBuilder::new(sid.clone(), SessionIdentityKey::generate());
+        let bad_ev = builder
+            .append(
+                1000,
+                SessionEventPayload::ConsentViewGranted {
+                    session_id: sid.clone(),
+                    portal_session: "restore_token=secret".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            verify_single_event(&bad_ev),
+            Err(RecordVerifyError::RestoreTokenProhibited)
+        ));
+
+        // Broken prev hash chain (valid signature over wrong prev)
+        let k = SessionIdentityKey::generate();
+        let mut b2 = SessionLogBuilder::new(
+            sid.clone(),
+            SessionIdentityKey::from_bytes(k.sign(b"x")[..32].try_into().unwrap()),
+        );
+        let e0 = b2
+            .append(
+                10,
+                SessionEventPayload::ControlRequested {
+                    session_id: sid.clone(),
+                },
+            )
+            .unwrap();
+        let mut e1 = SessionEvent {
+            seq: 1,
+            author: b2.author_public_bytes(),
+            session_id: sid.clone(),
+            ts: 20,
+            event_type: SessionEventType::ControlDenied,
+            payload: SessionEventPayload::ControlDenied {
+                session_id: sid.clone(),
+            },
+            prev: Some([0xFF; 32]),
+            sig: Vec::new(),
+        };
+        let unsigned = e1.canonical_unsigned_bytes().unwrap();
+        let signer = SessionIdentityKey::from_bytes(k.sign(b"x")[..32].try_into().unwrap());
+        e1.sig = signer.sign(&unsigned).to_vec();
+        assert!(matches!(
+            verify_event_chain(&sid, &[e0, e1]),
+            Err(RecordVerifyError::BrokenHashChain { seq: 1 })
         ));
     }
 }

@@ -25,7 +25,10 @@ pub enum SessionState {
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StateError {
     #[error("invalid state transition from {from:?} to {to:?}")]
-    InvalidTransition { from: SessionState, to: SessionState },
+    InvalidTransition {
+        from: SessionState,
+        to: SessionState,
+    },
 
     #[error("remote input rejected in state {0:?} (CONTROLLING required)")]
     InputNotAllowed(SessionState),
@@ -57,7 +60,10 @@ impl SessionStateMachine {
 
     /// True when screen viewing is active (`VIEWING` or `CONTROLLING`).
     pub fn allows_media(&self) -> bool {
-        matches!(self.state, SessionState::Viewing | SessionState::Controlling)
+        matches!(
+            self.state,
+            SessionState::Viewing | SessionState::Controlling
+        )
     }
 
     pub fn mark_discovered(&mut self) -> Result<(), StateError> {
@@ -97,7 +103,11 @@ impl SessionStateMachine {
         self.state
     }
 
-    fn transition(&mut self, expected_from: SessionState, to: SessionState) -> Result<(), StateError> {
+    fn transition(
+        &mut self,
+        expected_from: SessionState,
+        to: SessionState,
+    ) -> Result<(), StateError> {
         if self.state == expected_from {
             self.state = to;
             Ok(())
@@ -187,26 +197,20 @@ mod tests {
         assert!(allowed.is_control_allowed());
 
         // Disabling any single point blocks control
-        assert!(
-            !ConsentTriad {
-                portal_control_active: false,
-                ..allowed
-            }
-            .is_control_allowed()
-        );
-        assert!(
-            !ConsentTriad {
-                group_control_granted: false,
-                ..allowed
-            }
-            .is_control_allowed()
-        );
-        assert!(
-            !ConsentTriad {
-                daemon_state: SessionState::Viewing,
-                ..allowed
-            }
-            .is_control_allowed()
-        );
+        assert!(!ConsentTriad {
+            portal_control_active: false,
+            ..allowed
+        }
+        .is_control_allowed());
+        assert!(!ConsentTriad {
+            group_control_granted: false,
+            ..allowed
+        }
+        .is_control_allowed());
+        assert!(!ConsentTriad {
+            daemon_state: SessionState::Viewing,
+            ..allowed
+        }
+        .is_control_allowed());
     }
 }

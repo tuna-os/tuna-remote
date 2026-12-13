@@ -4,19 +4,19 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rand::RngCore;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use thiserror::Error;
 use tracing::{info, warn};
 use tuna_remote_protocol::p2panda_boundary::{ChatGroupCipher, SessionAuthGroup};
 use tuna_remote_protocol::{
-    ConsentTriad, ControlReleaseReason, InputEvent, MediaMode, PairingCode, SessionEndReason,
-    SessionEvent, SessionEventPayload, SessionIdentityKey, SessionLogBuilder, SessionState,
-    SessionStateMachine, generate_session_id,
+    generate_session_id, ConsentTriad, ControlReleaseReason, InputEvent, MediaMode, PairingCode,
+    SessionEndReason, SessionEvent, SessionEventPayload, SessionIdentityKey, SessionLogBuilder,
+    SessionState, SessionStateMachine,
 };
 use zeroize::Zeroize;
 
-use crate::audit::{AuditError, LocalAuditStore, decrypt_chat_event, encrypt_chat_payload};
+use crate::audit::{decrypt_chat_event, encrypt_chat_payload, AuditError, LocalAuditStore};
 use crate::portal::{PortalBackend, PortalError, PortalGrant};
 use crate::transport::AuthenticatedChannel;
 
@@ -293,7 +293,10 @@ impl<P: PortalBackend> DaemonSession<P> {
     }
 
     /// Release control back to view-only without ending the session (`control.released`).
-    pub async fn release_control(&mut self, reason: ControlReleaseReason) -> Result<(), SessionError> {
+    pub async fn release_control(
+        &mut self,
+        reason: ControlReleaseReason,
+    ) -> Result<(), SessionError> {
         self.state_machine.release_control()?;
         if let Some(group) = self.auth_group.as_mut() {
             group.release_control()?;
@@ -365,8 +368,13 @@ impl<P: PortalBackend> DaemonSession<P> {
             .iter()
             .filter(|e| e.author == author)
             .count() as u64;
-        let payload =
-            encrypt_chat_payload(&self.chat_cipher, &self.session_id, &author, next_seq, plaintext)?;
+        let payload = encrypt_chat_payload(
+            &self.chat_cipher,
+            &self.session_id,
+            &author,
+            next_seq,
+            plaintext,
+        )?;
         let ev = self
             .log_builder
             .append(now_unix_ms(), payload)

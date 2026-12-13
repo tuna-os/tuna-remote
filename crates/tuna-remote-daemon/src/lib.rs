@@ -13,12 +13,16 @@ pub mod transport;
 pub mod tuna_desktop;
 
 pub use audit::{
-    AuditError, DEFAULT_RETENTION_DAYS, LocalAuditStore, StoredSessionSummary, decrypt_chat_event,
-    encrypt_chat_payload,
+    decrypt_chat_event, encrypt_chat_payload, AuditError, LocalAuditStore, StoredSessionSummary,
+    DEFAULT_RETENTION_DAYS,
 };
 pub use discovery::{DiscoveryError, DiscoveryService, InMemoryRendezvous, RendezvousBackend};
-pub use media::{DecodedFrame, MediaError, select_h264_encoder_description, validate_untrusted_video_packet};
+pub use media::{
+    select_h264_encoder_description, validate_untrusted_video_packet, DecodedFrame, MediaError,
+};
 pub use portal::{AshpdPortalBackend, MockPortalBackend, PortalBackend, PortalError, PortalGrant};
-pub use session::{DaemonSession, SessionError, now_unix_ms};
+pub use session::{now_unix_ms, DaemonSession, SessionError};
 pub use transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint, TransportError};
-pub use tuna_desktop::{DesktopCapabilities, DesktopFlavor, detect_desktop_flavor, probe_desktop_capabilities};
+pub use tuna_desktop::{
+    detect_desktop_flavor, probe_desktop_capabilities, DesktopCapabilities, DesktopFlavor,
+};

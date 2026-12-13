@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use tuna_remote_daemon::audit::StoredSessionSummary;
 use tuna_remote_daemon::tuna_desktop::DesktopCapabilities;
 use tuna_remote_protocol::{
-    MAX_CHAT_TEXT_BYTES, PAIRING_TTL_MS, PairingCode, RELAY_CONSENT_NOTICE, SessionState,
+    PairingCode, SessionState, MAX_CHAT_TEXT_BYTES, PAIRING_TTL_MS, RELAY_CONSENT_NOTICE,
     USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
 };
 
@@ -216,7 +216,10 @@ impl SharerUiModel {
         expected_session_id: Option<&str>,
     ) {
         self.state = SessionState::Connected;
-        self.identity_line = Some(format_identity_verification_line(session_id, helper_endpoint));
+        self.identity_line = Some(format_identity_verification_line(
+            session_id,
+            helper_endpoint,
+        ));
         if let Some(expected) = expected_session_id {
             if expected != session_id {
                 self.identity_mismatch_warning = Some(
@@ -341,6 +344,10 @@ mod tests {
         assert!(ui.identity_mismatch_warning.is_some());
 
         ui.on_revoke_result(Err("portal still open".into()));
-        assert!(ui.revoke_error_loud.as_ref().unwrap().contains("portal closure could not be verified"));
+        assert!(ui
+            .revoke_error_loud
+            .as_ref()
+            .unwrap()
+            .contains("portal closure could not be verified"));
     }
 }

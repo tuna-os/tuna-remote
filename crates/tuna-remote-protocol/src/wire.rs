@@ -23,13 +23,15 @@ pub const DEFAULT_PUBLIC_RELAYS: &[&str] = &[
 ];
 
 /// Plain-language consent notice shown on both helper and sharer surfaces (`docs/security-model.md` §3).
-pub const RELAY_CONSENT_NOTICE: &str = "Tuna Remote tries to connect your computers directly first. \
+pub const RELAY_CONSENT_NOTICE: &str =
+    "Tuna Remote tries to connect your computers directly first. \
 If your home router blocks a direct connection, encrypted traffic passes through a public relay \
 server run by n0 (iroh). The relay can see that these temporary session IDs connected, when, and \
 how much data moved—it can never see your screen, mouse, keyboard, chat messages, or pairing code.";
 
 /// Honest notice for v1 missing capabilities (`tuna-desktop#358` and planned LAN-only mode).
-pub const V1_LIMITS_NOTICE: &str = "Screen sharing and mouse/keyboard control work only while your \
+pub const V1_LIMITS_NOTICE: &str =
+    "Screen sharing and mouse/keyboard control work only while your \
 screen is unlocked. Clipboard sync, touch input, file transfer, and LAN-only mode are not \
 included in this version.";
 
@@ -214,6 +216,37 @@ mod tests {
 
         assert!(RELAY_CONSENT_NOTICE.contains("relay"));
         assert!(RELAY_CONSENT_NOTICE.contains("never see your screen"));
+        assert!(V1_LIMITS_NOTICE.contains("unlocked"));
         assert!(DEFAULT_PUBLIC_RELAYS.len() >= 2);
+
+        // Video packet roundtrip + oversized encoder check
+        let pkt = VideoFramePacket {
+            seq: 7,
+            pts_us: 1000,
+            width: 1280,
+            height: 720,
+            keyframe: true,
+            h264_au: vec![0, 0, 0, 1, 0x65],
+        };
+        let encoded_pkt = encode_video_frame(&pkt).unwrap();
+        assert_eq!(decode_video_frame(&encoded_pkt).unwrap(), pkt);
+
+        let huge_pkt = VideoFramePacket {
+            h264_au: vec![0u8; MAX_VIDEO_FRAME_BYTES + 1],
+            ..pkt
+        };
+        assert!(matches!(
+            encode_video_frame(&huge_pkt),
+            Err(WireError::FrameTooLarge { .. })
+        ));
+
+        let huge_ctrl = ControlMessage::SessionEnd {
+            revoked: false,
+            reason: "x".repeat(MAX_CONTROL_FRAME_BYTES + 10),
+        };
+        assert!(matches!(
+            encode_control_frame(&huge_ctrl),
+            Err(WireError::FrameTooLarge { .. })
+        ));
     }
 }

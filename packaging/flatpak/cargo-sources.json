@@ -2511,19 +2511,6 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/hashlink/hashlink-0.10.0.crate",
-    "sha256": "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1",
-    "dest": "cargo/vendor/hashlink-0.10.0"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"package\": \"7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1\", \"files\": {}}",
-    "dest": "cargo/vendor/hashlink-0.10.0",
-    "dest-filename": ".cargo-checksum.json"
-  },
-  {
-    "type": "archive",
-    "archive-type": "tar-gzip",
     "url": "https://static.crates.io/crates/hashlink/hashlink-0.11.1.crate",
     "sha256": "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f",
     "dest": "cargo/vendor/hashlink-0.11.1"
@@ -2532,6 +2519,19 @@
     "type": "inline",
     "contents": "{\"package\": \"824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f\", \"files\": {}}",
     "dest": "cargo/vendor/hashlink-0.11.1",
+    "dest-filename": ".cargo-checksum.json"
+  },
+  {
+    "type": "archive",
+    "archive-type": "tar-gzip",
+    "url": "https://static.crates.io/crates/hashlink/hashlink-0.12.3.crate",
+    "sha256": "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae",
+    "dest": "cargo/vendor/hashlink-0.12.3"
+  },
+  {
+    "type": "inline",
+    "contents": "{\"package\": \"8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae\", \"files\": {}}",
+    "dest": "cargo/vendor/hashlink-0.12.3",
     "dest-filename": ".cargo-checksum.json"
   },
   {
@@ -3525,14 +3525,14 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.35.0.crate",
-    "sha256": "133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f",
-    "dest": "cargo/vendor/libsqlite3-sys-0.35.0"
+    "url": "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.40.0.crate",
+    "sha256": "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215",
+    "dest": "cargo/vendor/libsqlite3-sys-0.40.0"
   },
   {
     "type": "inline",
-    "contents": "{\"package\": \"133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f\", \"files\": {}}",
-    "dest": "cargo/vendor/libsqlite3-sys-0.35.0",
+    "contents": "{\"package\": \"b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215\", \"files\": {}}",
+    "dest": "cargo/vendor/libsqlite3-sys-0.40.0",
     "dest-filename": ".cargo-checksum.json"
   },
   {
@@ -5111,14 +5111,27 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/rusqlite/rusqlite-0.37.0.crate",
-    "sha256": "165ca6e57b20e1351573e3729b958bc62f0e48025386970b6e4d29e7a7e71f3f",
-    "dest": "cargo/vendor/rusqlite-0.37.0"
+    "url": "https://static.crates.io/crates/rsqlite-vfs/rsqlite-vfs-0.2.0.crate",
+    "sha256": "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7",
+    "dest": "cargo/vendor/rsqlite-vfs-0.2.0"
   },
   {
     "type": "inline",
-    "contents": "{\"package\": \"165ca6e57b20e1351573e3729b958bc62f0e48025386970b6e4d29e7a7e71f3f\", \"files\": {}}",
-    "dest": "cargo/vendor/rusqlite-0.37.0",
+    "contents": "{\"package\": \"353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7\", \"files\": {}}",
+    "dest": "cargo/vendor/rsqlite-vfs-0.2.0",
+    "dest-filename": ".cargo-checksum.json"
+  },
+  {
+    "type": "archive",
+    "archive-type": "tar-gzip",
+    "url": "https://static.crates.io/crates/rusqlite/rusqlite-0.43.0.crate",
+    "sha256": "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba",
+    "dest": "cargo/vendor/rusqlite-0.43.0"
+  },
+  {
+    "type": "inline",
+    "contents": "{\"package\": \"f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba\", \"files\": {}}",
+    "dest": "cargo/vendor/rusqlite-0.43.0",
     "dest-filename": ".cargo-checksum.json"
   },
   {
@@ -5821,6 +5834,19 @@
     "type": "inline",
     "contents": "{\"package\": \"3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620\", \"files\": {}}",
     "dest": "cargo/vendor/sponge-cursor-0.1.0",
+    "dest-filename": ".cargo-checksum.json"
+  },
+  {
+    "type": "archive",
+    "archive-type": "tar-gzip",
+    "url": "https://static.crates.io/crates/sqlite-wasm-rs/sqlite-wasm-rs-0.6.3.crate",
+    "sha256": "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867",
+    "dest": "cargo/vendor/sqlite-wasm-rs-0.6.3"
+  },
+  {
+    "type": "inline",
+    "contents": "{\"package\": \"a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867\", \"files\": {}}",
+    "dest": "cargo/vendor/sqlite-wasm-rs-0.6.3",
     "dest-filename": ".cargo-checksum.json"
   },
   {

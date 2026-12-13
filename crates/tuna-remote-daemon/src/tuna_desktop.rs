@@ -42,8 +42,12 @@ impl Default for DesktopCapabilities {
 
 /// Inspect `XDG_CURRENT_DESKTOP` / `XDG_SESSION_DESKTOP` for TunaOS or GNOME.
 pub fn detect_desktop_flavor() -> DesktopFlavor {
-    let cur = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
-    let sess = std::env::var("XDG_SESSION_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+    let cur = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let sess = std::env::var("XDG_SESSION_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if cur.contains("tuna") || sess.contains("tuna") {
         DesktopFlavor::TunaDesktop
     } else if cur.contains("gnome") || sess.contains("gnome") {

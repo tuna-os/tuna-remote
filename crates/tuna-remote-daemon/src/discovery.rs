@@ -8,15 +8,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rand::RngCore;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use thiserror::Error;
 use tokio::sync::RwLock;
-use tuna_remote_protocol::p2panda_boundary::{ConfidentialTopic, psi_salt_topic};
+use tuna_remote_protocol::p2panda_boundary::{psi_salt_topic, ConfidentialTopic};
 use tuna_remote_protocol::{
-    Argon2Params, AttemptLimiter, InvitationPayload, PairingCode, PairingError, PairingKeys,
-    USER_FACING_CODE_ERROR, UsedInvitationTracker, decrypt_invitation, derive_pairing_keys,
-    encrypt_invitation,
+    decrypt_invitation, derive_pairing_keys, encrypt_invitation, Argon2Params, AttemptLimiter,
+    InvitationPayload, PairingCode, PairingError, PairingKeys, UsedInvitationTracker,
+    USER_FACING_CODE_ERROR,
 };
 
 #[derive(Debug, Error)]
@@ -33,22 +33,21 @@ pub enum DiscoveryError {
 /// In tests and local harnesses, `InMemoryRendezvous` simulates an untrusted
 /// rendezvous node that only observes salted topic hashes, never raw topics
 /// or plaintext invitations.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 pub trait RendezvousBackend: Send + Sync {
     fn publish_blob<'a>(
         &'a self,
         topic: [u8; 32],
         encrypted_blob: Vec<u8>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DiscoveryError>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<(), DiscoveryError>>;
 
     fn psi_lookup<'a>(
         &'a self,
         querier_topics: HashSet<[u8; 32]>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<u8>>, DiscoveryError>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>>;
 
-    fn revoke_topic<'a>(
-        &'a self,
-        topic: [u8; 32],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+    fn revoke_topic<'a>(&'a self, topic: [u8; 32]) -> BoxFuture<'a, ()>;
 }
 
 /// In-memory confidential PSI rendezvous for CI & local integration tests.
@@ -84,7 +83,8 @@ impl RendezvousBackend for InMemoryRendezvous {
         &'a self,
         topic: [u8; 32],
         encrypted_blob: Vec<u8>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DiscoveryError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DiscoveryError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let mut guard = self.published.write().await;
             guard.insert(topic, encrypted_blob);
@@ -95,7 +95,9 @@ impl RendezvousBackend for InMemoryRendezvous {
     fn psi_lookup<'a>(
         &'a self,
         querier_topics: HashSet<[u8; 32]>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<u8>>, DiscoveryError>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<Vec<u8>>, DiscoveryError>> + Send + 'a>,
+    > {
         Box::pin(async move {
             let mut salt_alice = [0u8; 32];
             let mut salt_bob = [0u8; 32];
@@ -196,7 +198,9 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
         for blob in blobs {
             match decrypt_invitation(&keys, &blob, now_ms, Some(&mut self.replay_guard)) {
                 Ok(inv) => return Ok((keys, inv)),
-                Err(PairingError::Expired | PairingError::AlreadyUsed | PairingError::DecryptFailed) => {
+                Err(
+                    PairingError::Expired | PairingError::AlreadyUsed | PairingError::DecryptFailed,
+                ) => {
                     continue;
                 }
                 Err(_) => continue,

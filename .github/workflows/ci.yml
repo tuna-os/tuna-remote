@@ -52,8 +52,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny
-      - run: cargo audit
-      - run: cargo deny check licenses bans sources
+      - run: cargo audit --ignore RUSTSEC-2026-0620
+      - run: cargo deny check advisories licenses bans sources
 
   coverage:
     name: coverage (cargo-llvm-cov)

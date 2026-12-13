@@ -8,15 +8,15 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use rand::rngs::OsRng;
 use thiserror::Error;
 use tuna_remote_protocol::{
-    ControlMessage, DEFAULT_PUBLIC_RELAYS, HandshakeProofFrame, MAX_CONTROL_FRAME_BYTES,
-    MAX_VIDEO_FRAME_BYTES, PeerRole, TUNA_REMOTE_ALPN, VideoFramePacket, compute_session_proof,
-    decode_control_frame, decode_video_frame, encode_control_frame, encode_video_frame,
-    verify_session_proof,
+    compute_session_proof, decode_control_frame, decode_video_frame, encode_control_frame,
+    encode_video_frame, verify_session_proof, ControlMessage, HandshakeProofFrame, PeerRole,
+    VideoFramePacket, DEFAULT_PUBLIC_RELAYS, MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES,
+    TUNA_REMOTE_ALPN,
 };
 
 #[derive(Debug, Error)]
@@ -71,8 +71,9 @@ impl SessionEndpoint {
             RelayPolicy::PublicDefault => {
                 let mut urls = Vec::with_capacity(DEFAULT_PUBLIC_RELAYS.len());
                 for raw in DEFAULT_PUBLIC_RELAYS {
-                    let parsed = RelayUrl::from_str(raw)
-                        .map_err(|e| TransportError::InvalidRelayUrl((*raw).into(), e.to_string()))?;
+                    let parsed = RelayUrl::from_str(raw).map_err(|e| {
+                        TransportError::InvalidRelayUrl((*raw).into(), e.to_string())
+                    })?;
                     urls.push(parsed);
                 }
                 RelayMode::Custom(RelayMap::from_iter(urls))
@@ -137,7 +138,8 @@ impl SessionEndpoint {
             .await
             .map_err(|e| TransportError::StreamIo(e.to_string()))?;
 
-        let own_proof = compute_session_proof(session_key, PeerRole::Sharer, &expected_helper_endpoint);
+        let own_proof =
+            compute_session_proof(session_key, PeerRole::Sharer, &expected_helper_endpoint);
         let frame = HandshakeProofFrame {
             version: 1,
             session_id: session_id.to_owned(),
@@ -154,7 +156,9 @@ impl SessionEndpoint {
             || peer_frame.sender_endpoint != expected_helper_endpoint
         {
             conn.close(1u32.into(), b"session mismatch");
-            return Err(TransportError::AuthFailed("session or endpoint mismatch".into()));
+            return Err(TransportError::AuthFailed(
+                "session or endpoint mismatch".into(),
+            ));
         }
 
         if verify_session_proof(
@@ -263,15 +267,13 @@ impl SessionEndpoint {
 }
 
 fn connection_uses_relay(conn: &Connection) -> bool {
-    conn.paths()
-        .iter()
-        .any(|p| p.is_selected() && p.is_relay())
+    conn.paths().iter().any(|p| p.is_selected() && p.is_relay())
 }
 
 /// Build an `EndpointAddr` from a 32-byte `EndpointId` (useful when signaling carries relay hints).
 pub fn endpoint_addr_from_bytes(id_bytes: [u8; 32]) -> Result<EndpointAddr, TransportError> {
-    let id = EndpointId::from_bytes(&id_bytes)
-        .map_err(|e| TransportError::Connect(e.to_string()))?;
+    let id =
+        EndpointId::from_bytes(&id_bytes).map_err(|e| TransportError::Connect(e.to_string()))?;
     Ok(EndpointAddr::new(id))
 }
 
@@ -315,7 +317,9 @@ impl AuthenticatedChannel {
         write_length_prefixed(stream, &bytes, MAX_VIDEO_FRAME_BYTES + 1024).await
     }
 
-    pub async fn recv_video_packet(stream: &mut RecvStream) -> Result<VideoFramePacket, TransportError> {
+    pub async fn recv_video_packet(
+        stream: &mut RecvStream,
+    ) -> Result<VideoFramePacket, TransportError> {
         let bytes = read_length_prefixed(stream, MAX_VIDEO_FRAME_BYTES + 1024).await?;
         Ok(decode_video_frame(&bytes)?)
     }
@@ -345,8 +349,7 @@ async fn read_cbor_framed<T: serde::de::DeserializeOwned>(
     max_len: usize,
 ) -> Result<T, TransportError> {
     let bytes = read_length_prefixed(stream, max_len).await?;
-    ciborium::de::from_reader(bytes.as_slice())
-        .map_err(|e| TransportError::StreamIo(e.to_string()))
+    ciborium::de::from_reader(bytes.as_slice()).map_err(|e| TransportError::StreamIo(e.to_string()))
 }
 
 async fn write_length_prefixed(
@@ -355,10 +358,12 @@ async fn write_length_prefixed(
     max_len: usize,
 ) -> Result<(), TransportError> {
     if bytes.len() > max_len {
-        return Err(TransportError::Wire(tuna_remote_protocol::WireError::FrameTooLarge {
-            len: bytes.len(),
-            max: max_len,
-        }));
+        return Err(TransportError::Wire(
+            tuna_remote_protocol::WireError::FrameTooLarge {
+                len: bytes.len(),
+                max: max_len,
+            },
+        ));
     }
     let len_u32 = u32::try_from(bytes.len())
         .map_err(|_| TransportError::StreamIo("frame length overflow".into()))?;
@@ -384,10 +389,9 @@ async fn read_length_prefixed(
         .map_err(|e| TransportError::StreamIo(e.to_string()))?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > max_len {
-        return Err(TransportError::Wire(tuna_remote_protocol::WireError::FrameTooLarge {
-            len,
-            max: max_len,
-        }));
+        return Err(TransportError::Wire(
+            tuna_remote_protocol::WireError::FrameTooLarge { len, max: max_len },
+        ));
     }
     let mut buf = vec![0u8; len];
     stream
@@ -473,7 +477,10 @@ mod tests {
             .send_control(&ControlMessage::ViewRequest)
             .await
             .unwrap();
-        assert_eq!(helper_chan.recv_control().await.unwrap(), ControlMessage::ViewRequest);
+        assert_eq!(
+            helper_chan.recv_control().await.unwrap(),
+            ControlMessage::ViewRequest
+        );
 
         sharer_chan.close(b"test done");
         helper.close_and_zeroize();

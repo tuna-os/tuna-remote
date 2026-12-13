@@ -2,13 +2,14 @@
 //! 30-day retention auto-pruning, and local-only deletion (issue #9).
 
 use std::path::Path;
+use std::sync::Mutex;
 
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use thiserror::Error;
 use tuna_remote_protocol::p2panda_boundary::ChatGroupCipher;
 use tuna_remote_protocol::{
-    LogComparison, MAX_CHAT_TEXT_BYTES, RecordVerifyError, SessionEvent, SessionEventPayload,
-    compare_peer_logs, encode_canonical_cbor, verify_event_chain,
+    compare_peer_logs, encode_canonical_cbor, verify_event_chain, LogComparison, RecordVerifyError,
+    SessionEvent, SessionEventPayload, MAX_CHAT_TEXT_BYTES,
 };
 
 /// Default retention period for local audit logs (Q5: 30 days).
@@ -44,7 +45,7 @@ pub struct StoredSessionSummary {
 
 /// SQLite-backed per-session audit store (`$XDG_DATA_HOME/tuna-remote/audit.sqlite3`).
 pub struct LocalAuditStore {
-    conn: Connection,
+    conn: Mutex<Connection>,
 }
 
 impl LocalAuditStore {
@@ -83,18 +84,21 @@ impl LocalAuditStore {
             );
             ",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     /// Append a verified `SessionEvent` to the local store.
     pub fn append_event(&self, event: &SessionEvent) -> Result<(), AuditError> {
         tuna_remote_protocol::verify_single_event(event)?;
         let cbor_blob = encode_canonical_cbor(event)?;
-        self.conn.execute(
+        let conn = self.conn.lock().expect("audit db mutex poisoned");
+        conn.execute(
             "INSERT OR IGNORE INTO sessions (session_id, created_at_ms) VALUES (?1, ?2)",
             params![event.session_id, event.ts as i64],
         )?;
-        self.conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO events (session_id, author, seq, ts, event_type, cbor_blob)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -111,13 +115,15 @@ impl LocalAuditStore {
 
     /// Load and cryptographically verify all events for `session_id`.
     pub fn load_verified(&self, session_id: &str) -> Result<Vec<SessionEvent>, AuditError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT cbor_blob FROM events WHERE session_id = ?1 ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map(params![session_id], |row| row.get::<_, Vec<u8>>(0))?;
-        let mut events = Vec::new();
-        for row in rows {
-            let blob = row?;
+        let blobs: Vec<Vec<u8>> = {
+            let conn = self.conn.lock().expect("audit db mutex poisoned");
+            let mut stmt =
+                conn.prepare("SELECT cbor_blob FROM events WHERE session_id = ?1 ORDER BY id ASC")?;
+            let rows = stmt.query_map(params![session_id], |row| row.get::<_, Vec<u8>>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut events = Vec::with_capacity(blobs.len());
+        for blob in blobs {
             let ev: SessionEvent = ciborium::de::from_reader(blob.as_slice())
                 .map_err(|e| AuditError::Codec(e.to_string()))?;
             events.push(ev);
@@ -143,23 +149,26 @@ impl LocalAuditStore {
 
     /// List all local sessions with verification status.
     pub fn list_sessions(&self) -> Result<Vec<StoredSessionSummary>, AuditError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.session_id, s.created_at_ms, COUNT(e.id)
-             FROM sessions s
-             LEFT JOIN events e ON e.session_id = s.session_id
-             GROUP BY s.session_id
-             ORDER BY s.created_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)? as u64,
-                row.get::<_, i64>(2)? as usize,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (session_id, created_at_ms, event_count) = r?;
+        let raw_rows: Vec<(String, u64, usize)> = {
+            let conn = self.conn.lock().expect("audit db mutex poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT s.session_id, s.created_at_ms, COUNT(e.id)
+                 FROM sessions s
+                 LEFT JOIN events e ON e.session_id = s.session_id
+                 GROUP BY s.session_id
+                 ORDER BY s.created_at_ms DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, i64>(2)? as usize,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (session_id, created_at_ms, event_count) in raw_rows {
             let verified = self.load_verified(&session_id).is_ok();
             out.push(StoredSessionSummary {
                 session_id,
@@ -175,7 +184,8 @@ impl LocalAuditStore {
     /// Deleting local copies never affects the remote peer's copy.
     pub fn prune_expired(&self, now_ms: u64, retention_days: u64) -> Result<usize, AuditError> {
         let cutoff = now_ms.saturating_sub(retention_days.saturating_mul(MS_PER_DAY));
-        let deleted = self.conn.execute(
+        let conn = self.conn.lock().expect("audit db mutex poisoned");
+        let deleted = conn.execute(
             "DELETE FROM sessions WHERE created_at_ms < ?1",
             params![cutoff as i64],
         )?;
@@ -184,7 +194,8 @@ impl LocalAuditStore {
 
     /// Per-session "Delete local copy" action (Q5). Never touches the peer's copy.
     pub fn delete_local_session(&self, session_id: &str) -> Result<bool, AuditError> {
-        let rows = self.conn.execute(
+        let conn = self.conn.lock().expect("audit db mutex poisoned");
+        let rows = conn.execute(
             "DELETE FROM sessions WHERE session_id = ?1",
             params![session_id],
         )?;

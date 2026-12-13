@@ -5,7 +5,7 @@
 //! and decodes incoming H.264 access units with strict bounded frame validation.
 
 use thiserror::Error;
-use tuna_remote_protocol::{MAX_VIDEO_FRAME_BYTES, VideoFramePacket};
+use tuna_remote_protocol::{VideoFramePacket, MAX_VIDEO_FRAME_BYTES};
 
 #[derive(Debug, Error)]
 pub enum MediaError {
@@ -30,7 +30,12 @@ pub struct DecodedFrame {
 
 /// Validate untrusted incoming video packet bounds before passing to any decoder.
 pub fn validate_untrusted_video_packet(pkt: &VideoFramePacket) -> Result<(), MediaError> {
-    if pkt.h264_au.is_empty() || pkt.width == 0 || pkt.height == 0 || pkt.width > 7680 || pkt.height > 4320 {
+    if pkt.h264_au.is_empty()
+        || pkt.width == 0
+        || pkt.height == 0
+        || pkt.width > 7680
+        || pkt.height > 4320
+    {
         return Err(MediaError::InvalidPacket);
     }
     if pkt.h264_au.len() > MAX_VIDEO_FRAME_BYTES {
@@ -57,7 +62,7 @@ pub mod gst_pipeline {
     use gstreamer_app::{AppSink, AppSrc};
     use std::os::fd::AsRawFd;
 
-    use super::{DecodedFrame, MediaError, select_h264_encoder_description};
+    use super::{select_h264_encoder_description, DecodedFrame, MediaError};
 
     pub fn init_gstreamer() -> Result<(), MediaError> {
         gst::init().map_err(|e| MediaError::Pipeline(e.to_string()))
