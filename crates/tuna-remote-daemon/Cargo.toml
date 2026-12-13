@@ -2,10 +2,36 @@
 name = "tuna-remote-daemon"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Tuna Remote user service: portal sessions, PipeWire capture, libei input, iroh endpoint, session state machine"
+description = "Tuna Remote in-sandbox daemon: portal sessions, PipeWire/GStreamer capture, libei input, iroh endpoint, 3-point consent/revocation"
+
+[features]
+default = []
+media-gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:pipewire"]
 
 [dependencies]
 tuna-remote-protocol = { path = "../tuna-remote-protocol" }
+
+ashpd.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+iroh.workspace = true
+rand.workspace = true
+reis.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zbus.workspace = true
+zeroize.workspace = true
+
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
+gstreamer-video = { workspace = true, optional = true }
+pipewire = { workspace = true, optional = true }

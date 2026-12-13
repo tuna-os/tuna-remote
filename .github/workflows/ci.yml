@@ -4,15 +4,145 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: fmt, clippy & test
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install system libraries for GTK4 / libadwaita / GStreamer / PipeWire
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            pkg-config
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test --workspace --all-features --lib
+
+  msrv:
+    name: MSRV (1.96)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96
+      - run: cargo check --workspace
+
+  security-audit:
+    name: cargo audit & deny
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - run: cargo audit
+      - run: cargo deny check licenses bans sources
+
+  coverage:
+    name: coverage (cargo-llvm-cov)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Protocol crate coverage gate (>= 85%)
+        run: cargo llvm-cov -p tuna-remote-protocol --fail-under-lines 85
+      - name: Workspace coverage summary
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+
+  flatpak:
+    name: flatpak (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Move preinstalled Flatpak installations into writable layer
+        working-directory: /
+        run: |
+          for dir in $(flatpak --installations) "$HOME/.local/share/flatpak"; do
+            [ -d "$dir" ] || continue
+            cp -a "$dir" "$dir.upper"
+            rm -rf "$dir"
+            mv "$dir.upper" "$dir"
+          done
+      - name: Ensure rust-stable SDK extension is installed
+        run: |
+          flatpak install --system -y --noninteractive flathub org.freedesktop.Sdk.Extension.rust-stable//25.08 || true
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: packaging/flatpak/org.tunaos.Remote.yml
+          bundle: TunaOS-Remote-Linux-x86_64.flatpak
+          arch: x86_64
+          cache-key: tuna-remote-flatpak-x86_64-${{ hashFiles('Cargo.lock') }}
+          upload-artifact: true
+
+  verify:
+    name: verify & capture screenshots/video
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BUNDLE: TunaOS-Remote-Linux-x86_64.flatpak
+      APP: org.tunaos.Remote
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: TunaOS-Remote-Linux-x86_64.flatpak
+      - name: Install bundle and capture dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q flatpak xvfb dbus-x11 ffmpeg
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive "$BUNDLE"
+          flatpak info --user "$APP"
+      - name: UI smoke walkthrough + Xvfb screen recording (screenshots & video)
+        run: |
+          mkdir -p screenshots
+          xvfb-run -a -s '-screen 0 1280x900x24' bash -ceu '
+            ffmpeg -y -f x11grab -video_size 1280x900 -framerate 15 -i "$DISPLAY" \
+              -c:v libx264 -pix_fmt yuv420p -preset ultrafast screenshots/tuna-remote-demo.mp4 \
+              >/tmp/ffmpeg.log 2>&1 &
+            FF_PID=$!
+            sleep 0.5
+            dbus-run-session -- flatpak run --filesystem="$PWD" \
+              "$APP" --smoke-dir "$PWD/screenshots"
+            sleep 0.5
+            kill -INT "$FF_PID" || true
+            wait "$FF_PID" || true
+          '
+          # Also encode a lightweight looping GIF preview for README embedding
+          ffmpeg -y -i screenshots/tuna-remote-demo.mp4 \
+            -vf "fps=10,scale=800:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" \
+            screenshots/tuna-remote-demo.gif
+          ls -lh screenshots/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tuna-remote-screenshots
+          path: screenshots/
+          if-no-files-found: error

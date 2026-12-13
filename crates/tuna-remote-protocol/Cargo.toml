@@ -2,9 +2,45 @@
 name = "tuna-remote-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Session record schema, pairing derivation, control-channel messages, and audit events for Tuna Remote"
+description = "Session record schema, pairing derivation, control-channel messages, audit events, and p2panda boundary for Tuna Remote"
+
+[features]
+default = ["p2panda"]
+p2panda = [
+    "dep:p2panda-core",
+    "dep:p2panda-auth",
+    "dep:p2panda-discovery",
+    "dep:p2panda-encryption",
+    "dep:p2panda-net",
+    "dep:p2panda-store",
+    "dep:p2panda-sync",
+]
 
 [dependencies]
+argon2.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+p2panda-core = { workspace = true, optional = true }
+p2panda-auth = { workspace = true, optional = true }
+p2panda-discovery = { workspace = true, optional = true }
+p2panda-encryption = { workspace = true, optional = true }
+p2panda-net = { workspace = true, optional = true }
+p2panda-store = { workspace = true, optional = true }
+p2panda-sync = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

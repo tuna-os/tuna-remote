@@ -90,11 +90,11 @@ stops that from mattering:
   `session.opened`, `consent.view.denied`), so a guessing campaign
   leaves evidence on the target machine.
 
-OPEN: the exact attempt cap and its enforcement point are undecided
-(see `protocol-sketch.md`, open question 1). A cap enforced only on
-the sharer's daemon does not stop distributed guessing against
-discovery; a cap enforced at the rendezvous needs a design that does
-not reveal the topic.
+Resolved policy (#2): the listening daemon caps failed joins at
+**5 per topic**, paired with local join cooldown and rendezvous peer-IP
+rate limiting where available. Because p2panda-discovery PSI hides the
+topic from the rendezvous, per-topic rendezvous counters are not relied
+upon; the compositor portal consent dialog remains the hard gate.
 
 ### What the relay can do
 
@@ -123,9 +123,9 @@ against that decision.
 - **Metadata leaks to the relay operator.** iroh's public relays learn
   that two endpoint IDs held a session, and when. Endpoint IDs are
   public keys; if they are stable per device, sessions are correlatable
-  across time. Mitigation (recommended, to confirm before the first
-  prototype): generate a fresh endpoint key per session, so the relay
-  sees an unlinkable identifier each time.
+  across time. **Policy (Q3 resolved):** generate a fresh iroh endpoint
+  key per session, so the relay sees an unlinkable identifier each time
+  and the UI verifies `session_id` + endpoint fingerprint out of band.
 - **Denial of service.** A relay can refuse to forward. Mitigation:
   direct connection first (hole punching), relay only as fallback,
   and more than one relay in the default set so no single relay is a
@@ -139,9 +139,8 @@ against that decision.
   non-technical user understands, that a relay operated by someone
   else carries their session when a direct connection fails, and what
   that relay can see. This is not fine print; it is part of the
-  consent surface. The exact wording is OPEN and must be written with
-  the same no-jargon rule Tuna uses for the rest of its user-facing
-  copy.
+  consent surface (written with Tuna's no-jargon copy rules; see
+  `tuna_remote_protocol::RELAY_CONSENT_NOTICE`).
 - **LAN-only mode (planned, not v1).** A mode that never touches a
   relay, for users who do not want any third party involved. Its
   absence in v1 must be stated in the UI, not discovered by users.
@@ -220,8 +219,9 @@ What it does **not** guarantee:
   the machine.
 - **Retention is a liability too.** The log records that a support
   session happened, when, and what permissions were granted. Keep it
-  on the two endpoints, never on the relay. Retention period and
-  deletion UX are OPEN (see `protocol-sketch.md`, open question 5).
+  on the two endpoints, never on the relay. **Policy (Q5 resolved):**
+  30-day auto-prune default plus a per-session "Delete local copy"
+  action (deleting your own copy never deletes the peer's).
 
 ## 6. Wayland and portal constraints inherited from GNOME
 
@@ -237,10 +237,20 @@ stated in the UI rather than failing mysteriously:
   (tuna-desktop#358, open). MVP is pointer plus keyboard plus view.
   Clipboard and touch come after #358 lands. The helper UI must not
   offer controls that cannot work.
-- **The daemon cannot usefully be a Flatpak.** It needs PipeWire,
-  D-Bus, and portal access the sandbox does not grant cleanly. Ship
-  the daemon as a systemd user service in the image; the app can be
-  a Flatpak.
+- **The daemon runs inside the Flatpak sandbox (2026-12-12 decision).**
+  Rather than shipping a separate systemd user service, the daemon runs
+  as an in-process Tokio runtime owned by the GTK4/libadwaita app
+  inside the Flathub Flatpak sandbox. All desktop capture and input go
+  exclusively through `xdg-desktop-portal` (`RemoteDesktop` /
+  `ScreenCast`) and portal-issued PipeWire / `libei` file descriptors;
+  there is no direct host D-Bus, PipeWire, or `uinput` access. This
+  guarantees clean teardown when the app exits or is killed.
+- **Tuna Desktop & GNOME integration.** On GNOME and `tuna-desktop`,
+  Tuna Remote integrates with `org.freedesktop.portal.Inhibit`,
+  desktop notifications, and GNOME/libadwaita portal capability checks
+  (surfacing honest UI notices for `tuna-desktop#358` limits). Support
+  for other Wayland desktops with `xdg-desktop-portal` works through
+  the same portal path without requiring Tuna-specific extensions.
 - **The portal dialog is the consent surface users already know.**
   Its wording on the Tuna desktop must read well; that is a
   tuna-desktop integration task, not a protocol task.
@@ -257,11 +267,10 @@ stated in the UI rather than failing mysteriously:
 - **Security review before the first public release, not after.**
   Budget it as a release gate. Remote desktop is the most attacked
   surface a desktop ships; a review after release is a postmortem.
-- **Supply chain.** The crate list (p2panda, iroh, IronRDP if RDP
-  tunneling is chosen) must be audited with `cargo audit` / `cargo
-  deny` in CI from the first commit that adds dependencies. The
-  skeleton in this repo has no dependencies yet; the audit gate
-  arrives with the first one.
+- **Supply chain.** Dependencies (`p2panda-*` pinned at `0.8.3`, `iroh`
+  `1.7.0`, GStreamer/GTK4 bindings) are audited with `cargo audit` and
+  `cargo deny` in CI. IronRDP is not included in v1 (Q4 chose direct
+  H.264 over iroh QUIC).
 
 ## 8. Out of scope for this document
 

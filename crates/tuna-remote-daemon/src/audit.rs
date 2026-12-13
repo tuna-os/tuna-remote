@@ -1,0 +1,277 @@
+//! Local per-session SQLite audit log storage, chain verification, encrypted chat,
+//! 30-day retention auto-pruning, and local-only deletion (issue #9).
+
+use std::path::Path;
+
+use rusqlite::{Connection, params};
+use thiserror::Error;
+use tuna_remote_protocol::p2panda_boundary::ChatGroupCipher;
+use tuna_remote_protocol::{
+    LogComparison, MAX_CHAT_TEXT_BYTES, RecordVerifyError, SessionEvent, SessionEventPayload,
+    compare_peer_logs, encode_canonical_cbor, verify_event_chain,
+};
+
+/// Default retention period for local audit logs (Q5: 30 days).
+pub const DEFAULT_RETENTION_DAYS: u64 = 30;
+pub const MS_PER_DAY: u64 = 86_400_000;
+
+#[derive(Debug, Error)]
+pub enum AuditError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("audit verification failed: {0}")]
+    Verify(#[from] RecordVerifyError),
+
+    #[error("chat encryption/decryption failed: {0}")]
+    ChatCrypto(String),
+
+    #[error("chat message exceeds {MAX_CHAT_TEXT_BYTES} bytes")]
+    ChatTooLong,
+
+    #[error("cbor decode error: {0}")]
+    Codec(String),
+}
+
+/// Summary metadata for a locally stored session log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSessionSummary {
+    pub session_id: String,
+    pub created_at_ms: u64,
+    pub event_count: usize,
+    pub verified: bool,
+}
+
+/// SQLite-backed per-session audit store (`$XDG_DATA_HOME/tuna-remote/audit.sqlite3`).
+pub struct LocalAuditStore {
+    conn: Connection,
+}
+
+impl LocalAuditStore {
+    pub fn open_path(path: &Path) -> Result<Self, AuditError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, AuditError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, AuditError> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                author BLOB NOT NULL,
+                seq INTEGER NOT NULL,
+                ts INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                cbor_blob BLOB NOT NULL,
+                UNIQUE(session_id, author, seq),
+                FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+            );
+            ",
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Append a verified `SessionEvent` to the local store.
+    pub fn append_event(&self, event: &SessionEvent) -> Result<(), AuditError> {
+        tuna_remote_protocol::verify_single_event(event)?;
+        let cbor_blob = encode_canonical_cbor(event)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sessions (session_id, created_at_ms) VALUES (?1, ?2)",
+            params![event.session_id, event.ts as i64],
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO events (session_id, author, seq, ts, event_type, cbor_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.session_id,
+                event.author.as_slice(),
+                event.seq as i64,
+                event.ts as i64,
+                event.event_type.as_str(),
+                cbor_blob
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load and cryptographically verify all events for `session_id`.
+    pub fn load_verified(&self, session_id: &str) -> Result<Vec<SessionEvent>, AuditError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cbor_blob FROM events WHERE session_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut events = Vec::new();
+        for row in rows {
+            let blob = row?;
+            let ev: SessionEvent = ciborium::de::from_reader(blob.as_slice())
+                .map_err(|e| AuditError::Codec(e.to_string()))?;
+            events.push(ev);
+        }
+        verify_event_chain(session_id, &events)?;
+        Ok(events)
+    }
+
+    /// Sync peer events into local store, verify chain integrity, and report comparison.
+    pub fn sync_peer_events(
+        &self,
+        session_id: &str,
+        peer_events: &[SessionEvent],
+    ) -> Result<LogComparison, AuditError> {
+        verify_event_chain(session_id, peer_events)?;
+        let existing = self.load_verified(session_id)?;
+        let cmp = compare_peer_logs(session_id, &existing, peer_events)?;
+        for ev in peer_events {
+            self.append_event(ev)?;
+        }
+        Ok(cmp)
+    }
+
+    /// List all local sessions with verification status.
+    pub fn list_sessions(&self) -> Result<Vec<StoredSessionSummary>, AuditError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.session_id, s.created_at_ms, COUNT(e.id)
+             FROM sessions s
+             LEFT JOIN events e ON e.session_id = s.session_id
+             GROUP BY s.session_id
+             ORDER BY s.created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as u64,
+                row.get::<_, i64>(2)? as usize,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (session_id, created_at_ms, event_count) = r?;
+            let verified = self.load_verified(&session_id).is_ok();
+            out.push(StoredSessionSummary {
+                session_id,
+                created_at_ms,
+                event_count,
+                verified,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Prune local sessions older than `retention_days` (default 30 days, Q5).
+    /// Deleting local copies never affects the remote peer's copy.
+    pub fn prune_expired(&self, now_ms: u64, retention_days: u64) -> Result<usize, AuditError> {
+        let cutoff = now_ms.saturating_sub(retention_days.saturating_mul(MS_PER_DAY));
+        let deleted = self.conn.execute(
+            "DELETE FROM sessions WHERE created_at_ms < ?1",
+            params![cutoff as i64],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Per-session "Delete local copy" action (Q5). Never touches the peer's copy.
+    pub fn delete_local_session(&self, session_id: &str) -> Result<bool, AuditError> {
+        let rows = self.conn.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(rows > 0)
+    }
+}
+
+/// Encrypt a bounded UTF-8 chat message for inclusion in a `chat.message` event.
+pub fn encrypt_chat_payload(
+    cipher: &ChatGroupCipher,
+    session_id: &str,
+    author: &[u8; 32],
+    seq: u64,
+    plaintext: &str,
+) -> Result<SessionEventPayload, AuditError> {
+    if plaintext.len() > MAX_CHAT_TEXT_BYTES {
+        return Err(AuditError::ChatTooLong);
+    }
+    let encrypted = cipher
+        .encrypt_chat(session_id, author, seq, plaintext)
+        .map_err(|e| AuditError::ChatCrypto(e.to_string()))?;
+    Ok(SessionEventPayload::ChatMessage { encrypted })
+}
+
+/// Decrypt a `chat.message` event payload using our session HPKE cipher.
+pub fn decrypt_chat_event(
+    cipher: &ChatGroupCipher,
+    event: &SessionEvent,
+) -> Result<String, AuditError> {
+    let SessionEventPayload::ChatMessage { encrypted } = &event.payload else {
+        return Err(AuditError::ChatCrypto("not a chat.message event".into()));
+    };
+    let text = cipher
+        .decrypt_chat(&event.session_id, &event.author, event.seq, encrypted)
+        .map_err(|e| AuditError::ChatCrypto(e.to_string()))?;
+    if text.len() > MAX_CHAT_TEXT_BYTES {
+        return Err(AuditError::ChatTooLong);
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuna_remote_protocol::{SessionIdentityKey, SessionLogBuilder};
+
+    #[test]
+    fn sqlite_audit_store_verifies_syncs_prunes_and_deletes_locally() {
+        let store = LocalAuditStore::open_in_memory().unwrap();
+        let sid_old = "sr-OLD001";
+        let sid_new = "sr-NEW001";
+
+        let mut old_log = SessionLogBuilder::new(sid_old.into(), SessionIdentityKey::generate());
+        let ev_old = old_log
+            .append(
+                1_000,
+                SessionEventPayload::CodeIssued {
+                    session_id: sid_old.into(),
+                    expires_at: 601_000,
+                },
+            )
+            .unwrap();
+        store.append_event(&ev_old).unwrap();
+
+        let now = 40 * MS_PER_DAY;
+        let mut new_log = SessionLogBuilder::new(sid_new.into(), SessionIdentityKey::generate());
+        let ev_new = new_log
+            .append(
+                now,
+                SessionEventPayload::CodeIssued {
+                    session_id: sid_new.into(),
+                    expires_at: now + 600_000,
+                },
+            )
+            .unwrap();
+        store.append_event(&ev_new).unwrap();
+
+        // 30-day auto-prune removes sid_old, preserves sid_new
+        let pruned = store.prune_expired(now, DEFAULT_RETENTION_DAYS).unwrap();
+        assert_eq!(pruned, 1);
+        let summaries = store.list_sessions().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, sid_new);
+        assert!(summaries[0].verified);
+
+        // Local delete removes sid_new
+        assert!(store.delete_local_session(sid_new).unwrap());
+        assert!(store.list_sessions().unwrap().is_empty());
+    }
+}

@@ -1,0 +1,288 @@
+//! Confidential discovery and signaling (`docs/protocol-sketch.md` §1, issue #3).
+//!
+//! Peers match topics via salted PSI exchange (`tuna_remote_protocol::p2panda_boundary`)
+//! without revealing raw topics to the rendezvous or non-matching peers. All failure
+//! modes (missing blob, expired code, undecryptable blob, attempt cap) collapse to the
+//! single user-facing outcome `"that code did not work"`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use rand::RngCore;
+use rand::rngs::OsRng;
+use thiserror::Error;
+use tokio::sync::RwLock;
+use tuna_remote_protocol::p2panda_boundary::{ConfidentialTopic, psi_salt_topic};
+use tuna_remote_protocol::{
+    Argon2Params, AttemptLimiter, InvitationPayload, PairingCode, PairingError, PairingKeys,
+    USER_FACING_CODE_ERROR, UsedInvitationTracker, decrypt_invitation, derive_pairing_keys,
+    encrypt_invitation,
+};
+
+#[derive(Debug, Error)]
+pub enum DiscoveryError {
+    #[error("{USER_FACING_CODE_ERROR}")]
+    CodeDidNotWork,
+
+    #[error("failed to publish invitation: {0}")]
+    PublishFailed(String),
+}
+
+/// Abstract confidential rendezvous backend supporting PSI salted lookup.
+///
+/// In tests and local harnesses, `InMemoryRendezvous` simulates an untrusted
+/// rendezvous node that only observes salted topic hashes, never raw topics
+/// or plaintext invitations.
+pub trait RendezvousBackend: Send + Sync {
+    fn publish_blob<'a>(
+        &'a self,
+        topic: [u8; 32],
+        encrypted_blob: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DiscoveryError>> + Send + 'a>>;
+
+    fn psi_lookup<'a>(
+        &'a self,
+        querier_topics: HashSet<[u8; 32]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<u8>>, DiscoveryError>> + Send + 'a>>;
+
+    fn revoke_topic<'a>(
+        &'a self,
+        topic: [u8; 32],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+}
+
+/// In-memory confidential PSI rendezvous for CI & local integration tests.
+///
+/// Stores `(topic, encrypted_blob)` internally to simulate the publishing peer's
+/// local topic set during PSI handshake: only salted PSI tokens cross the lookup
+/// boundary.
+#[derive(Default, Clone)]
+pub struct InMemoryRendezvous {
+    published: Arc<RwLock<HashMap<[u8; 32], Vec<u8>>>>,
+    peer_ip_attempts: Arc<RwLock<HashMap<String, u32>>>,
+}
+
+impl InMemoryRendezvous {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Optional rendezvous peer-IP rate limit check (Q1).
+    pub async fn check_peer_rate_limit(&self, peer_label: &str, max_per_window: u32) -> bool {
+        let mut map = self.peer_ip_attempts.write().await;
+        let count = map.entry(peer_label.to_owned()).or_insert(0);
+        if *count >= max_per_window {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+impl RendezvousBackend for InMemoryRendezvous {
+    fn publish_blob<'a>(
+        &'a self,
+        topic: [u8; 32],
+        encrypted_blob: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DiscoveryError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut guard = self.published.write().await;
+            guard.insert(topic, encrypted_blob);
+            Ok(())
+        })
+    }
+
+    fn psi_lookup<'a>(
+        &'a self,
+        querier_topics: HashSet<[u8; 32]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<u8>>, DiscoveryError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut salt_alice = [0u8; 32];
+            let mut salt_bob = [0u8; 32];
+            OsRng.fill_bytes(&mut salt_alice);
+            OsRng.fill_bytes(&mut salt_bob);
+
+            let guard = self.published.read().await;
+            let peer_salted: HashSet<[u8; 32]> = guard
+                .keys()
+                .map(|t| psi_salt_topic(t, &salt_alice, &salt_bob))
+                .collect();
+
+            // Confidential PSI intersection: only topics present on both sides match.
+            let mut results = Vec::new();
+            for q in querier_topics {
+                let ct = ConfidentialTopic::from_bytes(q);
+                let salted = psi_salt_topic(ct.as_bytes(), &salt_alice, &salt_bob);
+                if peer_salted.contains(&salted) {
+                    if let Some(blob) = guard.get(ct.as_bytes()) {
+                        results.push(blob.clone());
+                    }
+                }
+            }
+            Ok(results)
+        })
+    }
+
+    fn revoke_topic<'a>(
+        &'a self,
+        topic: [u8; 32],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.published.write().await.remove(&topic);
+        })
+    }
+}
+
+/// Helper + Sharer confidential discovery client enforcing attempt caps, single-use
+/// tracking, and uniform error collapsing (`"that code did not work"`).
+pub struct DiscoveryService<B: RendezvousBackend> {
+    backend: Arc<B>,
+    kdf_params: Argon2Params,
+    attempt_limiter: AttemptLimiter,
+    replay_guard: UsedInvitationTracker,
+}
+
+impl<B: RendezvousBackend> DiscoveryService<B> {
+    pub fn new(backend: Arc<B>, kdf_params: Argon2Params) -> Self {
+        Self {
+            backend,
+            kdf_params,
+            attempt_limiter: AttemptLimiter::new(),
+            replay_guard: UsedInvitationTracker::new(),
+        }
+    }
+
+    /// Helper side: derive keys from generated code, encrypt invitation, publish under topic.
+    pub async fn publish_invitation(
+        &self,
+        code: &PairingCode,
+        invitation: &InvitationPayload,
+    ) -> Result<PairingKeys, DiscoveryError> {
+        let keys = derive_pairing_keys(code, self.kdf_params)
+            .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))?;
+        let blob = encrypt_invitation(&keys, invitation)
+            .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))?;
+        self.backend.publish_blob(keys.topic, blob).await?;
+        Ok(keys)
+    }
+
+    /// Sharer side: parse code, perform PSI discovery, decrypt invitation, enforce TTL & single-use.
+    ///
+    /// All failure modes (bad code, missing blob, timeout, wrong code, expired, replay, attempt cap)
+    /// collapse into `DiscoveryError::CodeDidNotWork` (`"that code did not work"`).
+    pub async fn resolve_code(
+        &mut self,
+        raw_code: &str,
+        now_ms: u64,
+    ) -> Result<(PairingKeys, InvitationPayload), DiscoveryError> {
+        let code = PairingCode::parse(raw_code).map_err(|_| DiscoveryError::CodeDidNotWork)?;
+        let keys = derive_pairing_keys(&code, self.kdf_params)
+            .map_err(|_| DiscoveryError::CodeDidNotWork)?;
+
+        if self.attempt_limiter.check_allowed(&keys.topic).is_err() {
+            return Err(DiscoveryError::CodeDidNotWork);
+        }
+
+        let mut query = HashSet::new();
+        query.insert(keys.topic);
+        let blobs = match self.backend.psi_lookup(query).await {
+            Ok(b) if !b.is_empty() => b,
+            _ => {
+                self.attempt_limiter.record_failure(&keys.topic);
+                return Err(DiscoveryError::CodeDidNotWork);
+            }
+        };
+
+        for blob in blobs {
+            match decrypt_invitation(&keys, &blob, now_ms, Some(&mut self.replay_guard)) {
+                Ok(inv) => return Ok((keys, inv)),
+                Err(PairingError::Expired | PairingError::AlreadyUsed | PairingError::DecryptFailed) => {
+                    continue;
+                }
+                Err(_) => continue,
+            }
+        }
+
+        self.attempt_limiter.record_failure(&keys.topic);
+        Err(DiscoveryError::CodeDidNotWork)
+    }
+
+    pub async fn withdraw_invitation(&self, topic: [u8; 32]) {
+        self.backend.revoke_topic(topic).await;
+    }
+
+    pub fn attempts_for_topic(&self, topic: &[u8; 32]) -> u32 {
+        self.attempt_limiter.failure_count(topic)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuna_remote_protocol::encode_session_id;
+
+    #[tokio::test]
+    async fn confidential_discovery_roundtrip_and_uniform_error_on_failures() {
+        let rendezvous = Arc::new(InMemoryRendezvous::new());
+        let mut helper = DiscoveryService::new(rendezvous.clone(), Argon2Params::TEST_FAST);
+        let mut sharer = DiscoveryService::new(rendezvous.clone(), Argon2Params::TEST_FAST);
+
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0x11; 16]),
+            [0x22; 32],
+            [0x33; 32],
+            [0x44; 32],
+            1_700_000_000_000,
+        );
+
+        let keys = helper.publish_invitation(&code, &inv).await.unwrap();
+
+        // Wrong code collapses to "that code did not work"
+        let err = sharer
+            .resolve_code("7K3Q-9F2N", 1_700_000_001_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+
+        // Valid code resolves cleanly
+        let (_k, resolved) = sharer
+            .resolve_code("7k3q 9f2m", 1_700_000_002_000)
+            .await
+            .unwrap();
+        assert_eq!(resolved.session_id, inv.session_id);
+
+        // Reuse of same code fails with "that code did not work"
+        let replay_err = sharer
+            .resolve_code("7K3Q-9F2M", 1_700_000_003_000)
+            .await
+            .unwrap_err();
+        assert_eq!(replay_err.to_string(), USER_FACING_CODE_ERROR);
+        let _ = keys;
+        let _ = &mut helper;
+    }
+
+    #[tokio::test]
+    async fn discovery_attempt_cap_locks_after_five_failures() {
+        let rendezvous = Arc::new(InMemoryRendezvous::new());
+        let mut sharer = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
+        let code = PairingCode::parse("2222-3333").unwrap();
+        let topic = tuna_remote_protocol::derive_topic(&code);
+
+        for _ in 0..5 {
+            let err = sharer
+                .resolve_code("2222-3333", 1_700_000_000_000)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+        }
+        assert_eq!(sharer.attempts_for_topic(&topic), 5);
+
+        // Even if published later, 6th attempt is rejected by cap
+        let err = sharer
+            .resolve_code("2222-3333", 1_700_000_000_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+    }
+}

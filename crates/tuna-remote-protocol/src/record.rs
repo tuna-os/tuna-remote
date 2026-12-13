@@ -1,0 +1,701 @@
+//! Session record schema: canonical CBOR events, Ed25519 signatures,
+//! BLAKE3 hash chaining, and strict verification (`docs/protocol-sketch.md` §2).
+
+use std::collections::HashMap;
+use std::fmt;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use zeroize::Zeroize;
+
+/// All 15 session event types defined in `docs/protocol-sketch.md` §2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionEventType {
+    #[serde(rename = "code.issued")]
+    CodeIssued,
+    #[serde(rename = "discovery.completed")]
+    DiscoveryCompleted,
+    #[serde(rename = "session.opened")]
+    SessionOpened,
+    #[serde(rename = "consent.view.requested")]
+    ConsentViewRequested,
+    #[serde(rename = "consent.view.granted")]
+    ConsentViewGranted,
+    #[serde(rename = "consent.view.denied")]
+    ConsentViewDenied,
+    #[serde(rename = "control.requested")]
+    ControlRequested,
+    #[serde(rename = "control.granted")]
+    ControlGranted,
+    #[serde(rename = "control.denied")]
+    ControlDenied,
+    #[serde(rename = "control.released")]
+    ControlReleased,
+    #[serde(rename = "chat.message")]
+    ChatMessage,
+    #[serde(rename = "media.started")]
+    MediaStarted,
+    #[serde(rename = "media.stopped")]
+    MediaStopped,
+    #[serde(rename = "session.ended")]
+    SessionEnded,
+    #[serde(rename = "session.revoked")]
+    SessionRevoked,
+}
+
+impl SessionEventType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeIssued => "code.issued",
+            Self::DiscoveryCompleted => "discovery.completed",
+            Self::SessionOpened => "session.opened",
+            Self::ConsentViewRequested => "consent.view.requested",
+            Self::ConsentViewGranted => "consent.view.granted",
+            Self::ConsentViewDenied => "consent.view.denied",
+            Self::ControlRequested => "control.requested",
+            Self::ControlGranted => "control.granted",
+            Self::ControlDenied => "control.denied",
+            Self::ControlReleased => "control.released",
+            Self::ChatMessage => "chat.message",
+            Self::MediaStarted => "media.started",
+            Self::MediaStopped => "media.stopped",
+            Self::SessionEnded => "session.ended",
+            Self::SessionRevoked => "session.revoked",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlReleaseReason {
+    #[serde(rename = "helper_done")]
+    HelperDone,
+    #[serde(rename = "sharer_revoked")]
+    SharerRevoked,
+    #[serde(rename = "timeout")]
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaMode {
+    #[serde(rename = "view")]
+    View,
+    #[serde(rename = "control")]
+    Control,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionEndReason {
+    #[serde(rename = "sharer_ended")]
+    SharerEnded,
+    #[serde(rename = "helper_ended")]
+    HelperEnded,
+    #[serde(rename = "error")]
+    Error,
+}
+
+/// Encrypted chat ciphertext envelope stored inside `chat.message` payloads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedChatBlob {
+    /// HPKE KEM ephemeral encapsulation output.
+    #[serde(with = "serde_bytes")]
+    pub kem_output: Vec<u8>,
+    /// ChaCha20-Poly1305 ciphertext of the UTF-8 chat text.
+    #[serde(with = "serde_bytes")]
+    pub ciphertext: Vec<u8>,
+}
+
+/// Typed event payload matching `docs/protocol-sketch.md` §2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionEventPayload {
+    CodeIssued {
+        session_id: String,
+        expires_at: u64,
+    },
+    DiscoveryCompleted {
+        session_id: String,
+        relay_used: bool,
+    },
+    SessionOpened {
+        session_id: String,
+        helper_endpoint: [u8; 32],
+        sharer_endpoint: [u8; 32],
+    },
+    ConsentViewRequested {
+        session_id: String,
+    },
+    ConsentViewGranted {
+        session_id: String,
+        /// Opaque portal session handle (never a restore token).
+        portal_session: String,
+    },
+    ConsentViewDenied {
+        session_id: String,
+        reason: String,
+    },
+    ControlRequested {
+        session_id: String,
+    },
+    ControlGranted {
+        session_id: String,
+    },
+    ControlDenied {
+        session_id: String,
+    },
+    ControlReleased {
+        session_id: String,
+        reason: ControlReleaseReason,
+    },
+    ChatMessage {
+        encrypted: EncryptedChatBlob,
+    },
+    MediaStarted {
+        session_id: String,
+        mode: MediaMode,
+    },
+    MediaStopped {
+        session_id: String,
+        reason: String,
+    },
+    SessionEnded {
+        session_id: String,
+        reason: SessionEndReason,
+    },
+    SessionRevoked {
+        session_id: String,
+        reason: String,
+    },
+}
+
+impl SessionEventPayload {
+    pub fn event_type(&self) -> SessionEventType {
+        match self {
+            Self::CodeIssued { .. } => SessionEventType::CodeIssued,
+            Self::DiscoveryCompleted { .. } => SessionEventType::DiscoveryCompleted,
+            Self::SessionOpened { .. } => SessionEventType::SessionOpened,
+            Self::ConsentViewRequested { .. } => SessionEventType::ConsentViewRequested,
+            Self::ConsentViewGranted { .. } => SessionEventType::ConsentViewGranted,
+            Self::ConsentViewDenied { .. } => SessionEventType::ConsentViewDenied,
+            Self::ControlRequested { .. } => SessionEventType::ControlRequested,
+            Self::ControlGranted { .. } => SessionEventType::ControlGranted,
+            Self::ControlDenied { .. } => SessionEventType::ControlDenied,
+            Self::ControlReleased { .. } => SessionEventType::ControlReleased,
+            Self::ChatMessage { .. } => SessionEventType::ChatMessage,
+            Self::MediaStarted { .. } => SessionEventType::MediaStarted,
+            Self::MediaStopped { .. } => SessionEventType::MediaStopped,
+            Self::SessionEnded { .. } => SessionEventType::SessionEnded,
+            Self::SessionRevoked { .. } => SessionEventType::SessionRevoked,
+        }
+    }
+}
+
+/// Unsigned canonical body of a `SessionEvent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UnsignedEventBody {
+    seq: u64,
+    author: [u8; 32],
+    session_id: String,
+    ts: u64,
+    event_type: SessionEventType,
+    payload: SessionEventPayload,
+    prev: Option<[u8; 32]>,
+}
+
+/// Signed, hash-chained session audit event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEvent {
+    pub seq: u64,
+    pub author: [u8; 32],
+    pub session_id: String,
+    pub ts: u64,
+    #[serde(rename = "type")]
+    pub event_type: SessionEventType,
+    pub payload: SessionEventPayload,
+    pub prev: Option<[u8; 32]>,
+    #[serde(with = "serde_bytes")]
+    pub sig: Vec<u8>,
+}
+
+impl SessionEvent {
+    /// Deterministic canonical CBOR bytes of the unsigned body (used for signing).
+    pub fn canonical_unsigned_bytes(&self) -> Result<Vec<u8>, RecordVerifyError> {
+        let body = UnsignedEventBody {
+            seq: self.seq,
+            author: self.author,
+            session_id: self.session_id.clone(),
+            ts: self.ts,
+            event_type: self.event_type,
+            payload: self.payload.clone(),
+            prev: self.prev,
+        };
+        encode_canonical_cbor(&body)
+    }
+
+    /// Deterministic canonical CBOR bytes of the full signed event (used for `prev` hashing).
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, RecordVerifyError> {
+        encode_canonical_cbor(self)
+    }
+
+    /// BLAKE3 hash of this full signed event.
+    pub fn event_hash(&self) -> Result<[u8; 32], RecordVerifyError> {
+        let bytes = self.canonical_bytes()?;
+        Ok(*blake3::hash(&bytes).as_bytes())
+    }
+}
+
+/// Canonical CBOR encoder enforcing deterministic map-key ordering (RFC 8949 §4.2).
+pub fn encode_canonical_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, RecordVerifyError> {
+    let val = ciborium::value::Value::serialized(value)
+        .map_err(|e| RecordVerifyError::Serialization(e.to_string()))?;
+    let canonical = canonicalize_cbor_value(val)?;
+    let mut out = Vec::new();
+    ciborium::ser::into_writer(&canonical, &mut out)
+        .map_err(|e| RecordVerifyError::Serialization(e.to_string()))?;
+    Ok(out)
+}
+
+fn canonicalize_cbor_value(val: ciborium::value::Value) -> Result<ciborium::value::Value, RecordVerifyError> {
+    use ciborium::value::Value;
+    match val {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(canonicalize_cbor_value(item)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Map(entries) => {
+            let mut encoded_entries = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let ck = canonicalize_cbor_value(k)?;
+                let cv = canonicalize_cbor_value(v)?;
+                let mut k_bytes = Vec::new();
+                ciborium::ser::into_writer(&ck, &mut k_bytes)
+                    .map_err(|e| RecordVerifyError::Serialization(e.to_string()))?;
+                encoded_entries.push((k_bytes, ck, cv));
+            }
+            // RFC 8949 deterministic CBOR ordering: length first, then lexicographical bytes.
+            encoded_entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+            Ok(Value::Map(
+                encoded_entries.into_iter().map(|(_, k, v)| (k, v)).collect(),
+            ))
+        }
+        Value::Tag(tag, inner) => Ok(Value::Tag(tag, Box::new(canonicalize_cbor_value(*inner)?))),
+        other => Ok(other),
+    }
+}
+
+/// Per-session Ed25519 identity keypair, discarded and zeroized when the session ends.
+pub struct SessionIdentityKey {
+    secret_bytes: [u8; 32],
+    verifying: VerifyingKey,
+}
+
+impl SessionIdentityKey {
+    /// Generate a fresh per-session Ed25519 signing keypair.
+    pub fn generate() -> Self {
+        let mut signing = SigningKey::generate(&mut OsRng);
+        let verifying = signing.verifying_key();
+        let secret_bytes = signing.to_bytes();
+        signing = SigningKey::from_bytes(&[0u8; 32]);
+        let _ = signing;
+        Self {
+            secret_bytes,
+            verifying,
+        }
+    }
+
+    pub fn from_bytes(secret_bytes: [u8; 32]) -> Self {
+        let signing = SigningKey::from_bytes(&secret_bytes);
+        let verifying = signing.verifying_key();
+        Self {
+            secret_bytes,
+            verifying,
+        }
+    }
+
+    pub fn public_bytes(&self) -> [u8; 32] {
+        self.verifying.to_bytes()
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        let signing = SigningKey::from_bytes(&self.secret_bytes);
+        signing.sign(msg).to_bytes()
+    }
+}
+
+impl Drop for SessionIdentityKey {
+    fn drop(&mut self) {
+        self.secret_bytes.zeroize();
+    }
+}
+
+impl fmt::Debug for SessionIdentityKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionIdentityKey")
+            .field("public", &hex::encode(self.public_bytes()))
+            .finish()
+    }
+}
+
+/// Builder maintaining sequence and `prev` hash for a single author's session log.
+pub struct SessionLogBuilder {
+    session_id: String,
+    key: SessionIdentityKey,
+    next_seq: u64,
+    last_hash: Option<[u8; 32]>,
+}
+
+impl SessionLogBuilder {
+    pub fn new(session_id: String, key: SessionIdentityKey) -> Self {
+        Self {
+            session_id,
+            key,
+            next_seq: 0,
+            last_hash: None,
+        }
+    }
+
+    pub fn author_public_bytes(&self) -> [u8; 32] {
+        self.key.public_bytes()
+    }
+
+    pub fn append(
+        &mut self,
+        ts: u64,
+        payload: SessionEventPayload,
+    ) -> Result<SessionEvent, RecordVerifyError> {
+        let event_type = payload.event_type();
+        let mut event = SessionEvent {
+            seq: self.next_seq,
+            author: self.key.public_bytes(),
+            session_id: self.session_id.clone(),
+            ts,
+            event_type,
+            payload,
+            prev: self.last_hash,
+            sig: Vec::new(),
+        };
+        let unsigned = event.canonical_unsigned_bytes()?;
+        event.sig = self.key.sign(&unsigned).to_vec();
+        self.last_hash = Some(event.event_hash()?);
+        self.next_seq += 1;
+        Ok(event)
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum RecordVerifyError {
+    #[error("serialization failure: {0}")]
+    Serialization(String),
+
+    #[error("invalid author public key")]
+    InvalidAuthorKey,
+
+    #[error("invalid signature format or verification failed at seq {seq}")]
+    BadSignature { seq: u64 },
+
+    #[error("event type mismatch at seq {seq}: header={header:?}, payload={payload:?}")]
+    TypePayloadMismatch {
+        seq: u64,
+        header: SessionEventType,
+        payload: SessionEventType,
+    },
+
+    #[error("session_id mismatch at seq {seq}: expected {expected}, got {got}")]
+    SessionIdMismatch {
+        seq: u64,
+        expected: String,
+        got: String,
+    },
+
+    #[error("sequence gap or reordering for author: expected seq {expected}, got {got}")]
+    SequenceMismatch { expected: u64, got: u64 },
+
+    #[error("broken prev hash chain at seq {seq}")]
+    BrokenHashChain { seq: u64 },
+
+    #[error("restore tokens are prohibited in v1 audit events")]
+    RestoreTokenProhibited,
+}
+
+/// Verify a single event's signature, type/payload consistency, and restore-token prohibition.
+pub fn verify_single_event(event: &SessionEvent) -> Result<(), RecordVerifyError> {
+    if event.event_type != event.payload.event_type() {
+        return Err(RecordVerifyError::TypePayloadMismatch {
+            seq: event.seq,
+            header: event.event_type,
+            payload: event.payload.event_type(),
+        });
+    }
+    if let SessionEventPayload::ConsentViewGranted { portal_session, .. } = &event.payload {
+        if portal_session.contains("restore_token") || portal_session.is_empty() {
+            return Err(RecordVerifyError::RestoreTokenProhibited);
+        }
+    }
+
+    let vk = VerifyingKey::from_bytes(&event.author)
+        .map_err(|_| RecordVerifyError::InvalidAuthorKey)?;
+    let sig_bytes: [u8; 64] = event
+        .sig
+        .as_slice()
+        .try_into()
+        .map_err(|_| RecordVerifyError::BadSignature { seq: event.seq })?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let unsigned = event.canonical_unsigned_bytes()?;
+    vk.verify(&unsigned, &sig)
+        .map_err(|_| RecordVerifyError::BadSignature { seq: event.seq })?;
+    Ok(())
+}
+
+/// Verify an entire multi-author session log: signatures, per-author sequence numbers,
+/// `prev` hash-chain continuity, and uniform `session_id`.
+pub fn verify_event_chain(
+    expected_session_id: &str,
+    events: &[SessionEvent],
+) -> Result<(), RecordVerifyError> {
+    let mut author_state: HashMap<[u8; 32], (u64, [u8; 32])> = HashMap::new();
+
+    for event in events {
+        if event.session_id != expected_session_id {
+            return Err(RecordVerifyError::SessionIdMismatch {
+                seq: event.seq,
+                expected: expected_session_id.to_owned(),
+                got: event.session_id.clone(),
+            });
+        }
+        verify_single_event(event)?;
+
+        match author_state.get(&event.author) {
+            None => {
+                if event.seq != 0 {
+                    return Err(RecordVerifyError::SequenceMismatch {
+                        expected: 0,
+                        got: event.seq,
+                    });
+                }
+                if event.prev.is_some() {
+                    return Err(RecordVerifyError::BrokenHashChain { seq: event.seq });
+                }
+            }
+            Some((expected_seq, expected_prev)) => {
+                if event.seq != *expected_seq {
+                    return Err(RecordVerifyError::SequenceMismatch {
+                        expected: *expected_seq,
+                        got: event.seq,
+                    });
+                }
+                if event.prev != Some(*expected_prev) {
+                    return Err(RecordVerifyError::BrokenHashChain { seq: event.seq });
+                }
+            }
+        }
+
+        let hash = event.event_hash()?;
+        author_state.insert(event.author, (event.seq + 1, hash));
+    }
+
+    Ok(())
+}
+
+/// Compare local and peer copies of a session log to detect silent deletion or equivocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogComparison {
+    InSync,
+    LocalBehind { author: [u8; 32], local_count: usize, peer_count: usize },
+    PeerBehind { author: [u8; 32], local_count: usize, peer_count: usize },
+    Diverged { author: [u8; 32], seq: u64 },
+}
+
+pub fn compare_peer_logs(
+    session_id: &str,
+    local: &[SessionEvent],
+    peer: &[SessionEvent],
+) -> Result<LogComparison, RecordVerifyError> {
+    verify_event_chain(session_id, local)?;
+    verify_event_chain(session_id, peer)?;
+
+    let mut local_by_author: HashMap<[u8; 32], Vec<&SessionEvent>> = HashMap::new();
+    let mut peer_by_author: HashMap<[u8; 32], Vec<&SessionEvent>> = HashMap::new();
+    for ev in local {
+        local_by_author.entry(ev.author).or_default().push(ev);
+    }
+    for ev in peer {
+        peer_by_author.entry(ev.author).or_default().push(ev);
+    }
+
+    for (author, l_events) in &local_by_author {
+        let p_events = peer_by_author.get(author).map(Vec::as_slice).unwrap_or(&[]);
+        let shared = l_events.len().min(p_events.len());
+        for i in 0..shared {
+            if l_events[i].event_hash()? != p_events[i].event_hash()? {
+                return Ok(LogComparison::Diverged {
+                    author: *author,
+                    seq: l_events[i].seq,
+                });
+            }
+        }
+        if l_events.len() < p_events.len() {
+            return Ok(LogComparison::LocalBehind {
+                author: *author,
+                local_count: l_events.len(),
+                peer_count: p_events.len(),
+            });
+        }
+        if l_events.len() > p_events.len() {
+            return Ok(LogComparison::PeerBehind {
+                author: *author,
+                local_count: l_events.len(),
+                peer_count: p_events.len(),
+            });
+        }
+    }
+    for (author, p_events) in &peer_by_author {
+        if !local_by_author.contains_key(author) {
+            return Ok(LogComparison::LocalBehind {
+                author: *author,
+                local_count: 0,
+                peer_count: p_events.len(),
+            });
+        }
+    }
+
+    Ok(LogComparison::InSync)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_log() -> (String, Vec<SessionEvent>) {
+        let sid = "sr-TESTSESSION001".to_owned();
+        let mut helper = SessionLogBuilder::new(sid.clone(), SessionIdentityKey::generate());
+        let mut sharer = SessionLogBuilder::new(sid.clone(), SessionIdentityKey::generate());
+
+        let e0 = helper
+            .append(
+                1000,
+                SessionEventPayload::CodeIssued {
+                    session_id: sid.clone(),
+                    expires_at: 601_000,
+                },
+            )
+            .unwrap();
+        let s0 = sharer
+            .append(
+                2000,
+                SessionEventPayload::DiscoveryCompleted {
+                    session_id: sid.clone(),
+                    relay_used: false,
+                },
+            )
+            .unwrap();
+        let e1 = helper
+            .append(
+                3000,
+                SessionEventPayload::ConsentViewRequested {
+                    session_id: sid.clone(),
+                },
+            )
+            .unwrap();
+        let s1 = sharer
+            .append(
+                4000,
+                SessionEventPayload::ConsentViewGranted {
+                    session_id: sid.clone(),
+                    portal_session: "portal-handle-1".into(),
+                },
+            )
+            .unwrap();
+        let s2 = sharer
+            .append(
+                5000,
+                SessionEventPayload::SessionRevoked {
+                    session_id: sid.clone(),
+                    reason: "sharer clicked end".into(),
+                },
+            )
+            .unwrap();
+
+        (sid, vec![e0, s0, e1, s1, s2])
+    }
+
+    #[test]
+    fn valid_chain_verifies_and_all_15_event_types_serialize() {
+        let (sid, events) = sample_log();
+        verify_event_chain(&sid, &events).unwrap();
+
+        // Confirm all 15 event type variants have distinct canonical names.
+        let all = [
+            SessionEventType::CodeIssued,
+            SessionEventType::DiscoveryCompleted,
+            SessionEventType::SessionOpened,
+            SessionEventType::ConsentViewRequested,
+            SessionEventType::ConsentViewGranted,
+            SessionEventType::ConsentViewDenied,
+            SessionEventType::ControlRequested,
+            SessionEventType::ControlGranted,
+            SessionEventType::ControlDenied,
+            SessionEventType::ControlReleased,
+            SessionEventType::ChatMessage,
+            SessionEventType::MediaStarted,
+            SessionEventType::MediaStopped,
+            SessionEventType::SessionEnded,
+            SessionEventType::SessionRevoked,
+        ];
+        let set: std::collections::HashSet<&str> = all.iter().map(|t| t.as_str()).collect();
+        assert_eq!(set.len(), 15);
+    }
+
+    #[test]
+    fn tamper_payload_is_caught_by_signature_verification() {
+        let (sid, mut events) = sample_log();
+        events[3].payload = SessionEventPayload::ConsentViewGranted {
+            session_id: sid.clone(),
+            portal_session: "tampered-handle".into(),
+        };
+        assert!(matches!(
+            verify_event_chain(&sid, &events),
+            Err(RecordVerifyError::BadSignature { seq: 1 })
+        ));
+    }
+
+    #[test]
+    fn reordered_events_are_caught() {
+        let (sid, mut events) = sample_log();
+        // Swap helper seq 0 and seq 1
+        events.swap(0, 2);
+        assert!(matches!(
+            verify_event_chain(&sid, &events),
+            Err(RecordVerifyError::SequenceMismatch { expected: 0, got: 1 })
+        ));
+    }
+
+    #[test]
+    fn bad_signature_and_deleted_event_are_caught() {
+        let (sid, mut events) = sample_log();
+        events[0].sig[0] ^= 0xFF;
+        assert!(matches!(
+            verify_event_chain(&sid, &events),
+            Err(RecordVerifyError::BadSignature { seq: 0 })
+        ));
+
+        let (sid2, mut events2) = sample_log();
+        events2.remove(1); // Delete sharer seq 0
+        assert!(matches!(
+            verify_event_chain(&sid2, &events2),
+            Err(RecordVerifyError::SequenceMismatch { expected: 0, got: 1 })
+        ));
+    }
+
+    #[test]
+    fn peer_log_comparison_detects_missing_events() {
+        let (sid, events) = sample_log();
+        let truncated = events[..events.len() - 1].to_vec();
+        assert!(matches!(
+            compare_peer_logs(&sid, &truncated, &events).unwrap(),
+            LogComparison::LocalBehind { .. }
+        ));
+    }
+}
