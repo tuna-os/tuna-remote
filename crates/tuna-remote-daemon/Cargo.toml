@@ -13,7 +13,7 @@ default = []
 media-gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:pipewire"]
 
 [dependencies]
-tuna-remote-protocol = { path = "../tuna-remote-protocol" }
+tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }
 
 ashpd.workspace = true
 blake3.workspace = true

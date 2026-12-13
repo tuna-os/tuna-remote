@@ -46,6 +46,14 @@ pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i3
         .application_id("org.tunaos.Remote")
         .build();
 
+    let quit_action = gtk4::gio::SimpleAction::new("quit", None);
+    let app_for_quit = app.clone();
+    quit_action.connect_activate(move |_, _| {
+        app_for_quit.quit();
+    });
+    app.add_action(&quit_action);
+    app.set_accels_for_action("app.quit", &["<primary>q"]);
+
     let smoke_cell = Rc::new(RefCell::new(smoke_dir));
     app.connect_activate(move |app| {
         let smoke = smoke_cell.borrow_mut().take();
@@ -91,15 +99,15 @@ fn build_main_window(
         .build();
     header.set_title_widget(Some(&switcher));
 
-    let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    root_box.append(&header);
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header);
 
     // Non-fine-print plain-language relay consent banner (`docs/security-model.md` §3).
     let relay_banner = adw::Banner::builder()
         .title(RELAY_CONSENT_NOTICE)
         .revealed(true)
         .build();
-    root_box.append(&relay_banner);
+    toolbar_view.add_top_bar(&relay_banner);
 
     // --- Tab 1: Get Help (Sharer Flow, #8) ---
     let (
@@ -146,14 +154,15 @@ fn build_main_window(
         "document-open-recent-symbolic",
     );
 
-    root_box.append(&stack);
+    toolbar_view.set_content(Some(&stack));
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Tuna Remote")
+        .width_request(360)
         .default_width(820)
         .default_height(720)
-        .content(&root_box)
+        .content(&toolbar_view)
         .build();
 
     // Probe TunaOS / GNOME portal capabilities asynchronously on startup.
@@ -212,11 +221,11 @@ fn build_sharer_page(
     let clamp = adw::Clamp::builder().maximum_size(560).build();
     let vbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(14)
-        .margin_top(20)
-        .margin_bottom(20)
-        .margin_start(16)
-        .margin_end(16)
+        .spacing(12)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
         .build();
 
     let intro = adw::StatusPage::builder()
@@ -380,6 +389,7 @@ fn build_helper_page(
     let viewer = gtk4::Picture::builder()
         .can_shrink(true)
         .height_request(280)
+        .tooltip_text("Remote screen viewer")
         .css_classes(["card"])
         .build();
 
@@ -455,10 +465,10 @@ fn build_audit_page() -> (gtk4::Widget, adw::PreferencesGroup) {
     let vbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(12)
-        .margin_top(20)
-        .margin_bottom(20)
-        .margin_start(16)
-        .margin_end(16)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
         .build();
 
     let retention = gtk4::Label::builder()
@@ -497,7 +507,7 @@ fn populate_audit_group(list_group: &adw::PreferencesGroup, extra_store: Option<
                     ))
                     .build();
                 let del_btn = gtk4::Button::builder()
-                    .label("Delete local copy")
+                    .label("Delete Local Copy")
                     .valign(gtk4::Align::Center)
                     .css_classes(["flat", "destructive-action"])
                     .build();

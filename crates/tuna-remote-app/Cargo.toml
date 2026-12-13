@@ -17,8 +17,8 @@ default = []
 gtk-ui = ["dep:gtk4", "dep:libadwaita", "tuna-remote-daemon/media-gst"]
 
 [dependencies]
-tuna-remote-protocol = { path = "../tuna-remote-protocol" }
-tuna-remote-daemon = { path = "../tuna-remote-daemon" }
+tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }
+tuna-remote-daemon = { path = "../tuna-remote-daemon", version = "0.1.0" }
 
 hex.workspace = true
 thiserror.workspace = true
