@@ -37,9 +37,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gallery"
           RUN_ID="${{ github.event.workflow_run.id }}"
           if [ -z "$RUN_ID" ]; then
-            RUN_ID="$(gh run list --workflow=ci.yml --branch=main --status=success --limit=1 --json databaseId --jq '.[0].databaseId')"
+            RUN_ID="$(gh run list -R "${{ github.repository }}" --workflow=ci.yml --branch=main --status=success --limit=1 --json databaseId --jq '.[0].databaseId')"
           fi
-          gh run download "$RUN_ID" -n tuna-remote-screenshots -D "$RUNNER_TEMP/gallery"
+          gh run download "$RUN_ID" -R "${{ github.repository }}" -n tuna-remote-screenshots -D "$RUNNER_TEMP/gallery"
       - name: Build gallery README and publish to screenshots branch
         env:
           GH_TOKEN: ${{ github.token }}
