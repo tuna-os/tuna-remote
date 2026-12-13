@@ -1,9 +1,36 @@
 //! Session record schema, pairing derivation, control-channel messages,
-//! and audit events for Tuna Remote.
+//! audit events, and p2panda isolation boundary for Tuna Remote.
 //!
-//! This crate is the isolation boundary for the p2panda dependency: all
-//! p2panda types live behind this crate's API, so swapping the sync layer
-//! out is a contained change. See `docs/protocol-sketch.md` and
-//! `docs/security-model.md`. No implementation yet; the sketch comes first.
+//! No crate outside `tuna-remote-protocol` imports `p2panda-*` directly.
 
 #![forbid(unsafe_code)]
+
+pub mod pairing;
+pub mod record;
+pub mod state;
+pub mod wire;
+
+#[cfg(feature = "p2panda")]
+pub mod p2panda_boundary;
+
+pub use pairing::{
+    benchmark_argon2id, compute_session_proof, decrypt_invitation, derive_enc_key, derive_enc_salt,
+    derive_pairing_keys, derive_topic, encode_session_id, encrypt_invitation,
+    encrypt_invitation_with_nonce, generate_session_id, verify_session_proof, Argon2Params,
+    AttemptLimiter, InvitationPayload, PairingCode, PairingError, PairingKeys, PeerRole,
+    UsedInvitationTracker, CROCKFORD_ALPHABET, DOMAIN_V1, MAX_CLOCK_SKEW_MS,
+    MAX_FAILED_ATTEMPTS_PER_TOPIC, PAIRING_CODE_LEN, PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
+};
+pub use record::{
+    compare_peer_logs, encode_canonical_cbor, verify_event_chain, verify_single_event,
+    ControlReleaseReason, EncryptedChatBlob, LogComparison, MediaMode, RecordVerifyError,
+    SessionEndReason, SessionEvent, SessionEventPayload, SessionEventType, SessionIdentityKey,
+    SessionLogBuilder,
+};
+pub use state::{ConsentTriad, SessionState, SessionStateMachine, StateError};
+pub use wire::{
+    decode_control_frame, decode_video_frame, encode_control_frame, encode_video_frame,
+    ControlMessage, HandshakeProofFrame, InputEvent, VideoFramePacket, WireError,
+    DEFAULT_PUBLIC_RELAYS, MAX_CHAT_TEXT_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES,
+    RELAY_CONSENT_NOTICE, TUNA_REMOTE_ALPN, V1_LIMITS_NOTICE,
+};

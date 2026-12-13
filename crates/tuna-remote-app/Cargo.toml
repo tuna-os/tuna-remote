@@ -2,10 +2,29 @@
 name = "tuna-remote-app"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Tuna Remote helper and sharer UI (GTK4/libadwaita)"
 
+[[bin]]
+name = "tuna-remote"
+path = "src/main.rs"
+
+[features]
+default = []
+gtk-ui = ["dep:gtk4", "dep:libadwaita", "tuna-remote-daemon/media-gst"]
+
 [dependencies]
-tuna-remote-protocol = { path = "../tuna-remote-protocol" }
+tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }
+tuna-remote-daemon = { path = "../tuna-remote-daemon", version = "0.1.0" }
+
+hex.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+gtk4 = { workspace = true, optional = true }
+libadwaita = { workspace = true, optional = true }

@@ -1,0 +1,71 @@
+name: Screenshots
+
+# Publishes CI-captured Flatpak screenshots and demo video/GIF from `ci.yml`
+# to the `screenshots` branch (mirroring tuna-os/escape-hatch).
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenshots
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download newest tuna-remote-screenshots artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gallery"
+          RUN_ID="${{ github.event.workflow_run.id }}"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$(gh run list --workflow=ci.yml --branch=main --status=success --limit=1 --json databaseId --jq '.[0].databaseId')"
+          fi
+          gh run download "$RUN_ID" -n tuna-remote-screenshots -D "$RUNNER_TEMP/gallery"
+      - name: Build gallery README and publish to screenshots branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/gallery
+        run: |
+          set -euo pipefail
+          cat > README.md <<'EOF'
+          # Tuna Remote CI Screenshots & Demo
+
+          Automatically captured from the Flatpak build under `xvfb-run` + `ffmpeg`.
+
+          ![Tuna Remote Demo](tuna-remote-demo.gif)
+
+          - [Full MP4 Demo](tuna-remote-demo.mp4)
+          - [01 Sharer Home](01-sharer-home.png)
+          - [02 Helper Pairing Code](02-helper-code.png)
+          - [03 Sharer Identity & View Consent](03-sharer-identity-consent.png)
+          - [04 Helper View-Only Session](04-helper-viewing.png)
+          - [05 Sharer Control Escalation Prompt](05-sharer-control-prompt.png)
+          - [06 Helper Controlling Session](06-helper-controlling.png)
+          - [07 Verified Audit Log](07-audit-log.png)
+          EOF
+          git init -q -b screenshots
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Screenshots and demo video from latest main CI run"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            push --force "https://github.com/$GITHUB_REPOSITORY.git" screenshots

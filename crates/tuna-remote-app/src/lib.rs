@@ -1,7 +1,14 @@
-//! Tuna Remote app: the GTK4/libadwaita helper and sharer UI.
-//!
-//! Talks to the daemon over D-Bus; owns no session state itself.
-//! No implementation yet; the protocol sketch comes first.
-//! See `docs/protocol-sketch.md` and `docs/security-model.md`.
+//! Tuna Remote app: GNOME / libadwaita UI and in-process Tokio daemon lifecycle.
 
 #![forbid(unsafe_code)]
+
+pub mod controller;
+
+#[cfg(feature = "gtk-ui")]
+pub mod gtk_ui;
+
+pub use controller::{
+    format_countdown, format_identity_verification_line, sanitize_untrusted_chat, AuditLogUiModel,
+    HelperUiModel, SharerUiModel, UiChatMessage, CONTROL_CONSENT_BODY, CONTROL_CONSENT_TITLE,
+    VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
+};

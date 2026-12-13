@@ -1,9 +1,8 @@
 # Protocol sketch: pairing, session record, message flow
 
-Status: sketch, not a specification. Nothing here is implemented, and
-anything marked OPEN is undecided. The sketch exists so the first
-prototype has a concrete shape to argue with, not so it can be treated
-as settled.
+Status: MVP protocol and architectural decisions locked for v1 (issues #2–#16).
+Empirical tuning items (hardware Argon2id timing and symmetric-NAT relay
+telemetry) are explicitly marked below.
 
 Companion document: `security-model.md` (threat model, consent and
 revocation enforcement, audit guarantees). Read that first if you are
@@ -35,9 +34,11 @@ base32 alphabet (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, no `I`, `L`, `O`,
   design never treats it as one.
 - Lifetime: **10 minutes** from issue. After expiry the code is useless
   and the helper must generate a new one.
-- Attempts: the sharer's daemon caps failed joins per topic (see
-  "Open questions" — the exact cap and who enforces it are undecided).
-  A code that has been used to open a session cannot be reused.
+- Attempts: the listening daemon enforces **5 failed joins per topic**
+  and the joining daemon applies a local failure cooldown; rendezvous
+  peer-IP rate limiting applies where controlled by the rendezvous
+  without revealing the topic. A code that has been used to open a
+  session cannot be reused.
 
 ### What the code derives
 
@@ -191,9 +192,9 @@ Notes:
 - Each endpoint stores its own copy of the log in SQLite
   (`p2panda-store`), under the user's data directory, per session.
 - The relay never stores the log. The log is synced peer-to-peer only.
-- Retention: explicit and user-visible (OPEN: default retention
-  period and whether the user can delete their copy — deleting your
-  own copy must not delete the peer's).
+- Retention: **30-day auto-prune default** plus a user-visible
+  **"Delete local copy"** action per session (deleting your own copy
+  never deletes the peer's copy).
 
 ## 3. Message flow
 
@@ -218,10 +219,10 @@ daemon is in and what the user sees.
    here with `consent.view.denied`. Grant opens the portal
    RemoteDesktop session and appends `consent.view.granted`.
    State: `VIEWING`.
-5. **View-only.** Frames flow over an iroh QUIC stream (or RDP
-   tunneled through it — see section 4). Chat is available. No input
-   is accepted from the helper at all: the daemon's input path is
-   closed until control is granted, not merely unused.
+5. **View-only.** Frames flow as direct H.264 over an iroh QUIC stream
+   (see section 4). Chat is available. No input is accepted from the
+   helper at all: the daemon's input path is closed until control is
+   granted, not merely unused.
 6. **Request control.** Helper asks. Sharer sees a second, distinct
    prompt ("Let this person control your mouse and keyboard?"). Deny
    leaves the session in `VIEWING` with `control.denied` logged.
@@ -240,13 +241,13 @@ daemon is in and what the user sees.
 - **Unattended access.** No "connect without someone at the
   keyboard". Stored credentials and lock-screen bypass are a separate
   design review, not a later flag.
-- **Media choice is undecided.** Frames over iroh QUIC streams vs RDP
-  tunneled through the iroh connection. Tunneling RDP wins on interop
-  (any RDP client works, corral's IronRDP web client works, clipboard
-  and file transfer come with the protocol) at the cost of RDP's
-  complexity. Direct frame streaming wins on simplicity at the cost of
-  inventing a screen protocol. Decide at the first prototype, after
-  the pairing plus signaling slice works — not here.
+- **Media choice (v1 decision: Direct H.264 over iroh QUIC + CBOR input).**
+  Direct frame streaming (PipeWire capture -> GStreamer H.264 with
+  VA-API/NVENC and software fallback, plus bounded CBOR input frames)
+  is chosen over IronRDP tunneling for v1 to avoid RDP's parser/protocol
+  attack surface while clipboard and touch remain deferred on
+  `tuna-desktop#358`. IronRDP remains a candidate for phase two when
+  Windows/browser helper interop is added.
 - **File transfer.** No file push/pull in v1.
 - **Clipboard sync.** Blocked on tuna-desktop#358 (the portal exposes
   no clipboard methods today). Comes after #358 lands.
@@ -264,30 +265,30 @@ daemon is in and what the user sees.
 - **LAN-only mode.** Planned (never touches a relay), not in the
   first slice.
 
-## Open questions
+## Resolved open questions (MVP)
 
-1. **Attempt cap enforcement.** The sharer's daemon can cap joins
-   against its own topic, but a distributed guessing attack goes
-   through discovery first. Does the rendezvous need to rate-limit
-   topic lookups, and can it do that without learning the topic?
-   Needs a design pass with p2panda-discovery's PSI properties.
-2. **Argon2id parameters.** Must be measured on the slowest hardware
-   Tuna ships. Current values are a guess.
-3. **Endpoint key rotation.** Should the iroh endpoint key be fresh
-   per session (better privacy: no long-lived identifier for the
-   relay to correlate) or stable per device (better UX: the helper
-   can recognise a returning device)? Recommendation in the brief is
-   fresh per session; confirm before the first prototype.
-4. **Media choice.** RDP tunneling vs direct frame streaming
-   (section 4). Decide at the first prototype.
-5. **Log retention.** Default retention period, and the exact UX for
-   deleting your copy of a session log.
-6. **Code alphabet and length.** 8 characters is the sketch's choice.
-   A QR code for the common case (helper and sharer can see each
-   other's screens) would remove the typing entirely; decide whether
-   v1 ships it.
-7. **Relay fallback order.** Direct connection first, then iroh
-   public relay. Is there ever a case where the daemon should prefer
-   the relay (e.g. both sides behind symmetric NAT where hole
-   punching is hopeless)? iroh handles this; confirm the behaviour
-   empirically.
+1. **Attempt cap enforcement (#2).** **5 failed joins per topic** on the
+   receiving daemon plus local attempt cooldown on code entry, paired
+   with peer-IP rate-limiting at the rendezvous where applicable. 40-bit
+   entropy + 10-minute expiry + Argon2id + compositor portal dialog
+   ensure guessed codes cannot reach the screen.
+2. **Argon2id parameters (#2).** Default **`m=64 MiB, t=3, p=4`**
+   (target 150–300 ms); step down to `m=32 MiB, t=3, p=2` only if
+   benchmarking on the slowest shipped Tuna laptop exceeds 400 ms.
+   *(Provisional default pending slowest-hardware benchmark run.)*
+3. **Endpoint key rotation (#4).** **Fresh iroh endpoint key per
+   session.** Prevents relay correlation across sessions; UI verifies
+   identity via `session_id` + endpoint fingerprint.
+4. **Media choice (#5).** **Direct H.264 over iroh QUIC streams +
+   compact CBOR input stream** for v1 (avoids IronRDP attack surface
+   while clipboard/touch are deferred on `tuna-desktop#358`).
+5. **Log retention (#9).** **30-day auto-prune default** plus a
+   per-session **"Delete local copy"** button (never touches the peer's
+   copy).
+6. **Code alphabet and length (#2, #7).** **8-character Crockford
+   base32 (`XXXX-XXXX`)** retained; QR code deferred post-MVP (primary
+   flow is phone/chat support where screens aren't yet shared).
+7. **Relay fallback order (#4).** **iroh raced direct + relay path**
+   with `>= 2` default public relays (avoids symmetric-NAT stalls and
+   single-relay SPOF), verified with `relay_used` telemetry. *(Empirical
+   symmetric-NAT confirmation recorded with `#4` telemetry.)*

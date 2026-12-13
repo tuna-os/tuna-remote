@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Tuna Remote
+GenericName=Remote Support
+Comment=Help someone with their computer using a short pairing code and clear consent
+Exec=tuna-remote
+Icon=org.tunaos.Remote
+Terminal=false
+Type=Application
+Categories=Utility;Network;RemoteAccess;GTK;
+Keywords=remote;support;assist;screen;share;help;tuna;
+StartupNotify=true
+X-GNOME-UsesNotifications=true

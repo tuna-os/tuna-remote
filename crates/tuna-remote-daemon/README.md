@@ -1,7 +1,9 @@
 # tuna-remote-daemon
 
-User service: portal sessions, PipeWire capture, libei input, iroh
-endpoint, session state machine. Runs as a systemd user service, not
-a Flatpak.
+In-sandbox daemon owned by the Tuna Remote GTK4/libadwaita app
+(`org.tunaos.Remote` on Flathub): portal sessions (`RemoteDesktop` +
+`ScreenCast`), PipeWire/GStreamer capture, `libei` (`reis`) input,
+fresh-per-session `iroh` endpoint, 3-point consent/revocation, and
+local SQLite audit log + encrypted chat.
 
-No implementation yet. See `docs/protocol-sketch.md`.
+See `docs/protocol-sketch.md` and `docs/security-model.md`.

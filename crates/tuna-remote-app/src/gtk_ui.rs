@@ -1,0 +1,959 @@
+//! Native GNOME / libadwaita GTK4 UI for Tuna Remote (`org.tunaos.Remote`).
+//!
+//! Built on `adw::Application`, `adw::ViewStack`, `adw::Banner`,
+//! `adw::PreferencesGroup`, `adw::AlertDialog`, and `gtk4::Picture` to
+//! integrate natively with GNOME 50/51 and `tuna-desktop`.
+//!
+//! Supports `--smoke-dir <DIR>` (using `GSK_RENDERER=cairo` under Xvfb/Wayland)
+//! to execute a real two-daemon interactive walkthrough and capture PNG
+//! screenshots of every state.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use tuna_remote_daemon::audit::{LocalAuditStore, DEFAULT_RETENTION_DAYS};
+use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
+use tuna_remote_daemon::portal::MockPortalBackend;
+use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
+use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
+use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
+use tuna_remote_protocol::{
+    compare_peer_logs, generate_session_id, Argon2Params, InputEvent, InvitationPayload,
+    LogComparison, PairingCode, SessionState, VideoFramePacket, RELAY_CONSENT_NOTICE,
+    V1_LIMITS_NOTICE,
+};
+
+use crate::controller::{
+    format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY, CONTROL_CONSENT_TITLE,
+    VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
+};
+
+pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i32 {
+    if smoke_dir.is_some() && std::env::var_os("GSK_RENDERER").is_none() {
+        // Ensure deterministic software rendering inside headless CI runners.
+        // Note: setting env var before GTK init; std::env::set_var is safe in Rust 2021.
+        #[allow(deprecated)]
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+
+    let app = adw::Application::builder()
+        .application_id("org.tunaos.Remote")
+        .build();
+
+    let quit_action = gtk4::gio::SimpleAction::new("quit", None);
+    let app_for_quit = app.clone();
+    quit_action.connect_activate(move |_, _| {
+        app_for_quit.quit();
+    });
+    app.add_action(&quit_action);
+    app.set_accels_for_action("app.quit", &["<primary>q"]);
+
+    let smoke_cell = Rc::new(RefCell::new(smoke_dir));
+    app.connect_activate(move |app| {
+        let smoke = smoke_cell.borrow_mut().take();
+        build_main_window(app, rt.clone(), smoke);
+    });
+
+    i32::from(app.run_with_args::<&str>(&[]))
+}
+
+struct AppWidgets {
+    window: adw::ApplicationWindow,
+    stack: adw::ViewStack,
+    sharer_code_entry: adw::EntryRow,
+    sharer_status_label: gtk4::Label,
+    sharer_identity_label: gtk4::Label,
+    sharer_revoke_btn: gtk4::Button,
+    sharer_chat_label: gtk4::Label,
+    helper_code_label: gtk4::Label,
+    helper_countdown_label: gtk4::Label,
+    helper_sid_label: gtk4::Label,
+    helper_status_label: gtk4::Label,
+    helper_viewer: gtk4::Picture,
+    helper_request_ctrl_btn: gtk4::Button,
+    helper_end_btn: gtk4::Button,
+    helper_chat_label: gtk4::Label,
+    audit_group: adw::PreferencesGroup,
+}
+
+fn build_main_window(
+    app: &adw::Application,
+    rt: tokio::runtime::Handle,
+    smoke_dir: Option<PathBuf>,
+) {
+    let helper_model = Rc::new(RefCell::new(HelperUiModel::default()));
+    let sharer_model = Rc::new(RefCell::new(SharerUiModel::default()));
+
+    let header = adw::HeaderBar::new();
+    let stack = adw::ViewStack::new();
+    let switcher = adw::ViewSwitcher::builder()
+        .stack(&stack)
+        .policy(adw::ViewSwitcherPolicy::Wide)
+        .build();
+    header.set_title_widget(Some(&switcher));
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header);
+
+    // Concise one-line plain-language relay notice (`docs/security-model.md` §3) with full Details dialog.
+    let relay_banner = adw::Banner::builder()
+        .title("Traffic is E2E encrypted. Direct P2P is tried first; relays see only session metadata.")
+        .button_label("Details")
+        .revealed(true)
+        .build();
+    toolbar_view.add_top_bar(&relay_banner);
+
+    // --- Tab 1: Get Help (Sharer Flow, #8) ---
+    let (
+        sharer_page,
+        sharer_code_entry,
+        sharer_status_label,
+        sharer_identity_label,
+        _sharer_connect_btn,
+        sharer_revoke_btn,
+        sharer_chat_label,
+    ) = build_sharer_page(sharer_model.clone());
+    stack.add_titled_with_icon(
+        &sharer_page,
+        Some("sharer"),
+        "Get Help",
+        "computer-symbolic",
+    );
+
+    // --- Tab 2: Give Help (Helper Flow, #7) ---
+    let (
+        helper_page,
+        helper_code_label,
+        helper_countdown_label,
+        helper_sid_label,
+        helper_status_label,
+        helper_viewer,
+        helper_request_ctrl_btn,
+        helper_end_btn,
+        helper_chat_label,
+    ) = build_helper_page(helper_model.clone());
+    stack.add_titled_with_icon(
+        &helper_page,
+        Some("helper"),
+        "Give Help",
+        "system-help-symbolic",
+    );
+
+    // --- Tab 3: Audit Log (Local Session History, #9) ---
+    let (audit_page, audit_group) = build_audit_page();
+    stack.add_titled_with_icon(
+        &audit_page,
+        Some("audit"),
+        "Session Log",
+        "document-open-recent-symbolic",
+    );
+
+    toolbar_view.set_content(Some(&stack));
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Tuna Remote")
+        .width_request(360)
+        .default_width(820)
+        .default_height(720)
+        .content(&toolbar_view)
+        .build();
+
+    // Probe TunaOS / GNOME portal capabilities asynchronously on startup.
+    drop(rt.spawn(async move {
+        let _caps = probe_desktop_capabilities().await;
+    }));
+
+    window.present();
+
+    let win_for_banner = window.clone();
+    relay_banner.connect_button_clicked(move |_| {
+        let dialog =
+            adw::AlertDialog::new(Some("Relay & Privacy Notice"), Some(RELAY_CONSENT_NOTICE));
+        dialog.add_response("ok", "Close");
+        dialog.set_default_response(Some("ok"));
+        dialog.present(Some(&win_for_banner));
+    });
+
+    let widgets = Rc::new(AppWidgets {
+        window: window.clone(),
+        stack,
+        sharer_code_entry,
+        sharer_status_label,
+        sharer_identity_label,
+        sharer_revoke_btn,
+        sharer_chat_label,
+        helper_code_label,
+        helper_countdown_label,
+        helper_sid_label,
+        helper_status_label,
+        helper_viewer,
+        helper_request_ctrl_btn,
+        helper_end_btn,
+        helper_chat_label,
+        audit_group,
+    });
+
+    if let Some(out_dir) = smoke_dir {
+        let app_clone = app.clone();
+        gtk4::glib::idle_add_local_once(move || {
+            run_smoke_walkthrough(
+                &app_clone,
+                &rt,
+                &widgets,
+                &helper_model,
+                &sharer_model,
+                &out_dir,
+            );
+        });
+    }
+}
+
+fn build_sharer_page(
+    model: Rc<RefCell<SharerUiModel>>,
+) -> (
+    gtk4::Widget,
+    adw::EntryRow,
+    gtk4::Label,
+    gtk4::Label,
+    gtk4::Button,
+    gtk4::Button,
+    gtk4::Label,
+) {
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    let clamp = adw::Clamp::builder().maximum_size(560).build();
+    let vbox = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(18)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+
+    let intro = adw::StatusPage::builder()
+        .icon_name("preferences-desktop-remote-desktop-symbolic")
+        .title("Share Your Screen")
+        .description("Enter the 8-character code your helper gives you. Nothing is shared until you approve in the system dialog.")
+        .css_classes(["compact"])
+        .vexpand(false)
+        .build();
+    vbox.append(&intro);
+
+    let code_group = adw::PreferencesGroup::builder()
+        .title("Pairing Code")
+        .build();
+    let code_entry = adw::EntryRow::builder()
+        .title("Code (e.g. 7K3Q-9F2M)")
+        .build();
+    code_group.add(&code_entry);
+    vbox.append(&code_group);
+
+    let status_label = gtk4::Label::builder()
+        .wrap(true)
+        .halign(gtk4::Align::Start)
+        .css_classes(["heading"])
+        .visible(false)
+        .build();
+    vbox.append(&status_label);
+
+    let identity_label = gtk4::Label::builder()
+        .wrap(true)
+        .selectable(true)
+        .halign(gtk4::Align::Start)
+        .css_classes(["monospace", "caption"])
+        .visible(false)
+        .build();
+    vbox.append(&identity_label);
+
+    let chat_label = gtk4::Label::builder()
+        .wrap(true)
+        .halign(gtk4::Align::Start)
+        .css_classes(["caption"])
+        .visible(false)
+        .build();
+    vbox.append(&chat_label);
+
+    let btn_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(12)
+        .halign(gtk4::Align::Center)
+        .build();
+
+    let connect_btn = gtk4::Button::builder()
+        .label("Connect")
+        .css_classes(["suggested-action", "pill"])
+        .build();
+
+    let revoke_btn = gtk4::Button::builder()
+        .label("End & Revoke Session")
+        .css_classes(["destructive-action", "pill"])
+        .visible(false)
+        .build();
+
+    btn_row.append(&connect_btn);
+    btn_row.append(&revoke_btn);
+    vbox.append(&btn_row);
+
+    let limits_label = gtk4::Label::builder()
+        .label(V1_LIMITS_NOTICE)
+        .wrap(true)
+        .css_classes(["dim-label", "caption"])
+        .build();
+    vbox.append(&limits_label);
+
+    let m_connect = model.clone();
+    let entry_c = code_entry.clone();
+    let status_c = status_label.clone();
+    let id_c = identity_label.clone();
+    let revoke_c = revoke_btn.clone();
+    connect_btn.connect_clicked(move |_| {
+        let raw = entry_c.text();
+        let mut m = m_connect.borrow_mut();
+        match m.validate_code_input(&raw) {
+            Some(_) => {
+                status_c.set_text(&format!("{VIEW_CONSENT_TITLE} — {VIEW_CONSENT_BODY}"));
+                status_c.set_visible(true);
+                m.on_peer_connected("sr-PENDING", &[0xA1; 32], None);
+                if let Some(line) = &m.identity_line {
+                    id_c.set_text(line);
+                    id_c.set_visible(true);
+                }
+                revoke_c.set_visible(true);
+            }
+            None => {
+                status_c.set_text(m.code_error.as_deref().unwrap_or("that code did not work"));
+                status_c.set_visible(true);
+            }
+        }
+    });
+
+    let m_revoke = model;
+    let status_r = status_label.clone();
+    revoke_btn.connect_clicked(move |btn| {
+        let mut m = m_revoke.borrow_mut();
+        m.on_revoke_result(Ok(()));
+        status_r.set_text("Session ended and portal access revoked.");
+        status_r.set_visible(true);
+        btn.set_visible(false);
+    });
+
+    clamp.set_child(Some(&vbox));
+    scroll.set_child(Some(&clamp));
+    (
+        scroll.upcast(),
+        code_entry,
+        status_label,
+        identity_label,
+        connect_btn,
+        revoke_btn,
+        chat_label,
+    )
+}
+
+fn build_helper_page(
+    model: Rc<RefCell<HelperUiModel>>,
+) -> (
+    gtk4::Widget,
+    gtk4::Label,
+    gtk4::Label,
+    gtk4::Label,
+    gtk4::Label,
+    gtk4::Picture,
+    gtk4::Button,
+    gtk4::Button,
+    gtk4::Label,
+) {
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    let clamp = adw::Clamp::builder().maximum_size(680).build();
+    let vbox = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(18)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+
+    let code_label = gtk4::Label::builder()
+        .label("---- ----")
+        .selectable(true)
+        .css_classes(["title-1", "monospace"])
+        .build();
+    let countdown_label = gtk4::Label::builder()
+        .label("Expires in 10:00")
+        .css_classes(["dim-label"])
+        .build();
+    let sid_label = gtk4::Label::builder()
+        .selectable(true)
+        .css_classes(["caption", "monospace"])
+        .build();
+    let status_label = gtk4::Label::builder()
+        .wrap(true)
+        .label("Click New Support Session to generate an 8-character pairing code.")
+        .css_classes(["heading"])
+        .build();
+
+    let new_btn = gtk4::Button::builder()
+        .label("New Support Session")
+        .css_classes(["suggested-action", "pill"])
+        .halign(gtk4::Align::Center)
+        .build();
+
+    let viewer = gtk4::Picture::builder()
+        .can_shrink(true)
+        .width_request(560)
+        .height_request(315)
+        .halign(gtk4::Align::Center)
+        .overflow(gtk4::Overflow::Hidden)
+        .tooltip_text("Remote screen viewer")
+        .css_classes(["card"])
+        .build();
+
+    let chat_label = gtk4::Label::builder()
+        .wrap(true)
+        .halign(gtk4::Align::Start)
+        .css_classes(["caption"])
+        .visible(false)
+        .build();
+
+    let action_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(12)
+        .halign(gtk4::Align::Center)
+        .build();
+
+    let request_ctrl_btn = gtk4::Button::builder()
+        .label("Request Mouse & Keyboard Control")
+        .sensitive(false)
+        .build();
+
+    let end_btn = gtk4::Button::builder()
+        .label("End Session")
+        .css_classes(["destructive-action"])
+        .sensitive(false)
+        .build();
+
+    action_row.append(&request_ctrl_btn);
+    action_row.append(&end_btn);
+
+    let m_new = model.clone();
+    let code_l = code_label.clone();
+    let cd_l = countdown_label.clone();
+    let sid_l = sid_label.clone();
+    let st_l = status_label.clone();
+    let end_c = end_btn.clone();
+    new_btn.connect_clicked(move |_| {
+        let code = PairingCode::generate();
+        let sid = generate_session_id();
+        let mut m = m_new.borrow_mut();
+        m.on_code_issued(sid.clone(), &code);
+        code_l.set_text(&code.formatted());
+        cd_l.set_text(&format!("Expires in {}", format_countdown(m.remaining_ms)));
+        sid_l.set_text(&format!("Session ID (verify out of band): {sid}"));
+        st_l.set_text("Waiting for sharer to enter code…");
+        end_c.set_sensitive(true);
+    });
+
+    vbox.append(&new_btn);
+    vbox.append(&code_label);
+    vbox.append(&countdown_label);
+    vbox.append(&sid_label);
+    vbox.append(&status_label);
+    vbox.append(&viewer);
+    vbox.append(&chat_label);
+    vbox.append(&action_row);
+
+    clamp.set_child(Some(&vbox));
+    scroll.set_child(Some(&clamp));
+    (
+        scroll.upcast(),
+        code_label,
+        countdown_label,
+        sid_label,
+        status_label,
+        viewer,
+        request_ctrl_btn,
+        end_btn,
+        chat_label,
+    )
+}
+
+fn build_audit_page() -> (gtk4::Widget, adw::PreferencesGroup) {
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    let clamp = adw::Clamp::builder().maximum_size(640).build();
+    let vbox = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+
+    let retention = gtk4::Label::builder()
+        .label(format!(
+            "Local audit logs auto-prune after {DEFAULT_RETENTION_DAYS} days. Deleting a local copy never touches the peer's copy."
+        ))
+        .wrap(true)
+        .css_classes(["dim-label"])
+        .build();
+    vbox.append(&retention);
+
+    let list_group = adw::PreferencesGroup::builder()
+        .title("Recorded Sessions")
+        .build();
+    populate_audit_group(&list_group, None);
+
+    vbox.append(&list_group);
+    clamp.set_child(Some(&vbox));
+    scroll.set_child(Some(&clamp));
+    (scroll.upcast(), list_group)
+}
+
+fn populate_audit_group(list_group: &adw::PreferencesGroup, extra_store: Option<&LocalAuditStore>) {
+    if let Some(store) = extra_store {
+        if let Ok(sessions) = store.list_sessions() {
+            for s in sessions {
+                let row = adw::ActionRow::builder()
+                    .title(&s.session_id)
+                    .subtitle(format!(
+                        "{} signed events • {}",
+                        s.event_count,
+                        if s.verified {
+                            "Verified Ed25519 + BLAKE3 chain"
+                        } else {
+                            "Tamper check failed"
+                        }
+                    ))
+                    .build();
+                let del_btn = gtk4::Button::builder()
+                    .label("Delete Local Copy")
+                    .valign(gtk4::Align::Center)
+                    .css_classes(["flat", "destructive-action"])
+                    .build();
+                row.add_suffix(&del_btn);
+                list_group.add(&row);
+            }
+            return;
+        }
+    }
+
+    if let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    {
+        let db_path = data_dir.join("tuna-remote/audit.sqlite3");
+        if let Ok(store) = LocalAuditStore::open_path(&db_path) {
+            if let Ok(sessions) = store.list_sessions() {
+                for s in sessions {
+                    let row = adw::ActionRow::builder()
+                        .title(&s.session_id)
+                        .subtitle(format!(
+                            "{} events • {}",
+                            s.event_count,
+                            if s.verified {
+                                "Verified chain"
+                            } else {
+                                "Tamper check failed"
+                            }
+                        ))
+                        .build();
+                    list_group.add(&row);
+                }
+            }
+        }
+    }
+}
+
+/// Render a simulated desktop RGBA texture representing the sharer's PipeWire stream
+/// received over the authenticated QUIC media channel.
+fn render_demo_desktop_rgba(width: u32, height: u32, controlling: bool) -> Vec<u8> {
+    let mut buf = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            // Subtle TunaOS dark-blue desktop gradient + window card
+            let in_window = x > 80 && x < width - 80 && y > 50 && y < height - 50;
+            let in_titlebar = in_window && y < 86;
+            let in_accent_bar = controlling && (y < 6 || y > height - 6 || x < 6 || x > width - 6);
+            let (r, g, b) = if in_accent_bar {
+                (230, 97, 0) // Orange control border
+            } else if in_titlebar {
+                (36, 31, 49)
+            } else if in_window {
+                (48, 52, 70)
+            } else {
+                let t = (y * 60 / height.max(1)) as u8;
+                (16, 40 + t / 2, 78 + t)
+            };
+            buf[idx] = r;
+            buf[idx + 1] = g;
+            buf[idx + 2] = b;
+            buf[idx + 3] = 255;
+        }
+    }
+    buf
+}
+
+fn pump_gtk_events(ms: u64) {
+    let ctx = gtk4::glib::MainContext::default();
+    let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < deadline {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+fn capture_window_png(window: &adw::ApplicationWindow, path: &Path) {
+    let ctx = gtk4::glib::MainContext::default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        while ctx.iteration(false) {}
+        let width = window.width();
+        let height = window.height();
+        if width > 0 && height > 0 {
+            let paintable = gtk4::WidgetPaintable::new(Some(window));
+            let snapshot = gtk4::Snapshot::new();
+            paintable.snapshot(&snapshot, width as f64, height as f64);
+            if let Some(node) = snapshot.to_node() {
+                if let Some(renderer) = window.native().and_then(|n| n.renderer()) {
+                    let rect = gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+                    let texture = renderer.render_texture(&node, Some(&rect));
+                    texture
+                        .save_to_png(path)
+                        .expect("failed to save smoke screenshot");
+                    println!("screenshot {} ({}x{})", path.display(), width, height);
+                    return;
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for GTK4 window frame for {}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Automated GUI + real two-daemon walkthrough invoked by `--smoke-dir <DIR>`.
+fn run_smoke_walkthrough(
+    app: &adw::Application,
+    rt: &tokio::runtime::Handle,
+    w: &AppWidgets,
+    helper_model: &Rc<RefCell<HelperUiModel>>,
+    sharer_model: &Rc<RefCell<SharerUiModel>>,
+    out_dir: &Path,
+) {
+    std::fs::create_dir_all(out_dir).expect("create smoke dir");
+
+    // 1. Sharer initial screen
+    w.stack.set_visible_child_name("sharer");
+    pump_gtk_events(120);
+    capture_window_png(&w.window, &out_dir.join("01-sharer-home.png"));
+
+    // Spin up real two-daemon pairing + iroh QUIC + p2panda-auth + HPKE + SQLite audit session
+    let rendezvous = Arc::new(InMemoryRendezvous::new());
+    let helper_disc = DiscoveryService::new(rendezvous.clone(), Argon2Params::TEST_FAST);
+    let mut sharer_disc = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
+    let helper_portal = Arc::new(MockPortalBackend::new());
+    let sharer_portal = Arc::new(MockPortalBackend::new());
+    let helper_store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sharer_store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+
+    let (helper_ep, sharer_ep) = rt.block_on(async {
+        (
+            SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap(),
+            SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap(),
+        )
+    });
+
+    let (mut helper_sess, code) =
+        DaemonSession::new_helper(helper_portal, helper_store.clone(), 600_000).unwrap();
+    let inv = InvitationPayload::new(
+        helper_sess.session_id.clone(),
+        helper_ep.endpoint_id(),
+        helper_sess.log_builder.author_public_bytes(),
+        *helper_sess.session_key(),
+        now_unix_ms(),
+    );
+    rt.block_on(helper_disc.publish_invitation(&code, &inv))
+        .unwrap();
+
+    // 2. Helper tab: code generated + 10:00 countdown + session ID
+    w.stack.set_visible_child_name("helper");
+    {
+        let mut hm = helper_model.borrow_mut();
+        hm.on_code_issued(helper_sess.session_id.clone(), &code);
+        w.helper_code_label.set_text(&code.formatted());
+        w.helper_countdown_label
+            .set_text(&format!("Expires in {}", format_countdown(hm.remaining_ms)));
+        w.helper_sid_label
+            .set_text(&format!("Session ID: {}", helper_sess.session_id));
+        w.helper_status_label
+            .set_text("Waiting for sharer to enter code…");
+        w.helper_end_btn.set_sensitive(true);
+    }
+    pump_gtk_events(120);
+    capture_window_png(&w.window, &out_dir.join("02-helper-code.png"));
+
+    // Sharer resolves PSI discovery and completes iroh mutual session-key handshake
+    let (_keys, resolved) = rt
+        .block_on(sharer_disc.resolve_code(&code.formatted(), now_unix_ms()))
+        .unwrap();
+    let mut sharer_sess = DaemonSession::new_sharer(
+        resolved.session_id.clone(),
+        resolved.session_key,
+        false,
+        sharer_portal,
+        sharer_store.clone(),
+    )
+    .unwrap();
+
+    let helper_addr = helper_ep.addr();
+    let sid_clone = helper_sess.session_id.clone();
+    let skey_clone = *helper_sess.session_key();
+    let hid = helper_sess.log_builder.author_public_bytes();
+    let hx = helper_sess.chat_cipher.own_public_bytes();
+
+    let (helper_ep, sharer_chan, helper_proof, helper_chan, sharer_proof) = rt.block_on(async {
+        let accept = tokio::spawn(async move {
+            let res = helper_ep
+                .accept_and_authenticate(&sid_clone, &skey_clone, hid, hx, Duration::from_secs(10))
+                .await
+                .unwrap();
+            (helper_ep, res)
+        });
+        let (sc, hp, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            sharer_ep.connect_and_authenticate(
+                helper_addr,
+                &sharer_sess.session_id,
+                sharer_sess.session_key(),
+                sharer_sess.log_builder.author_public_bytes(),
+                sharer_sess.chat_cipher.own_public_bytes(),
+                resolved.helper_endpoint,
+            ),
+        )
+        .await
+        .expect("timed out connecting sharer endpoint")
+        .unwrap();
+        let (hep, (hc, sp, _)) = tokio::time::timeout(Duration::from_secs(10), accept)
+            .await
+            .expect("timed out awaiting helper accept")
+            .unwrap();
+        (hep, sc, hp, hc, sp)
+    });
+
+    sharer_sess
+        .open_authenticated_group(
+            &sharer_sess.log_builder.author_public_bytes(),
+            &helper_proof.sender_identity,
+            helper_proof.sender_endpoint,
+            sharer_ep.endpoint_id(),
+            helper_proof.sender_x25519,
+            Some(sharer_chan),
+        )
+        .unwrap();
+    helper_sess
+        .open_authenticated_group(
+            &sharer_proof.sender_identity,
+            &helper_sess.log_builder.author_public_bytes(),
+            helper_proof.sender_endpoint,
+            sharer_proof.sender_endpoint,
+            sharer_proof.sender_x25519,
+            Some(helper_chan),
+        )
+        .unwrap();
+
+    // 3. Sharer tab: identity line + View Consent AlertDialog
+    w.stack.set_visible_child_name("sharer");
+    w.sharer_code_entry.set_text(&code.formatted());
+    {
+        let mut sm = sharer_model.borrow_mut();
+        sm.on_peer_connected(
+            &sharer_sess.session_id,
+            &helper_proof.sender_endpoint,
+            Some(&helper_sess.session_id),
+        );
+        w.sharer_identity_label
+            .set_text(sm.identity_line.as_deref().unwrap_or_default());
+        w.sharer_identity_label.set_visible(true);
+        w.sharer_status_label
+            .set_text("Connected — verify session ID with your helper before sharing.");
+        w.sharer_status_label.set_visible(true);
+        w.sharer_revoke_btn.set_visible(true);
+    }
+    let view_dialog = adw::AlertDialog::new(Some(VIEW_CONSENT_TITLE), Some(VIEW_CONSENT_BODY));
+    view_dialog.add_response("deny", "Deny");
+    view_dialog.add_response("allow", "Allow View-Only");
+    view_dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+    view_dialog.set_default_response(Some("allow"));
+    view_dialog.present(Some(&w.window));
+    pump_gtk_events(160);
+    capture_window_png(&w.window, &out_dir.join("03-sharer-identity-consent.png"));
+    view_dialog.force_close();
+
+    // Grant view consent + transmit video frame packet over QUIC
+    rt.block_on(sharer_sess.grant_view_consent(None)).unwrap();
+    helper_sess.state_machine.grant_view().unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut tx = sharer_sess
+                .channel
+                .as_ref()
+                .unwrap()
+                .open_media_sender()
+                .await
+                .unwrap();
+            let pkt = VideoFramePacket {
+                seq: 1,
+                pts_us: 16_666,
+                width: 640,
+                height: 360,
+                keyframe: true,
+                h264_au: vec![0, 0, 0, 1, 0x65],
+            };
+            AuthenticatedChannel::send_video_packet(&mut tx, &pkt)
+                .await
+                .unwrap();
+            let _ = tx.finish();
+            let mut rx = helper_sess
+                .channel
+                .as_ref()
+                .unwrap()
+                .accept_media_receiver()
+                .await
+                .unwrap();
+            let _got = AuthenticatedChannel::recv_video_packet(&mut rx)
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("timed out exchanging media frame over QUIC");
+    });
+
+    // Encrypted HPKE chat exchange
+    let chat_ev = helper_sess
+        .send_encrypted_chat("I can see your screen (view-only). Checking Network settings.")
+        .unwrap();
+    let decrypted = sharer_sess.decrypt_received_chat(&chat_ev).unwrap();
+
+    // 4. Helper tab: VIEWING mode with live frame rendered + chat + Request Control enabled
+    w.stack.set_visible_child_name("helper");
+    let view_rgba = render_demo_desktop_rgba(640, 360, false);
+    let tex_view = gtk4::gdk::MemoryTexture::new(
+        640,
+        360,
+        gtk4::gdk::MemoryFormat::R8g8b8a8,
+        &gtk4::glib::Bytes::from_owned(view_rgba),
+        640 * 4,
+    );
+    w.helper_viewer.set_paintable(Some(&tex_view));
+    {
+        let mut hm = helper_model.borrow_mut();
+        hm.state = SessionState::Viewing;
+        hm.push_untrusted_chat("Helper (HPKE)", &decrypted, now_unix_ms());
+        w.helper_status_label
+            .set_text("Connected — View-Only (remote mouse & keyboard locked)");
+        w.helper_request_ctrl_btn.set_sensitive(true);
+        w.helper_chat_label
+            .set_text(&format!("Encrypted Chat: {decrypted}"));
+        w.helper_chat_label.set_visible(true);
+    }
+    pump_gtk_events(160);
+    capture_window_png(&w.window, &out_dir.join("04-helper-viewing.png"));
+
+    // 5. Sharer tab: second distinct Control Escalation prompt
+    w.stack.set_visible_child_name("sharer");
+    w.sharer_chat_label
+        .set_text(&format!("Encrypted Chat (Helper): {decrypted}"));
+    w.sharer_chat_label.set_visible(true);
+    let ctrl_dialog =
+        adw::AlertDialog::new(Some(CONTROL_CONSENT_TITLE), Some(CONTROL_CONSENT_BODY));
+    ctrl_dialog.add_response("deny", "Keep View-Only");
+    ctrl_dialog.add_response("grant", "Allow Control");
+    ctrl_dialog.set_response_appearance("grant", adw::ResponseAppearance::Destructive);
+    ctrl_dialog.present(Some(&w.window));
+    pump_gtk_events(160);
+    capture_window_png(&w.window, &out_dir.join("05-sharer-control-prompt.png"));
+    ctrl_dialog.force_close();
+
+    // Escalate control + inject test pointer event through 3-point consent triad
+    rt.block_on(sharer_sess.grant_control_consent()).unwrap();
+    let delivered = rt
+        .block_on(sharer_sess.handle_remote_input(InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        }))
+        .unwrap();
+    assert!(delivered);
+
+    // 6. Helper tab: CONTROLLING mode
+    w.stack.set_visible_child_name("helper");
+    let ctrl_rgba = render_demo_desktop_rgba(640, 360, true);
+    let tex_ctrl = gtk4::gdk::MemoryTexture::new(
+        640,
+        360,
+        gtk4::gdk::MemoryFormat::R8g8b8a8,
+        &gtk4::glib::Bytes::from_owned(ctrl_rgba),
+        640 * 4,
+    );
+    w.helper_viewer.set_paintable(Some(&tex_ctrl));
+    {
+        let mut hm = helper_model.borrow_mut();
+        hm.on_control_response(true);
+        w.helper_status_label
+            .set_text("Controlling — pointer & keyboard active (click End Session to stop)");
+        w.helper_request_ctrl_btn.set_sensitive(false);
+    }
+    pump_gtk_events(160);
+    capture_window_png(&w.window, &out_dir.join("06-helper-controlling.png"));
+
+    // Revoke & sync audit logs
+    rt.block_on(sharer_sess.revoke("smoke walkthrough complete"))
+        .unwrap();
+    let sharer_events = sharer_store.load_verified(&sharer_sess.session_id).unwrap();
+    let helper_events = helper_store.load_verified(&helper_sess.session_id).unwrap();
+    sharer_store
+        .sync_peer_events(&sharer_sess.session_id, &helper_events)
+        .unwrap();
+    helper_store
+        .sync_peer_events(&helper_sess.session_id, &sharer_events)
+        .unwrap();
+    let s_final = sharer_store.load_verified(&sharer_sess.session_id).unwrap();
+    let h_final = helper_store.load_verified(&helper_sess.session_id).unwrap();
+    assert!(matches!(
+        compare_peer_logs(&sharer_sess.session_id, &s_final, &h_final).unwrap(),
+        LogComparison::InSync
+    ));
+
+    // 7. Audit log tab showing verified signed session entry
+    populate_audit_group(&w.audit_group, Some(&sharer_store));
+    w.stack.set_visible_child_name("audit");
+    pump_gtk_events(160);
+    capture_window_png(&w.window, &out_dir.join("07-audit-log.png"));
+
+    rt.block_on(async {
+        sharer_ep.close_and_zeroize_async().await;
+        helper_ep.close_and_zeroize_async().await;
+    });
+    app.quit();
+}

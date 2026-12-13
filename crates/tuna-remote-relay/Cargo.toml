@@ -8,4 +8,4 @@ repository.workspace = true
 description = "Tuna Remote relay: iroh relay plus discovery rendezvous (deferred — the first release uses iroh's public relays)"
 
 [dependencies]
-tuna-remote-protocol = { path = "../tuna-remote-protocol" }
+tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }

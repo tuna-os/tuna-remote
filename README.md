@@ -26,19 +26,29 @@ make outbound connections, so it works behind home routers.
 
 ## Status
 
-**Protocol sketch only. There is no working app yet.**
+**MVP implementation complete for review (Flatpak + GNOME/libadwaita, TunaOS-first).**
 
-This repository currently holds the design: the pairing and session
-protocol (`docs/protocol-sketch.md`) and the threat model
-(`docs/security-model.md`), plus an empty crate skeleton. No daemon, no
-app, no pairing, and no transport code has been written. The sketch comes
-first on purpose: a tool that opens a remote-control channel into
-people's machines gets its security story written before its first line
-of protocol code.
+This repository implements the pairing protocol (`tuna-remote-protocol`),
+in-sandbox session daemon (`tuna-remote-daemon`), and GNOME/libadwaita
+UI (`tuna-remote-app`), grounded in `docs/protocol-sketch.md`,
+`docs/security-model.md`, and `docs/testing.md`.
 
-The plan is in `docs/protocol-sketch.md` (what v1 is) and
-`docs/security-model.md` (what can go wrong). Both documents flag open
-questions rather than inventing answers.
+## Screenshots & Demo
+
+CI builds the Flathub Flatpak (`org.tunaos.Remote`) and runs a live
+two-daemon walkthrough under Xvfb, capturing screenshots and a recording
+to the [`screenshots` branch](https://github.com/tuna-os/tuna-remote/tree/screenshots#readme)
+via [`.github/workflows/screenshots.yml`](.github/workflows/screenshots.yml):
+
+![Tuna Remote live walkthrough demo](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.gif)
+
+[Download full MP4 recording](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.mp4)
+
+| Sharer: Code & Identity Verification | Helper: View-Only & Encrypted Chat |
+|---|---|
+| <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/03-sharer-identity-consent.png" width="380" alt="Sharer identity verification and view consent"> | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/04-helper-viewing.png" width="380" alt="Helper view-only screen and encrypted chat"> |
+| **Sharer: Control Escalation Prompt** | **Verified Audit Log** |
+| <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/05-sharer-control-prompt.png" width="380" alt="Sharer control escalation prompt"> | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/07-audit-log.png" width="380" alt="Verified audit log"> |
 
 ## How it works, in brief
 
@@ -70,20 +80,29 @@ never touches a relay is planned. See `docs/security-model.md`.
 ```
 crates/
   tuna-remote-protocol/   # session record schema, pairing derivation,
-                          # control-channel messages, audit events
-  tuna-remote-daemon/     # user service: portal sessions, PipeWire capture,
-                          # libei input, iroh endpoint, session state machine
+                          # control-channel messages, audit events,
+                          # p2panda isolation boundary
+  tuna-remote-daemon/     # in-sandbox Tokio runtime: portal sessions,
+                          # PipeWire/GStreamer media, libei input,
+                          # iroh endpoint, 3-point consent/revocation
   tuna-remote-app/        # GTK4/libadwaita helper and sharer UI
   tuna-remote-relay/      # iroh relay plus discovery rendezvous (deferred:
                           # the first release uses iroh's public relays)
 docs/
   protocol-sketch.md
   security-model.md
+  testing.md
+packaging/
+  flatpak/                # Flathub manifest, desktop entry, AppStream
 ```
 
-The daemon is a systemd user service, not a Flatpak: it needs PipeWire,
-D-Bus, and portal access the sandbox does not grant cleanly. The app is a
-normal desktop app and can be a Flatpak.
+Tuna Remote ships as a **Flatpak on Flathub**, focused on the GNOME /
+libadwaita experience with deeper optional integration for `tuna-desktop`
+(portal capability detection, GNOME session inhibit, desktop notifications)
+while remaining usable on standard Wayland desktops with
+`xdg-desktop-portal`. The daemon runs in-process inside the Flatpak
+sandbox rather than as a separate systemd user service, and all desktop
+capture/input goes exclusively through portals.
 
 ## License
 

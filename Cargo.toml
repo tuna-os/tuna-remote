@@ -10,12 +10,47 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.96"
 license = "Apache-2.0 OR MIT"
 authors = ["TunaOS contributors"]
 repository = "https://github.com/tuna-os/tuna-remote"
 
 [workspace.dependencies]
-# No dependencies yet. The first prototype adds, in this order:
-#   p2panda-* (pinned exact versions; pre-1.0, see docs/security-model.md)
-#   iroh (transport, NAT traversal, relay fallback)
-# Pinned versions are recorded here, never as floating requirements.
+# Core cryptography & encoding
+argon2 = "0.5.3"
+blake3 = "1.8.5"
+chacha20poly1305 = "0.10.1"
+ciborium = "0.2.2"
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+hex = "0.4.3"
+rand = "0.8.5"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_bytes = "0.11.19"
+subtle = "2.6.1"
+thiserror = "2.0.18"
+zeroize = { version = "1.8.1", features = ["derive"] }
+
+# Async runtime & transport
+tokio = { version = "1.52.3", features = ["full"] }
+iroh = "1.7.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# p2panda stack (pinned exact versions; pre-1.0, isolated inside tuna-remote-protocol)
+p2panda-core = "=0.8.3"
+p2panda-auth = { version = "=0.8.3", features = ["serde"] }
+p2panda-discovery = "=0.8.3"
+p2panda-encryption = { version = "=0.8.3", features = ["data_scheme", "message_scheme"] }
+p2panda-net = { version = "=0.8.3", default-features = false, features = ["discovery", "gossip", "iroh_endpoint", "sync"] }
+p2panda-store = { version = "=0.8.3", features = ["encryption", "groups", "sqlite"] }
+p2panda-sync = "=0.8.3"
+
+# Desktop, Wayland portal, libei, and UI
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "inhibit", "notification", "settings"] }
+reis = { version = "0.7.1", features = ["tokio"] }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }
+gtk4 = "0.11.5"
+libadwaita = { version = "0.9.2", features = ["v1_5"] }
+gstreamer = "0.25"
+gstreamer-app = "0.25"

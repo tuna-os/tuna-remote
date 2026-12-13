@@ -1,0 +1,32 @@
+name: Publish Tuna Remote Flatpak
+
+# Builds the Flatpak bundle and `tuna-remote-<arch>.tar.gz` (/app tree) on `v*`
+# release tags so FlatPark (https://flatpark.org) can repackage the official
+# release via extra-data.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    permissions:
+      contents: write
+      packages: write
+    uses: tuna-os/.github/.github/workflows/publish-flatpak.yml@daff24a06ffa233d22b1882cc3bf0ecf8ce73b4b # main
+    with:
+      app-id: org.tunaos.Remote
+      manifest-path: packaging/flatpak/org.tunaos.Remote.yml
+      repo-name: tuna-os/tuna-remote
+      archs: '["x86_64"]'
+      attach-bundles: true
+      app-tarball: tuna-remote
+      flatpak-builder-image: gnome-51
+      publish: false

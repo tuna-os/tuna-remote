@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.tunaos.Remote</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0 OR MIT</project_license>
+  <name>Tuna Remote</name>
+  <summary>Quick Assist style remote support for GNOME and TunaOS</summary>
+  <description>
+    <p>
+      Tuna Remote lets one person help another with their computer over the
+      internet using a short, single-use 8-character pairing code—no accounts,
+      no port forwarding, and no silent background access.
+    </p>
+    <p>Key privacy and safety guarantees:</p>
+    <ul>
+      <li>Confidential pairing via p2panda discovery without revealing topics to relays</li>
+      <li>End-to-end encrypted iroh QUIC transport with public relay fallback</li>
+      <li>View-only first: mouse and keyboard control requires a second, separate approval</li>
+      <li>Three independent consent gates including the compositor portal dialog</li>
+      <li>One-click End/Revoke with verification and a local tamper-evident audit log</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/tuna-os/tuna-remote</url>
+  <url type="bugtracker">https://github.com/tuna-os/tuna-remote/issues</url>
+  <url type="vcs-browser">https://github.com/tuna-os/tuna-remote</url>
+  <developer id="org.tunaos">
+    <name>TunaOS Contributors</name>
+  </developer>
+  <launchable type="desktop-id">org.tunaos.Remote.desktop</launchable>
+  <provides>
+    <binary>tuna-remote</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-13">
+      <description>
+        <p>Initial MVP release: 8-character code pairing, view-only sharing, escalated pointer/keyboard control, encrypted chat, and verified audit logging.</p>
+      </description>
+    </release>
+  </releases>
+</component>
