@@ -10,7 +10,7 @@ description = "Tuna Remote in-sandbox daemon: portal sessions, PipeWire/GStreame
 
 [features]
 default = []
-media-gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:pipewire"]
+media-gst = ["dep:gstreamer", "dep:gstreamer-app"]
 
 [dependencies]
 tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }
@@ -33,5 +33,3 @@ zeroize.workspace = true
 
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
-gstreamer-video = { workspace = true, optional = true }
-pipewire = { workspace = true, optional = true }

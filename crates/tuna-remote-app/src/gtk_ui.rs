@@ -24,9 +24,9 @@ use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
 use tuna_remote_protocol::{
-    compare_peer_logs, generate_session_id, Argon2Params, ControlMessage, InputEvent,
-    InvitationPayload, LogComparison, PairingCode, SessionState, VideoFramePacket,
-    RELAY_CONSENT_NOTICE, V1_LIMITS_NOTICE,
+    compare_peer_logs, generate_session_id, Argon2Params, InputEvent, InvitationPayload,
+    LogComparison, PairingCode, SessionState, VideoFramePacket, RELAY_CONSENT_NOTICE,
+    V1_LIMITS_NOTICE,
 };
 
 use crate::controller::{
@@ -60,7 +60,7 @@ pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i3
         build_main_window(app, rt.clone(), smoke);
     });
 
-    app.run_with_args::<&str>(&[]).value()
+    i32::from(app.run_with_args::<&str>(&[]))
 }
 
 struct AppWidgets {
