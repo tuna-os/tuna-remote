@@ -1,0 +1,11 @@
+[package]
+name = "tuna-remote-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Tuna Remote helper and sharer UI (GTK4/libadwaita)"
+
+[dependencies]
+tuna-remote-protocol = { path = "../tuna-remote-protocol" }

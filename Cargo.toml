@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tuna-remote-protocol",
+    "crates/tuna-remote-daemon",
+    "crates/tuna-remote-app",
+    "crates/tuna-remote-relay",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+authors = ["TunaOS contributors"]
+repository = "https://github.com/tuna-os/tuna-remote"
+
+[workspace.dependencies]
+# No dependencies yet. The first prototype adds, in this order:
+#   p2panda-* (pinned exact versions; pre-1.0, see docs/security-model.md)
+#   iroh (transport, NAT traversal, relay fallback)
+# Pinned versions are recorded here, never as floating requirements.
