@@ -417,7 +417,6 @@ fn build_helper_page(
         .width_request(560)
         .height_request(315)
         .halign(gtk4::Align::Center)
-        .content_fit(gtk4::ContentFit::Cover)
         .overflow(gtk4::Overflow::Hidden)
         .tooltip_text("Remote screen viewer")
         .css_classes(["card"])
