@@ -69,7 +69,6 @@ struct AppWidgets {
     sharer_code_entry: adw::EntryRow,
     sharer_status_label: gtk4::Label,
     sharer_identity_label: gtk4::Label,
-    sharer_connect_btn: gtk4::Button,
     sharer_revoke_btn: gtk4::Button,
     sharer_chat_label: gtk4::Label,
     helper_code_label: gtk4::Label,
@@ -115,7 +114,7 @@ fn build_main_window(
         sharer_code_entry,
         sharer_status_label,
         sharer_identity_label,
-        sharer_connect_btn,
+        _sharer_connect_btn,
         sharer_revoke_btn,
         sharer_chat_label,
     ) = build_sharer_page(sharer_model.clone());
@@ -166,9 +165,9 @@ fn build_main_window(
         .build();
 
     // Probe TunaOS / GNOME portal capabilities asynchronously on startup.
-    let _ = rt.spawn(async move {
+    drop(rt.spawn(async move {
         let _caps = probe_desktop_capabilities().await;
-    });
+    }));
 
     window.present();
 
@@ -178,7 +177,6 @@ fn build_main_window(
         sharer_code_entry,
         sharer_status_label,
         sharer_identity_label,
-        sharer_connect_btn,
         sharer_revoke_btn,
         sharer_chat_label,
         helper_code_label,
@@ -472,7 +470,7 @@ fn build_audit_page() -> (gtk4::Widget, adw::PreferencesGroup) {
         .build();
 
     let retention = gtk4::Label::builder()
-        .label(&format!(
+        .label(format!(
             "Local audit logs auto-prune after {DEFAULT_RETENTION_DAYS} days. Deleting a local copy never touches the peer's copy."
         ))
         .wrap(true)
@@ -496,7 +494,7 @@ fn populate_audit_group(list_group: &adw::PreferencesGroup, extra_store: Option<
             for s in sessions {
                 let row = adw::ActionRow::builder()
                     .title(&s.session_id)
-                    .subtitle(&format!(
+                    .subtitle(format!(
                         "{} signed events • {} • Delete local copy available",
                         s.event_count,
                         if s.verified {
@@ -528,7 +526,7 @@ fn populate_audit_group(list_group: &adw::PreferencesGroup, extra_store: Option<
                 for s in sessions {
                     let row = adw::ActionRow::builder()
                         .title(&s.session_id)
-                        .subtitle(&format!(
+                        .subtitle(format!(
                             "{} events • {}",
                             s.event_count,
                             if s.verified {
