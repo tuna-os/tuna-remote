@@ -671,4 +671,43 @@ mod tests {
         tracker.mark_used(&keys.topic, "sr-1").unwrap();
         assert!(tracker.is_topic_used(&keys.topic));
     }
+
+    #[test]
+    fn tampered_or_truncated_invitation_blob_is_undecryptable() {
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let keys = derive_pairing_keys(&code, Argon2Params::TEST_FAST).unwrap();
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0xAB; 16]),
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+            1_700_000_000_000,
+        );
+        let blob = encrypt_invitation(&keys, &inv).unwrap();
+        let now = 1_700_000_001_000;
+
+        let mut flipped = blob.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        assert_eq!(
+            decrypt_invitation(&keys, &flipped, now, None),
+            Err(PairingError::DecryptFailed)
+        );
+
+        let mut bad_nonce = blob.clone();
+        bad_nonce[0] ^= 0x01;
+        assert_eq!(
+            decrypt_invitation(&keys, &bad_nonce, now, None),
+            Err(PairingError::DecryptFailed)
+        );
+
+        assert_eq!(
+            decrypt_invitation(&keys, &blob[..blob.len() - 1], now, None),
+            Err(PairingError::DecryptFailed)
+        );
+        assert_eq!(
+            decrypt_invitation(&keys, &[], now, None),
+            Err(PairingError::DecryptFailed)
+        );
+    }
 }
