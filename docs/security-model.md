@@ -109,6 +109,12 @@ and keyed on the connecting IP only, since the topic is hidden. A
 guesser who rotates IPs is bounded by the 10-minute code lifetime, the
 Argon2id cost, and the consent dialog, not by the rendezvous.
 
+**Bootstrap peers (decision).** The project runs no public bootstrap
+host yet, so `DEFAULT_BOOTSTRAP_PEERS` is empty until one is deployed.
+Peers find each other through bootstrap peers that operators configure via
+`TUNA_REMOTE_BOOTSTRAP` (see [internet-pairing.md](internet-pairing.md));
+connections go through the public iroh relays.
+
 ### What the relay can do
 
 Section 3 covers this in full. Short version: the relay can observe

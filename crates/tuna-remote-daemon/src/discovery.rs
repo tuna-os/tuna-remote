@@ -332,6 +332,51 @@ mod tests {
         assert_eq!(resolved.session_id, inv.session_id);
     }
 
+    /// Manual two-machine check; see `docs/internet-pairing.md`.
+    /// Role `TUNA_REMOTE_TEST_ROLE=share` publishes, anything else (default) resolves.
+    #[tokio::test]
+    #[ignore = "needs network and TUNA_REMOTE_BOOTSTRAP + TUNA_REMOTE_TEST_TOPIC"]
+    async fn internet_pairing_via_bootstrap() {
+        let (Ok(_), Ok(code_str)) = (
+            std::env::var("TUNA_REMOTE_BOOTSTRAP"),
+            std::env::var("TUNA_REMOTE_TEST_TOPIC"),
+        ) else {
+            eprintln!("skipping: set TUNA_REMOTE_BOOTSTRAP and TUNA_REMOTE_TEST_TOPIC (pairing code, e.g. 7K3Q-9F2M)");
+            return;
+        };
+        let bootstrap = tuna_remote_protocol::p2panda_boundary::live::default_bootstrap().unwrap();
+        let node = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bind_v4: None,
+            bootstrap,
+        })
+        .await
+        .unwrap();
+        let t = Duration::from_secs(60);
+        let mut svc = DiscoveryService::new(
+            Arc::new(P2pandaNetRendezvous::new(node, t)),
+            Argon2Params::default(),
+        );
+        let code = PairingCode::parse(&code_str).unwrap();
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0x11; 16]),
+            [0x22; 32],
+            [0x33; 32],
+            [0x44; 32],
+            1_700_000_000_000,
+        );
+        if std::env::var("TUNA_REMOTE_TEST_ROLE").as_deref() == Ok("share") {
+            svc.publish_invitation(&code, &inv).await.unwrap();
+            eprintln!("published; keeping node alive for 120s");
+            tokio::time::sleep(Duration::from_secs(120)).await;
+        } else {
+            let (_k, got) = svc
+                .resolve_code(&code_str, 1_700_000_002_000)
+                .await
+                .unwrap();
+            assert_eq!(got.session_id, inv.session_id);
+        }
+    }
+
     #[tokio::test]
     async fn confidential_discovery_roundtrip_and_uniform_error_on_failures() {
         let rendezvous = Arc::new(InMemoryRendezvous::new());
