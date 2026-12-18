@@ -39,6 +39,67 @@ pub struct BootstrapPeer {
     pub addr: SocketAddr,
 }
 
+impl std::str::FromStr for BootstrapPeer {
+    type Err = BoundaryError;
+
+    /// Parse `<64-hex node id>@<ip:port>`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = |m: &str| BoundaryError::InvalidBootstrap(m.to_string());
+        let (id, addr) = s
+            .trim()
+            .split_once('@')
+            .ok_or_else(|| bad("expected <node id>@<ip:port>"))?;
+        let raw = hex::decode(id).map_err(|_| bad("node id is not valid hex"))?;
+        let node_id: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| bad("node id must be 32 bytes (64 hex chars)"))?;
+        let addr = addr
+            .parse::<SocketAddr>()
+            .map_err(|_| bad("address is not a valid ip:port"))?;
+        Ok(Self { node_id, addr })
+    }
+}
+
+/// Parse a comma-separated list of [`BootstrapPeer`] entries. Blank entries are skipped.
+pub fn parse_bootstrap_list(list: &str) -> Result<Vec<BootstrapPeer>, BoundaryError> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::parse)
+        .collect()
+}
+
+/// Environment variable holding extra comma-separated bootstrap peers.
+pub const BOOTSTRAP_ENV: &str = "TUNA_REMOTE_BOOTSTRAP";
+
+/// Built-in bootstrap peers (`<node id hex>@<ip:port>`).
+///
+/// Maintainer decision: the project runs no public bootstrap host yet, so this stays
+/// empty until one is deployed. Peers find each other through bootstrap peers that
+/// operators configure (see [`BOOTSTRAP_ENV`]); connections go through the public iroh
+/// relays defined in `wire.rs`.
+pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[];
+
+/// Merge `defaults` with an optional comma-separated `extra` list.
+pub fn bootstrap_from_sources(
+    defaults: &[&str],
+    extra: Option<&str>,
+) -> Result<Vec<BootstrapPeer>, BoundaryError> {
+    let mut out = parse_bootstrap_list(&defaults.join(","))?;
+    if let Some(extra) = extra {
+        out.extend(parse_bootstrap_list(extra)?);
+    }
+    Ok(out)
+}
+
+/// Bootstrap peers from [`DEFAULT_BOOTSTRAP_PEERS`] plus `TUNA_REMOTE_BOOTSTRAP`.
+pub fn default_bootstrap() -> Result<Vec<BootstrapPeer>, BoundaryError> {
+    bootstrap_from_sources(
+        DEFAULT_BOOTSTRAP_PEERS,
+        std::env::var(BOOTSTRAP_ENV).ok().as_deref(),
+    )
+}
+
 /// Configuration for [`LiveRendezvousNode::spawn`].
 #[derive(Clone, Debug, Default)]
 pub struct LiveNodeConfig {
@@ -241,5 +302,44 @@ mod tests {
             .await
             .unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn bootstrap_peer_parses_and_rejects_bad_input() {
+        let id = "ab".repeat(32);
+        let p: BootstrapPeer = format!("{id}@203.0.113.5:4433").parse().unwrap();
+        assert_eq!(p.node_id, [0xab; 32]);
+        assert_eq!(p.addr, "203.0.113.5:4433".parse().unwrap());
+        assert!(format!("{}@1.2.3.4:1", "zz".repeat(32))
+            .parse::<BootstrapPeer>()
+            .is_err());
+        assert!(format!("{}@1.2.3.4:1", "ab".repeat(31))
+            .parse::<BootstrapPeer>()
+            .is_err());
+        assert!(format!("{id}@not-an-addr")
+            .parse::<BootstrapPeer>()
+            .is_err());
+        assert!(id.parse::<BootstrapPeer>().is_err());
+    }
+
+    #[test]
+    fn bootstrap_list_parses_commas_and_skips_blanks() {
+        let a = format!("{}@1.2.3.4:1", "01".repeat(32));
+        let b = format!("{}@[::1]:2", "02".repeat(32));
+        let list = parse_bootstrap_list(&format!(" {a} , {b},, ")).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].node_id, [2; 32]);
+        assert!(parse_bootstrap_list("").unwrap().is_empty());
+        assert!(parse_bootstrap_list(&format!("{a},bogus")).is_err());
+    }
+
+    #[test]
+    fn bootstrap_from_sources_merges_defaults_and_env() {
+        let a = format!("{}@1.2.3.4:1", "01".repeat(32));
+        let b = format!("{}@1.2.3.4:2", "02".repeat(32));
+        let got = bootstrap_from_sources(&[a.as_str()], Some(&b)).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(bootstrap_from_sources(&[], None).unwrap().is_empty());
+        assert!(DEFAULT_BOOTSTRAP_PEERS.is_empty());
     }
 }

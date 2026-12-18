@@ -51,6 +51,9 @@ pub enum BoundaryError {
     #[error("p2panda-discovery PSI error: {0}")]
     Discovery(String),
 
+    #[error("invalid bootstrap peer: {0}")]
+    InvalidBootstrap(String),
+
     #[error("p2panda-net error: {0}")]
     Network(String),
 
