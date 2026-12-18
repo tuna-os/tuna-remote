@@ -27,6 +27,36 @@
     <name>TunaOS Contributors</name>
   </developer>
   <launchable type="desktop-id">org.tunaos.Remote.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/01-sharer-home.png</image>
+      <caption>Sharer home screen</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/02-helper-code.png</image>
+      <caption>Helper enters the pairing code</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/03-sharer-identity-consent.png</image>
+      <caption>Sharer verifies the helper's identity and consents</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/04-helper-viewing.png</image>
+      <caption>Helper viewing the shared screen</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/05-sharer-control-prompt.png</image>
+      <caption>Sharer approves a control request</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/06-helper-controlling.png</image>
+      <caption>Helper controlling the remote desktop</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/07-audit-log.png</image>
+      <caption>Local audit log</caption>
+    </screenshot>
+  </screenshots>
   <provides>
     <binary>tuna-remote</binary>
   </provides>

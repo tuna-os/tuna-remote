@@ -1,0 +1,49 @@
+id: org.tunaos.Remote
+runtime: org.gnome.Platform
+# Pinned to GNOME 51 (matching TunaOS / Flathub) for libadwaita 1.6+,
+# GStreamer 1.28+, PipeWire 1.6+, and xdg-desktop-portal RemoteDesktop/ScreenCast.
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: tuna-remote
+
+finish-args:
+  # Required for GTK4/Wayland shared memory surfaces.
+  - --share=ipc
+  # Required for iroh QUIC P2P transport, public relay fallback, and p2panda discovery.
+  - --share=network
+  # Native Wayland socket for GTK4/libadwaita UI.
+  - --socket=wayland
+  # Fallback for headless Xvfb CI smoke runs and legacy X11; Wayland is preferred when available.
+  - --socket=fallback-x11
+  # GPU acceleration for GTK4 rendering and VA-API/NVENC H.264 encode/decode (falls back to software).
+  - --device=dri
+  # Explicit portal talk-name for RemoteDesktop, ScreenCast, Inhibit, Notification, and Settings.
+  # No direct host D-Bus, PipeWire, or uinput access is requested.
+  - --talk-name=org.freedesktop.portal.Desktop
+  # Note: No --filesystem overrides. Per-session SQLite audit logs live exclusively inside
+  # the sandboxed $XDG_DATA_HOME/tuna-remote directory.
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/tuna-remote/cargo
+    RUST_BACKTRACE: '1'
+
+modules:
+  - name: tuna-remote
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release -p tuna-remote-app --features gtk-ui
+      - install -Dm755 target/release/tuna-remote /app/bin/tuna-remote
+      - install -Dm644 packaging/flatpak/org.tunaos.Remote.desktop /app/share/applications/org.tunaos.Remote.desktop
+      - install -Dm644 packaging/flatpak/org.tunaos.Remote.metainfo.xml /app/share/metainfo/org.tunaos.Remote.metainfo.xml
+      - install -Dm644 packaging/flatpak/org.tunaos.Remote.svg /app/share/icons/hicolor/scalable/apps/org.tunaos.Remote.svg
+    sources:
+      - type: git
+        url: https://github.com/tuna-os/tuna-remote.git
+        tag: v0.1.0
+        commit: e36914f46b4519490f5f7422e30809664ea1f71c
+      # Shared with the CI manifest; copy next to this file when submitting to Flathub.
+      - ../cargo-sources.json
