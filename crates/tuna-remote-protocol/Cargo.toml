@@ -18,6 +18,9 @@ p2panda = [
     "dep:p2panda-net",
     "dep:p2panda-store",
     "dep:p2panda-sync",
+    "dep:iroh",
+    "dep:futures-util",
+    "dep:tokio",
 ]
 
 [dependencies]
@@ -41,6 +44,9 @@ p2panda-encryption = { workspace = true, optional = true }
 p2panda-net = { workspace = true, optional = true }
 p2panda-store = { workspace = true, optional = true }
 p2panda-sync = { workspace = true, optional = true }
+iroh = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

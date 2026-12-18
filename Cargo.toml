@@ -33,6 +33,7 @@ zeroize = { version = "1.8.1", features = ["derive"] }
 # Async runtime & transport
 tokio = { version = "1.52.3", features = ["full"] }
 iroh = "1.7.0"
+futures-util = "0.3.34"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 

@@ -7,11 +7,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
 use thiserror::Error;
 use tokio::sync::RwLock;
+use tuna_remote_protocol::p2panda_boundary::live::LiveRendezvousNode;
 use tuna_remote_protocol::p2panda_boundary::{psi_salt_topic, ConfidentialTopic};
 use tuna_remote_protocol::{
     decrypt_invitation, derive_pairing_keys, encrypt_invitation, Argon2Params, AttemptLimiter,
@@ -135,6 +137,65 @@ impl RendezvousBackend for InMemoryRendezvous {
     }
 }
 
+/// Live rendezvous over `p2panda-net` (address book, discovery, gossip), reached only
+/// through `tuna_remote_protocol::p2panda_boundary::live`.
+///
+/// The pairing topic is hashed into a gossip overlay id; only AEAD-encrypted invitation
+/// blobs cross the network. See `docs/security-model.md` (Q1) for the rendezvous
+/// peer-IP rate-limiting behaviour.
+pub struct P2pandaNetRendezvous {
+    node: Arc<LiveRendezvousNode>,
+    lookup_timeout: Duration,
+}
+
+impl P2pandaNetRendezvous {
+    pub fn new(node: Arc<LiveRendezvousNode>, lookup_timeout: Duration) -> Self {
+        Self {
+            node,
+            lookup_timeout,
+        }
+    }
+
+    pub fn node(&self) -> &Arc<LiveRendezvousNode> {
+        &self.node
+    }
+}
+
+impl RendezvousBackend for P2pandaNetRendezvous {
+    fn publish_blob<'a>(
+        &'a self,
+        topic: [u8; 32],
+        encrypted_blob: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), DiscoveryError>> {
+        Box::pin(async move {
+            self.node
+                .publish(topic, encrypted_blob)
+                .await
+                .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))
+        })
+    }
+
+    fn psi_lookup<'a>(
+        &'a self,
+        querier_topics: HashSet<[u8; 32]>,
+    ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for topic in querier_topics {
+                // Network errors collapse into "no match" (uniform user-facing error).
+                if let Ok(blobs) = self.node.lookup(topic, self.lookup_timeout).await {
+                    out.extend(blobs);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn revoke_topic<'a>(&'a self, topic: [u8; 32]) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.node.revoke(&topic).await })
+    }
+}
+
 /// Helper + Sharer confidential discovery client enforcing attempt caps, single-use
 /// tracking, and uniform error collapsing (`"that code did not work"`).
 pub struct DiscoveryService<B: RendezvousBackend> {
@@ -224,6 +285,52 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
 mod tests {
     use super::*;
     use tuna_remote_protocol::encode_session_id;
+    use tuna_remote_protocol::p2panda_boundary::live::{BootstrapPeer, LiveNodeConfig};
+
+    #[tokio::test]
+    async fn p2panda_net_rendezvous_pairs_two_local_nodes() {
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            bootstrap: vec![],
+        };
+        let helper_node = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let addr = helper_node.bound_addrs().await.unwrap()[0];
+        let sharer_node = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bootstrap: vec![BootstrapPeer {
+                node_id: helper_node.node_id(),
+                addr,
+            }],
+            ..cfg
+        })
+        .await
+        .unwrap();
+
+        let t = Duration::from_secs(20);
+        let helper = DiscoveryService::new(
+            Arc::new(P2pandaNetRendezvous::new(helper_node, t)),
+            Argon2Params::TEST_FAST,
+        );
+        let mut sharer = DiscoveryService::new(
+            Arc::new(P2pandaNetRendezvous::new(sharer_node, t)),
+            Argon2Params::TEST_FAST,
+        );
+
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0x11; 16]),
+            [0x22; 32],
+            [0x33; 32],
+            [0x44; 32],
+            1_700_000_000_000,
+        );
+        helper.publish_invitation(&code, &inv).await.unwrap();
+
+        let (_k, resolved) = sharer
+            .resolve_code("7K3Q-9F2M", 1_700_000_002_000)
+            .await
+            .unwrap();
+        assert_eq!(resolved.session_id, inv.session_id);
+    }
 
     #[tokio::test]
     async fn confidential_discovery_roundtrip_and_uniform_error_on_failures() {

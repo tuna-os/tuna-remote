@@ -96,6 +96,19 @@ rate limiting where available. Because p2panda-discovery PSI hides the
 topic from the rendezvous, per-topic rendezvous counters are not relied
 upon; the compositor portal consent dialog remains the hard gate.
 
+**Rendezvous peer-IP rate limiting (Q1).** The live backend
+(`P2pandaNetRendezvous`, over `p2panda-net` gossip) has no central
+rendezvous server, so it cannot enforce a peer-IP limit itself:
+bootstrap peers and gossip neighbours see only the hashed overlay id
+and encrypted blobs, never the pairing topic, and cannot count guesses
+per topic. Limits that do apply: (a) the joining daemon's local
+5-failure cap and cooldown per topic, (b) the listening daemon's cap on
+failed joins, and (c) any per-source-IP connection limits an operator
+configures on a bootstrap peer or relay they run. (c) is best-effort
+and keyed on the connecting IP only, since the topic is hidden. A
+guesser who rotates IPs is bounded by the 10-minute code lifetime, the
+Argon2id cost, and the consent dialog, not by the rendezvous.
+
 ### What the relay can do
 
 Section 3 covers this in full. Short version: the relay can observe
