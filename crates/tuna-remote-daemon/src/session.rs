@@ -582,4 +582,63 @@ mod tests {
             SessionEventPayload::SessionRevoked { .. }
         ));
     }
+
+    async fn connected_sharer(
+        id: &str,
+        portal: Arc<MockPortalBackend>,
+    ) -> DaemonSession<MockPortalBackend> {
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let helper_id = SessionIdentityKey::generate().public_bytes();
+        let mut session =
+            DaemonSession::new_sharer(id.into(), [0x33; 32], false, portal, store).unwrap();
+        let sharer_id = session.log_builder.author_public_bytes();
+        let peer_chat = ChatGroupCipher::generate().unwrap().own_public_bytes();
+        session
+            .open_authenticated_group(&sharer_id, &helper_id, [1; 32], [2; 32], peer_chat, None)
+            .unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn control_requested_before_view_is_refused_and_input_stays_dropped() {
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut session = connected_sharer("sr-CTL001", portal.clone()).await;
+        let click = InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        };
+
+        assert!(session.grant_control_consent().await.is_err());
+        assert!(!session.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 0);
+        assert_eq!(session.dropped_input_attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn input_is_dropped_after_control_release_and_after_revoke() {
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut session = connected_sharer("sr-REV002", portal.clone()).await;
+        let click = InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        };
+
+        session.grant_view_consent(None).await.unwrap();
+        session.grant_control_consent().await.unwrap();
+        assert!(session.handle_remote_input(click).await.unwrap());
+
+        // Back to VIEWING: control permission used again is dropped.
+        session
+            .release_control(ControlReleaseReason::HelperDone)
+            .await
+            .unwrap();
+        assert!(!session.handle_remote_input(click).await.unwrap());
+
+        // Re-grant, then revoke: the revoked permission must not inject anything.
+        session.grant_control_consent().await.unwrap();
+        session.revoke("user clicked end").await.unwrap();
+        assert!(!session.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 1);
+        assert!(session.dropped_input_attempts() >= 2);
+    }
 }
