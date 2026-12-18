@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 
+pub mod live;
+
 use p2panda_auth::group::resolver::StrongRemove;
 use p2panda_auth::group::{GroupAction, GroupCrdt, GroupCrdtState, GroupMember};
 use p2panda_auth::{Access, AccessLevel, GroupsOperation};
@@ -48,6 +50,9 @@ pub enum BoundaryError {
 
     #[error("p2panda-discovery PSI error: {0}")]
     Discovery(String),
+
+    #[error("p2panda-net error: {0}")]
+    Network(String),
 
     #[error("p2panda-store SQLite error: {0}")]
     Store(String),
