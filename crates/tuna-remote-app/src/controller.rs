@@ -290,9 +290,72 @@ impl AuditLogUiModel {
     }
 }
 
+/// Plain-language rows `(title, subtitle)` describing probed desktop capabilities.
+pub fn capability_rows(caps: &DesktopCapabilities) -> Vec<(&'static str, String)> {
+    use tuna_remote_daemon::tuna_desktop::DesktopFlavor;
+    let yn = |b: bool, yes: &str, no: &str| if b { yes } else { no }.to_string();
+    vec![
+        (
+            "Desktop",
+            match caps.flavor {
+                DesktopFlavor::TunaDesktop => "TunaOS desktop",
+                DesktopFlavor::Gnome => "GNOME",
+                DesktopFlavor::OtherWayland => "Other Wayland desktop",
+            }
+            .to_string(),
+        ),
+        (
+            "Pointer control",
+            yn(caps.pointer_supported, "Supported", "Not supported"),
+        ),
+        (
+            "Keyboard control",
+            yn(caps.keyboard_supported, "Supported", "Not supported"),
+        ),
+        (
+            "Touch input",
+            yn(
+                caps.touch_supported,
+                "Supported",
+                "Not supported yet (needs tuna-desktop#358)",
+            ),
+        ),
+        (
+            "Clipboard sync",
+            yn(
+                caps.clipboard_supported,
+                "Supported",
+                "Not supported yet (needs tuna-desktop#358)",
+            ),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capability_rows_map_probe_to_text() {
+        use tuna_remote_daemon::tuna_desktop::DesktopFlavor;
+        let mut caps = DesktopCapabilities {
+            flavor: DesktopFlavor::Gnome,
+            pointer_supported: true,
+            keyboard_supported: false,
+            touch_supported: false,
+            clipboard_supported: true,
+            color_scheme_prefer_dark: false,
+        };
+        let rows = capability_rows(&caps);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0], ("Desktop", "GNOME".to_string()));
+        assert_eq!(rows[1].1, "Supported");
+        assert_eq!(rows[2].1, "Not supported");
+        assert!(rows[3].1.contains("tuna-desktop#358"));
+        assert_eq!(rows[4].1, "Supported");
+        caps.flavor = DesktopFlavor::TunaDesktop;
+        assert_eq!(capability_rows(&caps)[0].1, "TunaOS desktop");
+    }
 
     #[test]
     fn helper_model_enforces_expiry_view_only_and_bounded_chat() {
