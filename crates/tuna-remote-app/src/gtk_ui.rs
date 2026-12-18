@@ -30,8 +30,8 @@ use tuna_remote_protocol::{
 };
 
 use crate::controller::{
-    format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY, CONTROL_CONSENT_TITLE,
-    VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
+    capability_rows, format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY,
+    CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
 
 pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i32 {
@@ -90,6 +90,11 @@ fn build_main_window(
     let helper_model = Rc::new(RefCell::new(HelperUiModel::default()));
     let sharer_model = Rc::new(RefCell::new(SharerUiModel::default()));
 
+    let caps_group = adw::PreferencesGroup::builder()
+        .title("System Capabilities")
+        .description("Checking desktop capabilities…")
+        .build();
+
     let header = adw::HeaderBar::new();
     let stack = adw::ViewStack::new();
     let switcher = adw::ViewSwitcher::builder()
@@ -118,7 +123,7 @@ fn build_main_window(
         _sharer_connect_btn,
         sharer_revoke_btn,
         sharer_chat_label,
-    ) = build_sharer_page(sharer_model.clone());
+    ) = build_sharer_page(sharer_model.clone(), &caps_group);
     stack.add_titled_with_icon(
         &sharer_page,
         Some("sharer"),
@@ -166,9 +171,25 @@ fn build_main_window(
         .build();
 
     // Probe TunaOS / GNOME portal capabilities asynchronously on startup.
+    let (caps_tx, caps_rx) = tokio::sync::oneshot::channel();
     drop(rt.spawn(async move {
-        let _caps = probe_desktop_capabilities().await;
+        let _ = caps_tx.send(probe_desktop_capabilities().await);
     }));
+    let caps_group_c = caps_group.clone();
+    gtk4::glib::spawn_future_local(async move {
+        if let Ok(caps) = caps_rx.await {
+            caps_group_c.set_description(Some(""));
+            for (title, subtitle) in capability_rows(&caps) {
+                let row = adw::ActionRow::builder()
+                    .title(title)
+                    .subtitle(subtitle)
+                    .build();
+                caps_group_c.add(&row);
+            }
+        } else {
+            caps_group_c.set_description(Some("Capabilities unavailable."));
+        }
+    });
 
     window.present();
 
@@ -217,6 +238,7 @@ fn build_main_window(
 
 fn build_sharer_page(
     model: Rc<RefCell<SharerUiModel>>,
+    caps_group: &adw::PreferencesGroup,
 ) -> (
     gtk4::Widget,
     adw::EntryRow,
@@ -310,6 +332,7 @@ fn build_sharer_page(
         .css_classes(["dim-label", "caption"])
         .build();
     vbox.append(&limits_label);
+    vbox.append(caps_group);
 
     let m_connect = model.clone();
     let entry_c = code_entry.clone();
