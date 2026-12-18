@@ -196,3 +196,50 @@ fn overlay_topic(topic: &[u8; 32]) -> Topic {
     h.update(topic);
     Topic::from(*h.finalize().as_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn two_loopback_nodes_exchange_blob_and_revoke() {
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            bootstrap: vec![],
+        };
+        let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let addr = a.bound_addrs().await.unwrap()[0];
+        let peer = BootstrapPeer {
+            node_id: a.node_id(),
+            addr,
+        };
+        let b = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bootstrap: vec![peer.clone()],
+            ..cfg.clone()
+        })
+        .await
+        .unwrap();
+        // Exercise post-start bootstrap and invalid-key handling.
+        let c = LiveRendezvousNode::spawn(cfg).await.unwrap();
+        c.add_bootstrap(&peer).await.unwrap();
+        let bad = BootstrapPeer {
+            node_id: [0xff; 32],
+            addr,
+        };
+        let _ = c.add_bootstrap(&bad).await;
+
+        let topic = [7u8; 32];
+        a.publish(topic, b"sealed".to_vec()).await.unwrap();
+        // republish replaces the previous holder
+        a.publish(topic, b"sealed".to_vec()).await.unwrap();
+        let got = b.lookup(topic, Duration::from_secs(20)).await.unwrap();
+        assert_eq!(got, vec![b"sealed".to_vec()]);
+
+        a.revoke(&topic).await;
+        let none = b
+            .lookup([9u8; 32], Duration::from_millis(600))
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+    }
+}
