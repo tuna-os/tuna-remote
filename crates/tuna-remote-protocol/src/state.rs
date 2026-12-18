@@ -213,4 +213,38 @@ mod tests {
         }
         .is_control_allowed());
     }
+
+    #[test]
+    fn input_gate_is_closed_in_every_state_except_controlling() {
+        for st in [
+            SessionState::WaitingForSharer,
+            SessionState::Discovered,
+            SessionState::Connected,
+            SessionState::Viewing,
+            SessionState::Ended { revoked: false },
+            SessionState::Ended { revoked: true },
+        ] {
+            assert!(
+                !SessionStateMachine::new(st).accepts_remote_input(),
+                "{st:?}"
+            );
+            let triad = ConsentTriad {
+                portal_control_active: true,
+                group_control_granted: true,
+                daemon_state: st,
+            };
+            assert!(!triad.is_control_allowed(), "{st:?}");
+        }
+        assert!(SessionStateMachine::new(SessionState::Controlling).accepts_remote_input());
+    }
+
+    #[test]
+    fn ended_session_cannot_be_revived() {
+        let mut sm = SessionStateMachine::new(SessionState::Controlling);
+        sm.end(true);
+        assert!(sm.grant_view().is_err());
+        assert!(sm.grant_control().is_err());
+        assert!(sm.mark_connected().is_err());
+        assert_eq!(sm.end(false), SessionState::Ended { revoked: true });
+    }
 }
