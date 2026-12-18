@@ -249,4 +249,30 @@ mod tests {
             Err(WireError::FrameTooLarge { .. })
         ));
     }
+
+    #[test]
+    fn malformed_or_truncated_frames_are_rejected_not_panicked() {
+        assert!(matches!(
+            decode_control_frame(&[]),
+            Err(WireError::Codec(_))
+        ));
+        assert!(matches!(
+            decode_control_frame(&[0xff, 0xff, 0xff, 0xff]),
+            Err(WireError::Codec(_))
+        ));
+        assert!(matches!(
+            decode_video_frame(&[0xff, 0x00, 0x13]),
+            Err(WireError::Codec(_))
+        ));
+
+        let msg = ControlMessage::Input(InputEvent::KeyboardKey {
+            keycode: 30,
+            pressed: true,
+        });
+        let encoded = encode_control_frame(&msg).unwrap();
+        assert!(matches!(
+            decode_control_frame(&encoded[..encoded.len() - 1]),
+            Err(WireError::Codec(_))
+        ));
+    }
 }
