@@ -267,15 +267,26 @@ daemon is in and what the user sees.
 
 ## Resolved open questions (MVP)
 
-1. **Attempt cap enforcement (#2).** **5 failed joins per topic** on the
-   receiving daemon plus local attempt cooldown on code entry, paired
-   with peer-IP rate-limiting at the rendezvous where applicable. 40-bit
-   entropy + 10-minute expiry + Argon2id + compositor portal dialog
-   ensure guessed codes cannot reach the screen.
-2. **Argon2id parameters (#2).** Default **`m=64 MiB, t=3, p=4`**
-   (target 150–300 ms); step down to `m=32 MiB, t=3, p=2` only if
-   benchmarking on the slowest shipped Tuna laptop exceeds 400 ms.
-   *(Provisional default pending slowest-hardware benchmark run.)*
+1. **Q1: attempt cap enforcement (#2).** The cap is **5 failed joins per
+   topic** (`MAX_FAILED_ATTEMPTS_PER_TOPIC` in `pairing.rs`, tracked by
+   `AttemptLimiter`). It is enforced on the sharer's daemon, which is the
+   only party that can tell a failed join from a successful one: after 5
+   failures the code is burned and the invitation is withdrawn. The
+   helper app also applies a local cooldown on code entry. The
+   rendezvous does **not** rate-limit topic lookups: it sees only
+   `topic` hashes, so it cannot tell a guess from a legitimate lookup
+   without learning the topic, and a per-topic cap there would not stop
+   an attacker spreading guesses across topics. Distributed guessing is
+   bounded instead by the 40-bit code, the 10-minute expiry
+   (`PAIRING_TTL_MS`), Argon2id on the blob, and the compositor portal
+   dialog, which a guessed code cannot bypass. Any peer-IP rate limiting
+   a rendezvous operator adds is best-effort and not relied on.
+2. **Q2: Argon2id parameters (#2).** The code uses `m=64 MiB (65536
+   KiB), t=3, p=4` (`Argon2Params::DEFAULT_MVP`), with a fallback of
+   `m=32 MiB, t=3, p=2` (`LOW_SPEC_FALLBACK`) if the slowest shipped
+   laptop exceeds 400 ms. **The slowest-hardware measurement is pending
+   and tracked in #19**; these values are unmeasured defaults
+   (target 150-300 ms) and will be updated here once measured.
 3. **Endpoint key rotation (#4).** **Fresh iroh endpoint key per
    session.** Prevents relay correlation across sessions; UI verifies
    identity via `session_id` + endpoint fingerprint.
@@ -285,8 +296,8 @@ daemon is in and what the user sees.
 5. **Log retention (#9).** **30-day auto-prune default** plus a
    per-session **"Delete local copy"** button (never touches the peer's
    copy).
-6. **Code alphabet and length (#2, #7).** **8-character Crockford
-   base32 (`XXXX-XXXX`)** retained; QR code deferred post-MVP (primary
+6. **Q6: code alphabet and length (#2, #7).** **8-character Crockford
+   base32 (`XXXX-XXXX`)** confirmed as the v1 choice (`PAIRING_CODE_LEN` = 8); QR code deferred post-MVP (primary
    flow is phone/chat support where screens aren't yet shared).
 7. **Relay fallback order (#4).** **iroh raced direct + relay path**
    with `>= 2` default public relays (avoids symmetric-NAT stalls and
