@@ -31,8 +31,8 @@ use tuna_remote_protocol::{
 use tuna_remote_daemon::media::{gst_pipeline, DecodedFrame};
 
 use crate::bridge::{
-    apply_helper_event, apply_sharer_event, AddrHint, BridgeDeps, HelperBridge, HelperCommand,
-    HelperEvent, SharerBridge, SharerCommand, SharerEvent,
+    apply_helper_event, apply_sharer_event, delete_local_copy, AddrHint, BridgeDeps, HelperBridge,
+    HelperCommand, HelperEvent, SharerBridge, SharerCommand, SharerEvent,
 };
 use crate::controller::{
     capability_rows, format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY,
@@ -68,6 +68,11 @@ pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i3
     i32::from(app.run_with_args::<&str>(&[]))
 }
 
+struct AuditRowEntry {
+    row: adw::ActionRow,
+    delete_btn: gtk4::Button,
+}
+
 struct AppWidgets {
     window: adw::ApplicationWindow,
     stack: adw::ViewStack,
@@ -85,6 +90,7 @@ struct AppWidgets {
     helper_end_btn: gtk4::Button,
     helper_chat_label: gtk4::Label,
     audit_group: adw::PreferencesGroup,
+    audit_rows: Rc<RefCell<Vec<AuditRowEntry>>>,
 }
 
 fn build_main_window(
@@ -160,7 +166,7 @@ fn build_main_window(
     );
 
     // --- Tab 3: Audit Log (Local Session History, #9) ---
-    let (audit_page, audit_group) = build_audit_page();
+    let (audit_page, audit_group, audit_rows) = build_audit_page();
     stack.add_titled_with_icon(
         &audit_page,
         Some("audit"),
@@ -228,6 +234,7 @@ fn build_main_window(
         helper_end_btn,
         helper_chat_label,
         audit_group,
+        audit_rows,
     });
 
     if smoke_dir.is_none() {
@@ -316,8 +323,11 @@ impl FrameDecoder {
                     let map = buf
                         .map_readable()
                         .map_err(|_| gstreamer::FlowError::Error)?;
+                    if width <= 0 || height <= 0 {
+                        return Err(gstreamer::FlowError::Error);
+                    }
                     let (w, h) = (width as usize, height as usize);
-                    if w == 0 || h == 0 || map.len() < w * h * 4 {
+                    if map.len() < w * h * 4 {
                         return Err(gstreamer::FlowError::Error);
                     }
                     let _ = tx.send(DecodedFrame {
@@ -390,8 +400,8 @@ fn wire_live_session(
     };
     let hstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
     let sstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
-    let (helper, mut hev) = HelperBridge::spawn(rt, mk(hstore));
-    let (sharer, mut sev) = SharerBridge::spawn(rt, mk(sstore));
+    let (helper, mut hev) = HelperBridge::spawn(rt, mk(hstore.clone()));
+    let (sharer, mut sev) = SharerBridge::spawn(rt, mk(sstore.clone()));
     let helper = Rc::new(helper);
     let sharer = Rc::new(sharer);
 
@@ -551,16 +561,21 @@ fn wire_live_session(
 
     // --- Bridge events -> main thread ---
     let decoder: Rc<RefCell<Option<FrameDecoder>>> = Rc::new(RefCell::new(None));
+    let decode_failed = Rc::new(RefCell::new(false));
     gtk4::glib::spawn_future_local({
         let hm = helper_model.clone();
         let decoder = decoder.clone();
+        let decode_failed = decode_failed.clone();
         let w = w.clone();
+        let hstore = hstore.clone();
+        let sstore = sstore.clone();
         async move {
             while let Some(ev) = hev.recv().await {
                 let mut m = hm.borrow_mut();
                 apply_helper_event(&mut m, &ev);
                 match &ev {
                     HelperEvent::CodeIssued { session_id, code } => {
+                        *decode_failed.borrow_mut() = false;
                         w.helper_code_label.set_text(&code.formatted());
                         w.helper_countdown_label
                             .set_text(&format!("Expires in {}", format_countdown(m.remaining_ms)));
@@ -570,7 +585,7 @@ fn wire_live_session(
                     }
                     HelperEvent::Chat { .. } => render_chat(&w.helper_chat_label, &m.chat),
                     HelperEvent::Video(pkt) => {
-                        if decoder.borrow().is_none() {
+                        if decoder.borrow().is_none() && !*decode_failed.borrow() {
                             match FrameDecoder::new() {
                                 Ok((d, mut frames)) => {
                                     *decoder.borrow_mut() = Some(d);
@@ -581,7 +596,10 @@ fn wire_live_session(
                                         }
                                     });
                                 }
-                                Err(e) => m.status_banner = Some(format!("Video unavailable: {e}")),
+                                Err(e) => {
+                                    *decode_failed.borrow_mut() = true;
+                                    m.status_banner = Some(format!("Video unavailable: {e}"));
+                                }
                             }
                         }
                         if let Some(d) = decoder.borrow().as_ref() {
@@ -590,8 +608,15 @@ fn wire_live_session(
                     }
                     HelperEvent::Ended { .. } => {
                         *decoder.borrow_mut() = None;
+                        *decode_failed.borrow_mut() = false;
+                        w.helper_viewer.set_paintable(gtk4::gdk::Paintable::NONE);
                         w.helper_end_btn.set_sensitive(false);
                         w.helper_request_ctrl_btn.set_sensitive(false);
+                        populate_audit_group(
+                            &w.audit_group,
+                            &w.audit_rows,
+                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
+                        );
                     }
                     _ => {}
                 }
@@ -670,6 +695,11 @@ fn wire_live_session(
                         w.sharer_revoke_btn.set_visible(false);
                         w.sharer_status_label
                             .set_text("Session ended and portal access revoked.");
+                        populate_audit_group(
+                            &w.audit_group,
+                            &w.audit_rows,
+                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
+                        );
                     }
                     _ => {}
                 }
@@ -961,7 +991,11 @@ fn build_helper_page(
     )
 }
 
-fn build_audit_page() -> (gtk4::Widget, adw::PreferencesGroup) {
+fn build_audit_page() -> (
+    gtk4::Widget,
+    adw::PreferencesGroup,
+    Rc<RefCell<Vec<AuditRowEntry>>>,
+) {
     let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vexpand(true)
@@ -988,66 +1022,103 @@ fn build_audit_page() -> (gtk4::Widget, adw::PreferencesGroup) {
     let list_group = adw::PreferencesGroup::builder()
         .title("Recorded Sessions")
         .build();
-    populate_audit_group(&list_group, None);
+    let tracked = Rc::new(RefCell::new(Vec::new()));
+    populate_audit_group(&list_group, &tracked, &[]);
 
     vbox.append(&list_group);
     clamp.set_child(Some(&vbox));
     scroll.set_child(Some(&clamp));
-    (scroll.upcast(), list_group)
+    (scroll.upcast(), list_group, tracked)
 }
 
-fn populate_audit_group(list_group: &adw::PreferencesGroup, extra_store: Option<&LocalAuditStore>) {
-    if let Some(store) = extra_store {
-        if let Ok(sessions) = store.list_sessions() {
-            for s in sessions {
-                let row = adw::ActionRow::builder()
-                    .title(&s.session_id)
-                    .subtitle(format!(
-                        "{} signed events • {}",
-                        s.event_count,
-                        if s.verified {
-                            "Verified Ed25519 + BLAKE3 chain"
-                        } else {
-                            "Tamper check failed"
-                        }
-                    ))
-                    .build();
-                let del_btn = gtk4::Button::builder()
-                    .label("Delete Local Copy")
-                    .valign(gtk4::Align::Center)
-                    .css_classes(["flat", "destructive-action"])
-                    .build();
-                row.add_suffix(&del_btn);
-                list_group.add(&row);
+fn add_audit_store_rows(
+    list_group: &adw::PreferencesGroup,
+    tracked: &Rc<RefCell<Vec<AuditRowEntry>>>,
+    store: &Arc<LocalAuditStore>,
+    role_prefix: &str,
+) {
+    let Ok(sessions) = store.list_sessions() else {
+        return;
+    };
+    let prefix = if role_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{role_prefix} • ")
+    };
+    for s in sessions {
+        let row = adw::ActionRow::builder()
+            .title(&s.session_id)
+            .subtitle(format!(
+                "{prefix}{} signed events • {}",
+                s.event_count,
+                if s.verified {
+                    "Verified Ed25519 + BLAKE3 chain"
+                } else {
+                    "Tamper check failed"
+                }
+            ))
+            .build();
+        let del_btn = gtk4::Button::builder()
+            .label("Delete Local Copy")
+            .valign(gtk4::Align::Center)
+            .css_classes(["flat", "destructive-action"])
+            .build();
+        let store_c = store.clone();
+        let sid = s.session_id.clone();
+        let group_c = list_group.clone();
+        let row_c = row.clone();
+        let tracked_c = tracked.clone();
+        del_btn.connect_clicked(move |btn| match delete_local_copy(&store_c, &sid) {
+            Ok(_) => {
+                group_c.remove(&row_c);
+                tracked_c.borrow_mut().retain(|e| e.row != row_c);
+                if tracked_c.borrow().is_empty() {
+                    group_c.set_description(Some("No recorded sessions on this device."));
+                }
             }
-            return;
-        }
+            Err(e) => {
+                btn.set_sensitive(false);
+                row_c.set_subtitle(&format!("Could not delete local copy: {e}"));
+            }
+        });
+        row.add_suffix(&del_btn);
+        list_group.add(&row);
+        tracked.borrow_mut().push(AuditRowEntry {
+            row,
+            delete_btn: del_btn,
+        });
     }
+}
 
-    if let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    {
-        let db_path = data_dir.join("tuna-remote/audit.sqlite3");
-        if let Ok(store) = LocalAuditStore::open_path(&db_path) {
-            if let Ok(sessions) = store.list_sessions() {
-                for s in sessions {
-                    let row = adw::ActionRow::builder()
-                        .title(&s.session_id)
-                        .subtitle(format!(
-                            "{} events • {}",
-                            s.event_count,
-                            if s.verified {
-                                "Verified chain"
-                            } else {
-                                "Tamper check failed"
-                            }
-                        ))
-                        .build();
-                    list_group.add(&row);
+fn populate_audit_group(
+    list_group: &adw::PreferencesGroup,
+    tracked: &Rc<RefCell<Vec<AuditRowEntry>>>,
+    extra_stores: &[(&str, Arc<LocalAuditStore>)],
+) {
+    for entry in tracked.borrow_mut().drain(..) {
+        list_group.remove(&entry.row);
+    }
+    if extra_stores.is_empty() {
+        if let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        {
+            let db_path = data_dir.join("tuna-remote/audit.sqlite3");
+            if db_path.exists() {
+                if let Ok(store) = LocalAuditStore::open_path(&db_path) {
+                    add_audit_store_rows(list_group, tracked, &Arc::new(store), "");
                 }
             }
         }
+    } else {
+        for (role, store) in extra_stores {
+            add_audit_store_rows(list_group, tracked, store, role);
+        }
+    }
+    if tracked.borrow().is_empty() {
+        list_group.set_description(Some("No recorded sessions on this device."));
+    } else {
+        list_group.set_description(None);
     }
 }
 
@@ -1416,10 +1487,23 @@ fn run_smoke_walkthrough(
     ));
 
     // 7. Audit log tab showing verified signed session entry
-    populate_audit_group(&w.audit_group, Some(&sharer_store));
+    populate_audit_group(&w.audit_group, &w.audit_rows, &[("", sharer_store.clone())]);
     w.stack.set_visible_child_name("audit");
     pump_gtk_events(160);
     capture_window_png(&w.window, &out_dir.join("07-audit-log.png"));
+
+    // Exercise the live "Delete Local Copy" button after screenshot capture and
+    // verify it removes only the local store entry without touching the peer's.
+    assert_eq!(w.audit_rows.borrow().len(), 1);
+    let del_btn = w.audit_rows.borrow()[0].delete_btn.clone();
+    del_btn.emit_clicked();
+    pump_gtk_events(50);
+    assert!(w.audit_rows.borrow().is_empty());
+    assert!(sharer_store.list_sessions().unwrap().is_empty());
+    assert!(!helper_store
+        .load_verified(&helper_sess.session_id)
+        .unwrap()
+        .is_empty());
 
     rt.block_on(async {
         sharer_ep.close_and_zeroize_async().await;

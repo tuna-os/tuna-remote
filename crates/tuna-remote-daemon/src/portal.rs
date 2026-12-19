@@ -101,6 +101,13 @@ pub trait PortalBackend: Send + Sync {
         let _ = (id, title, body);
         Box::pin(async {})
     }
+
+    /// Take the portal-supplied PipeWire remote FD after `open_view_session`, if any.
+    fn take_pipewire_fd<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Option<OwnedFd>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Live Flatpak portal backend using `ashpd` (`RemoteDesktop` + `ScreenCast` + `Inhibit`)
@@ -394,6 +401,12 @@ impl PortalBackend for AshpdPortalBackend {
             }
         })
     }
+
+    fn take_pipewire_fd<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Option<OwnedFd>> + Send + 'a>> {
+        Box::pin(async move { AshpdPortalBackend::take_pipewire_fd(self).await })
+    }
 }
 
 /// Test hook allowing a caller to pause `MockPortalBackend::close_session` in flight.
@@ -418,11 +431,16 @@ pub struct MockPortalBackend {
     pub close_pause: Arc<Mutex<Option<ClosePauseHook>>>,
     pub injected_events: Arc<Mutex<Vec<InputEvent>>>,
     pub state_log: Arc<Mutex<HashMap<String, bool>>>,
+    pub pipewire_fd: Arc<Mutex<Option<OwnedFd>>>,
 }
 
 impl MockPortalBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn set_pipewire_fd(&self, fd: OwnedFd) {
+        *self.pipewire_fd.lock().await = Some(fd);
     }
 
     pub fn set_locked(&self, locked: bool) {
@@ -538,6 +556,7 @@ impl PortalBackend for MockPortalBackend {
                 hook.proceed.notified().await;
             }
             self.input_open.store(false, Ordering::SeqCst);
+            self.pipewire_fd.lock().await.take();
             if self.fail_close_session.load(Ordering::SeqCst) {
                 return Err(PortalError::Failed("injected portal close failure".into()));
             }
@@ -554,6 +573,9 @@ impl PortalBackend for MockPortalBackend {
 
     fn close_on_drop(&self) {
         self.input_open.store(false, Ordering::SeqCst);
+        if let Ok(mut fd) = self.pipewire_fd.try_lock() {
+            fd.take();
+        }
         if !self.fail_verify_close.load(Ordering::SeqCst) {
             self.view_open.store(false, Ordering::SeqCst);
             if let Ok(mut log) = self.state_log.try_lock() {
@@ -573,5 +595,11 @@ impl PortalBackend for MockPortalBackend {
             }
             Ok(())
         })
+    }
+
+    fn take_pipewire_fd<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Option<OwnedFd>> + Send + 'a>> {
+        Box::pin(async move { self.pipewire_fd.lock().await.take() })
     }
 }

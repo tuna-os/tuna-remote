@@ -61,8 +61,13 @@ pub mod gst_pipeline {
     use gstreamer::prelude::*;
     use gstreamer_app::{AppSink, AppSrc};
     use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+    use tuna_remote_protocol::{VideoFramePacket, MAX_VIDEO_FRAME_BYTES};
 
-    use super::{select_h264_encoder_description, DecodedFrame, MediaError};
+    use super::{
+        select_h264_encoder_description, validate_untrusted_video_packet, DecodedFrame, MediaError,
+    };
 
     pub fn init_gstreamer() -> Result<(), MediaError> {
         gst::init().map_err(|e| MediaError::Pipeline(e.to_string()))
@@ -121,6 +126,105 @@ pub mod gst_pipeline {
         let _ = std::marker::PhantomData::<DecodedFrame>;
         Ok((pipeline, src, sink))
     }
+
+    /// Extract and validate a [`VideoFramePacket`] from a GStreamer `appsink` sample.
+    pub fn sample_to_video_packet(
+        sample: &gst::Sample,
+        seq: u64,
+    ) -> Result<VideoFramePacket, MediaError> {
+        let buffer = sample
+            .buffer()
+            .ok_or_else(|| MediaError::Pipeline("sample missing buffer".into()))?;
+        let caps = sample
+            .caps()
+            .ok_or_else(|| MediaError::Pipeline("sample missing caps".into()))?;
+        let st = caps
+            .structure(0)
+            .ok_or_else(|| MediaError::Pipeline("caps missing structure".into()))?;
+        let width_i = st
+            .get::<i32>("width")
+            .map_err(|_| MediaError::InvalidPacket)?;
+        let height_i = st
+            .get::<i32>("height")
+            .map_err(|_| MediaError::InvalidPacket)?;
+        if width_i <= 0 || height_i <= 0 {
+            return Err(MediaError::InvalidPacket);
+        }
+        let map = buffer
+            .map_readable()
+            .map_err(|_| MediaError::Pipeline("failed to map sample buffer".into()))?;
+        if map.is_empty() {
+            return Err(MediaError::InvalidPacket);
+        }
+        if map.len() > MAX_VIDEO_FRAME_BYTES {
+            return Err(MediaError::PacketTooLarge);
+        }
+        let pts_us = buffer.pts().map(|t| t.useconds()).unwrap_or(0);
+        let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+        let pkt = VideoFramePacket {
+            seq,
+            pts_us,
+            width: width_i as u32,
+            height: height_i as u32,
+            keyframe,
+            h264_au: map.as_slice().to_vec(),
+        };
+        validate_untrusted_video_packet(&pkt)?;
+        Ok(pkt)
+    }
+
+    /// Live GStreamer capture pipeline emitting bounded H.264 [`VideoFramePacket`]s.
+    ///
+    /// Transitions the pipeline to `gst::State::Null` on drop so PipeWire streams
+    /// tear down immediately when a session ends or is revoked.
+    pub struct VideoCapturePipeline {
+        pipeline: gst::Pipeline,
+    }
+
+    impl VideoCapturePipeline {
+        /// Attach `appsink` callbacks and transition `pipeline` to `Playing`.
+        pub fn start_from_pipeline(
+            pipeline: gst::Pipeline,
+            sink: &AppSink,
+        ) -> Result<(Self, UnboundedReceiver<VideoFramePacket>), MediaError> {
+            let (tx, rx) = unbounded_channel();
+            let seq = AtomicU64::new(0);
+            sink.set_callbacks(
+                gstreamer_app::AppSinkCallbacks::builder()
+                    .new_sample(move |s| {
+                        let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let idx = seq.fetch_add(1, Ordering::Relaxed);
+                        let pkt = sample_to_video_packet(&sample, idx)
+                            .map_err(|_| gst::FlowError::Error)?;
+                        if tx.send(pkt).is_err() {
+                            return Err(gst::FlowError::Eos);
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+            if let Err(e) = pipeline.set_state(gst::State::Playing) {
+                let _ = pipeline.set_state(gst::State::Null);
+                return Err(MediaError::Pipeline(e.to_string()));
+            }
+            Ok((Self { pipeline }, rx))
+        }
+
+        /// Capture H.264 access units from a portal-supplied PipeWire FD.
+        pub fn start_pipewire(
+            pipewire_fd: &std::os::fd::OwnedFd,
+            node_id: u32,
+        ) -> Result<(Self, UnboundedReceiver<VideoFramePacket>), MediaError> {
+            let (pipeline, sink) = build_pipewire_capture_pipeline(pipewire_fd, node_id)?;
+            Self::start_from_pipeline(pipeline, &sink)
+        }
+    }
+
+    impl Drop for VideoCapturePipeline {
+        fn drop(&mut self) {
+            let _ = self.pipeline.set_state(gst::State::Null);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -157,5 +261,111 @@ mod tests {
         assert!(select_h264_encoder_description(true, false).contains("vah264enc"));
         assert!(select_h264_encoder_description(false, true).contains("nvh264enc"));
         assert!(select_h264_encoder_description(false, false).contains("x264enc"));
+    }
+
+    #[cfg(feature = "media-gst")]
+    #[test]
+    fn sample_to_video_packet_rejects_empty_and_oversized_buffers() {
+        gst_pipeline::init_gstreamer().unwrap();
+        let caps = gstreamer::Caps::builder("video/x-h264")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .build();
+
+        let empty_sample = gstreamer::Sample::builder()
+            .buffer(&gstreamer::Buffer::new())
+            .caps(&caps)
+            .build();
+        assert!(gst_pipeline::sample_to_video_packet(&empty_sample, 2).is_err());
+
+        let huge_sample = gstreamer::Sample::builder()
+            .buffer(&gstreamer::Buffer::from_slice(vec![
+                0xAA;
+                MAX_VIDEO_FRAME_BYTES
+                    + 1
+            ]))
+            .caps(&caps)
+            .build();
+        assert!(matches!(
+            gst_pipeline::sample_to_video_packet(&huge_sample, 3),
+            Err(MediaError::PacketTooLarge)
+        ));
+    }
+
+    #[cfg(feature = "media-gst")]
+    #[tokio::test]
+    async fn pipewire_capture_pipeline_emits_bounded_video_packets_and_stops_on_drop() {
+        use gstreamer::prelude::*;
+
+        gst_pipeline::init_gstreamer().unwrap();
+        // Minimal environments without gst-plugins-base lack appsrc/appsink; skip there.
+        if gstreamer::ElementFactory::find("appsrc").is_none()
+            || gstreamer::ElementFactory::find("appsink").is_none()
+        {
+            eprintln!("skipping: appsrc/appsink GStreamer elements unavailable");
+            return;
+        }
+        let elem = gstreamer::parse::launch(
+            "appsrc name=src is-live=true format=time ! video/x-h264,width=1280,height=720 ! appsink name=sink sync=false",
+        )
+        .unwrap();
+        let pipeline = elem.downcast::<gstreamer::Pipeline>().unwrap();
+        let src = pipeline
+            .by_name("src")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        let sink = pipeline
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        let caps = gstreamer::Caps::builder("video/x-h264")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .build();
+        src.set_caps(Some(&caps));
+
+        let (capture, mut rx) =
+            gst_pipeline::VideoCapturePipeline::start_from_pipeline(pipeline.clone(), &sink)
+                .unwrap();
+
+        let mut key_buf = gstreamer::Buffer::from_slice(vec![0, 0, 0, 1, 0x65, 0x88]);
+        key_buf
+            .get_mut()
+            .unwrap()
+            .set_pts(gstreamer::ClockTime::from_useconds(16_666));
+        src.push_buffer(key_buf).unwrap();
+
+        let mut delta_buf = gstreamer::Buffer::from_slice(vec![0, 0, 0, 1, 0x41, 0x9a]);
+        {
+            let b = delta_buf.get_mut().unwrap();
+            b.set_pts(gstreamer::ClockTime::from_useconds(33_333));
+            b.set_flags(gstreamer::BufferFlags::DELTA_UNIT);
+        }
+        src.push_buffer(delta_buf).unwrap();
+
+        let p0 = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p0.seq, 0);
+        assert_eq!(p0.pts_us, 16_666);
+        assert_eq!((p0.width, p0.height), (1280, 720));
+        assert!(p0.keyframe);
+        assert_eq!(p0.h264_au, vec![0, 0, 0, 1, 0x65, 0x88]);
+
+        let p1 = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1.seq, 1);
+        assert_eq!(p1.pts_us, 33_333);
+        assert!(!p1.keyframe);
+        assert_eq!(p1.h264_au, vec![0, 0, 0, 1, 0x41, 0x9a]);
+
+        drop(capture);
+        let (_, cur, _) = pipeline.state(gstreamer::ClockTime::from_mseconds(500));
+        assert_eq!(cur, gstreamer::State::Null);
     }
 }
