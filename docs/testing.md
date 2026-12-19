@@ -55,7 +55,8 @@ code merges, not after.
     `tuna-remote-daemon`: covered by named unit and two-daemon integration tests.
 - **Explicitly uncovered areas (listed, never hidden):**
   - Live Wayland compositor / `xdg-desktop-portal` GUI confirmation dialogs
-    in unit tests (covered instead by the headless/sandboxed E2E harness in #11).
+    in unit tests (covered instead by the headless/sandboxed E2E harness in #11
+    and the hardware runbook in [manual-attended-flow.md](manual-attended-flow.md)).
   - Hardware GPU VA-API / NVENC encoder paths when CI lacks GPU hardware
     (software H.264 / frame path runs in CI).
   - GTK4 widget event wiring requiring a live display server (app state
