@@ -285,4 +285,87 @@ mod tests {
         assert!(store.delete_local_session(sid_new).unwrap());
         assert!(store.list_sessions().unwrap().is_empty());
     }
+
+    fn two_event_log(sid: &str) -> Vec<SessionEvent> {
+        let mut log = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+        let a = log
+            .append(
+                1_000,
+                SessionEventPayload::CodeIssued {
+                    session_id: sid.into(),
+                    expires_at: 601_000,
+                },
+            )
+            .unwrap();
+        let b = log
+            .append(
+                2_000,
+                SessionEventPayload::SessionRevoked {
+                    session_id: sid.into(),
+                    reason: "sharer".into(),
+                },
+            )
+            .unwrap();
+        vec![a, b]
+    }
+
+    #[test]
+    fn store_rejects_tampered_event_on_append() {
+        let store = LocalAuditStore::open_in_memory().unwrap();
+        let mut evs = two_event_log("sr-TAMP01");
+        evs[0].ts += 1;
+        assert!(matches!(
+            store.append_event(&evs[0]),
+            Err(AuditError::Verify(_))
+        ));
+        assert!(store.list_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn store_detects_tampering_of_stored_blob_at_rest() {
+        let store = LocalAuditStore::open_in_memory().unwrap();
+        let sid = "sr-TAMP02";
+        for ev in two_event_log(sid) {
+            store.append_event(&ev).unwrap();
+        }
+        assert_eq!(store.load_verified(sid).unwrap().len(), 2);
+
+        // Delete the first stored event directly in SQLite: the chain must break.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM events WHERE seq = 0", [])
+            .unwrap();
+        assert!(store.load_verified(sid).is_err());
+        let summaries = store.list_sessions().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(!summaries[0].verified);
+    }
+
+    #[test]
+    fn sync_between_two_stores_reports_in_sync_and_rejects_tampered_peer_log() {
+        let sid = "sr-SYNC01";
+        let evs = two_event_log(sid);
+        let local = LocalAuditStore::open_in_memory().unwrap();
+        let peer = LocalAuditStore::open_in_memory().unwrap();
+        for ev in &evs {
+            local.append_event(ev).unwrap();
+            peer.append_event(ev).unwrap();
+        }
+        let peer_events = peer.load_verified(sid).unwrap();
+        assert_eq!(
+            local.sync_peer_events(sid, &peer_events).unwrap(),
+            LogComparison::InSync
+        );
+
+        let mut forged = peer_events.clone();
+        forged[1].ts += 1;
+        assert!(matches!(
+            local.sync_peer_events(sid, &forged),
+            Err(AuditError::Verify(_))
+        ));
+        // Local copy is untouched by the rejected sync.
+        assert_eq!(local.load_verified(sid).unwrap(), evs);
+    }
 }
