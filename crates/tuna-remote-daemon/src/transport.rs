@@ -495,4 +495,72 @@ mod tests {
         sharer.close_and_zeroize();
         rogue.close_and_zeroize();
     }
+
+    /// Bind a relay-only endpoint (no IP transports, so no direct path can exist)
+    /// that trusts the local test relay's self-signed certificate.
+    async fn bind_relay_only(relays: &iroh::RelayMap) -> SessionEndpoint {
+        let mut secret_bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut secret_bytes);
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(SecretKey::from_bytes(&secret_bytes))
+            .alpns(vec![TUNA_REMOTE_ALPN.to_vec()])
+            .relay_mode(RelayMode::Custom(relays.clone()))
+            .clear_ip_transports()
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await
+            .unwrap();
+        SessionEndpoint {
+            endpoint,
+            secret_bytes,
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_completes_over_local_relay_when_direct_unavailable() {
+        let (relay_map, relay_url, _server) = iroh::test_utils::run_relay_server().await.unwrap();
+        let helper = bind_relay_only(&relay_map).await;
+        let sharer = bind_relay_only(&relay_map).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            helper.inner().online().await;
+            sharer.inner().online().await;
+        })
+        .await
+        .expect("endpoints reach the local relay");
+
+        // Address the helper by id + relay only: no direct addresses exist.
+        let helper_id = helper.endpoint_id();
+        let helper_addr = EndpointAddr::new(helper.inner().id()).with_relay_url(relay_url);
+
+        let sid = "sr-TRANSPORT-RELAY";
+        let key = [0x5Au8; 32];
+        let accept = tokio::spawn(async move {
+            let res = helper
+                .accept_and_authenticate(sid, &key, [0x11; 32], [0x12; 32], Duration::from_secs(10))
+                .await
+                .unwrap();
+            (helper, res)
+        });
+
+        let (mut sharer_chan, _peer, sharer_relay) = sharer
+            .connect_and_authenticate(helper_addr, sid, &key, [0x31; 32], [0x32; 32], helper_id)
+            .await
+            .unwrap();
+        let (helper, (mut helper_chan, _peer2, helper_relay)) = accept.await.unwrap();
+
+        assert!(sharer_relay, "sharer connection must be relayed");
+        assert!(helper_relay, "helper connection must be relayed");
+
+        sharer_chan
+            .send_control(&ControlMessage::ViewRequest)
+            .await
+            .unwrap();
+        assert_eq!(
+            helper_chan.recv_control().await.unwrap(),
+            ControlMessage::ViewRequest
+        );
+        sharer_chan.close(b"test done");
+        helper.close_and_zeroize();
+        sharer.close_and_zeroize();
+    }
 }

@@ -33,3 +33,6 @@ zeroize.workspace = true
 
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
+
+[dev-dependencies]
+iroh = { workspace = true, features = ["test-utils"] }
