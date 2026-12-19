@@ -261,3 +261,70 @@ async fn video_reaches_helper_only_after_view_consent() {
 
     sharer.send(SharerCommand::Revoke);
 }
+
+#[tokio::test]
+async fn sharer_consumes_portal_pipewire_fd_on_allow_view_and_survives_capture_failure() {
+    use std::os::unix::net::UnixStream;
+    use tuna_remote_daemon::portal::PortalBackend;
+
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let hint = AddrHint::default();
+    let hstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sharer_portal = MockPortalBackend::new();
+    let (sock, _peer) = UnixStream::pair().unwrap();
+    sharer_portal.set_pipewire_fd(sock.into()).await;
+
+    let mut sdeps = deps(&rv, &sstore, &hint);
+    sdeps.portal = Arc::new(sharer_portal.clone());
+    let rt = tokio::runtime::Handle::current();
+    let (helper, mut hev) = HelperBridge::spawn(&rt, deps(&rv, &hstore, &hint));
+    let (sharer, mut sev) = SharerBridge::spawn(&rt, sdeps);
+
+    helper.send(HelperCommand::NewSession);
+    let HelperEvent::CodeIssued { code, .. } = next(&mut hev).await else {
+        panic!("expected code")
+    };
+    sharer.send(SharerCommand::Connect(code.formatted()));
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::PeerConnected { .. }
+    ));
+    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+
+    sharer.send(SharerCommand::AllowView);
+    assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
+    assert!(matches!(next(&mut hev).await, HelperEvent::ViewGranted));
+
+    // When media-gst is enabled, AllowView consumes the portal PipeWire FD; in
+    // headless containers without pipewiresrc/x264enc it surfaces Failed
+    // without breaking control, chat, or revoke.
+    if cfg!(feature = "media-gst") {
+        assert!(sharer_portal.take_pipewire_fd().await.is_none());
+    }
+
+    helper.send(HelperCommand::SendChat("still alive".into()));
+    let mut got_chat = false;
+    for _ in 0..3 {
+        match next(&mut sev).await {
+            SharerEvent::Chat { text, .. } => {
+                assert_eq!(text, "still alive");
+                got_chat = true;
+                break;
+            }
+            SharerEvent::Failed(_) => {}
+            other => panic!("unexpected sharer event: {other:?}"),
+        }
+    }
+    assert!(got_chat);
+
+    sharer.send(SharerCommand::Revoke);
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::Ended { result: Ok(()) }
+    ));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::Ended { revoked: true, .. }
+    ));
+}

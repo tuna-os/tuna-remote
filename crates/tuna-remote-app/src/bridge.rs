@@ -393,6 +393,142 @@ where
     Ok(true)
 }
 
+async fn send_video_over_channel(
+    chan: &AuthenticatedChannel,
+    pkt: &VideoFramePacket,
+) -> Result<(), String> {
+    let mut tx = chan.open_media_sender().await.map_err(err)?;
+    AuthenticatedChannel::send_video_packet(&mut tx, pkt)
+        .await
+        .map_err(err)?;
+    let _ = tx.finish();
+    Ok(())
+}
+
+trait CaptureSlotOps {
+    async fn maybe_start<P: PortalBackend>(
+        &mut self,
+        portal: &P,
+        node_id: Option<u32>,
+        ev: &UnboundedSender<SharerEvent>,
+    );
+    async fn recv(&mut self) -> VideoFramePacket;
+    fn stop(&mut self);
+}
+
+#[cfg(feature = "media-gst")]
+mod capture_slot {
+    use std::os::fd::OwnedFd;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+    use tuna_remote_daemon::media::gst_pipeline::VideoCapturePipeline;
+    use tuna_remote_daemon::media::MediaError;
+    use tuna_remote_daemon::portal::PortalBackend;
+    use tuna_remote_protocol::VideoFramePacket;
+
+    use super::{CaptureSlotOps, SharerEvent};
+
+    pub(super) struct CaptureSlot<F> {
+        pipeline: Option<VideoCapturePipeline>,
+        rx: Option<UnboundedReceiver<VideoFramePacket>>,
+        starter: F,
+    }
+
+    impl<F> CaptureSlot<F> {
+        pub(super) fn new(starter: F) -> Self {
+            Self {
+                pipeline: None,
+                rx: None,
+                starter,
+            }
+        }
+    }
+
+    impl<F> CaptureSlotOps for CaptureSlot<F>
+    where
+        F: FnMut(
+            &OwnedFd,
+            u32,
+        )
+            -> Result<(VideoCapturePipeline, UnboundedReceiver<VideoFramePacket>), MediaError>,
+    {
+        async fn maybe_start<P: PortalBackend>(
+            &mut self,
+            portal: &P,
+            node_id: Option<u32>,
+            ev: &UnboundedSender<SharerEvent>,
+        ) {
+            let Some(node_id) = node_id else {
+                return;
+            };
+            let Some(pw_fd) = portal.take_pipewire_fd().await else {
+                return;
+            };
+            match (self.starter)(&pw_fd, node_id) {
+                Ok((cap, rx)) => {
+                    self.pipeline = Some(cap);
+                    self.rx = Some(rx);
+                }
+                Err(e) => {
+                    let _ = ev.send(SharerEvent::Failed(format!(
+                        "Screen capture unavailable: {e}"
+                    )));
+                }
+            }
+        }
+
+        async fn recv(&mut self) -> VideoFramePacket {
+            match &mut self.rx {
+                Some(rx) => match rx.recv().await {
+                    Some(pkt) => pkt,
+                    None => {
+                        self.rx = None;
+                        std::future::pending().await
+                    }
+                },
+                None => std::future::pending().await,
+            }
+        }
+
+        fn stop(&mut self) {
+            self.rx = None;
+            self.pipeline = None;
+        }
+    }
+}
+
+#[cfg(not(feature = "media-gst"))]
+mod capture_slot {
+    use tokio::sync::mpsc::UnboundedSender;
+    use tuna_remote_daemon::portal::PortalBackend;
+    use tuna_remote_protocol::VideoFramePacket;
+
+    use super::{CaptureSlotOps, SharerEvent};
+
+    pub(super) struct CaptureSlot;
+
+    impl CaptureSlot {
+        pub(super) fn default_slot() -> Self {
+            Self
+        }
+    }
+
+    impl CaptureSlotOps for CaptureSlot {
+        async fn maybe_start<P: PortalBackend>(
+            &mut self,
+            _portal: &P,
+            _node_id: Option<u32>,
+            _ev: &UnboundedSender<SharerEvent>,
+        ) {
+        }
+
+        async fn recv(&mut self) -> VideoFramePacket {
+            std::future::pending().await
+        }
+
+        fn stop(&mut self) {}
+    }
+}
+
 async fn sharer_run<P, B>(
     deps: BridgeDeps<P, B>,
     cmds: &mut UnboundedReceiver<SharerCommand>,
@@ -401,6 +537,26 @@ async fn sharer_run<P, B>(
 where
     P: PortalBackend + 'static,
     B: RendezvousBackend + 'static,
+{
+    #[cfg(feature = "media-gst")]
+    let capture = capture_slot::CaptureSlot::new(
+        tuna_remote_daemon::media::gst_pipeline::VideoCapturePipeline::start_pipewire,
+    );
+    #[cfg(not(feature = "media-gst"))]
+    let capture = capture_slot::CaptureSlot::default_slot();
+    sharer_run_with_capture(deps, cmds, ev, capture).await
+}
+
+async fn sharer_run_with_capture<P, B, C>(
+    deps: BridgeDeps<P, B>,
+    cmds: &mut UnboundedReceiver<SharerCommand>,
+    ev: &UnboundedSender<SharerEvent>,
+    mut capture: C,
+) -> Result<bool, String>
+where
+    P: PortalBackend + 'static,
+    B: RendezvousBackend + 'static,
+    C: CaptureSlotOps,
 {
     let mut disc = DiscoveryService::new(deps.rendezvous.clone(), deps.kdf);
     // Retry on bad codes until one resolves.
@@ -421,6 +577,7 @@ where
     let ep = SessionEndpoint::bind(deps.relay.clone())
         .await
         .map_err(err)?;
+    let portal = deps.portal.clone();
     let mut sess = DaemonSession::new_sharer(
         resolved.session_id.clone(),
         resolved.session_key,
@@ -469,6 +626,7 @@ where
         tokio::select! {
             c = cmds.recv() => match c {
                 Some(SharerCommand::Revoke) | None => {
+                    capture.stop();
                     let _ = chan.send_control(&ControlMessage::SessionEnd {
                         revoked: true,
                         reason: "sharer revoked session".into(),
@@ -477,11 +635,12 @@ where
                     break sess.revoke("sharer revoked session").await.map_err(err);
                 }
                 Some(SharerCommand::AllowView) => match sess.grant_view_consent(None).await {
-                    Ok(_) => {
+                    Ok(grant) => {
                         chan.send_control(&ControlMessage::ViewConsent {
                             granted: true, reason: "approved".into(),
                         }).await.map_err(err)?;
                         let _ = ev.send(SharerEvent::ViewGranted);
+                        capture.maybe_start(&*portal, grant.pipewire_node_id, ev).await;
                     }
                     Err(e) => {
                         let _ = chan.send_control(&ControlMessage::ViewConsent {
@@ -523,15 +682,19 @@ where
                         sess.state_machine.state(),
                         SessionState::Viewing | SessionState::Controlling
                     ) {
-                        let mut tx = chan.open_media_sender().await.map_err(err)?;
-                        AuthenticatedChannel::send_video_packet(&mut tx, &pkt)
-                            .await
-                            .map_err(err)?;
-                        let _ = tx.finish();
+                        send_video_over_channel(&chan, &pkt).await?;
                     }
                 }
                 Some(SharerCommand::Connect(_)) => {}
             },
+            pkt = capture.recv() => {
+                if matches!(
+                    sess.state_machine.state(),
+                    SessionState::Viewing | SessionState::Controlling
+                ) {
+                    send_video_over_channel(&chan, &pkt).await?;
+                }
+            }
             msg = chan.recv_control() => match msg {
                 Ok(ControlMessage::ControlRequest) => {
                     if sess.state_machine.state() == SessionState::Viewing {
@@ -549,11 +712,13 @@ where
                     let _ = sess.handle_remote_input(e).await;
                 }
                 Ok(ControlMessage::SessionEnd { .. }) => {
+                    capture.stop();
                     chan.close(b"peer ended");
                     break sess.end_cleanly(SessionEndReason::HelperEnded).await.map_err(err);
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    capture.stop();
                     let _ = ev.send(SharerEvent::Failed(format!("Connection lost: {e}")));
                     break sess.end_cleanly(SessionEndReason::Error).await.map_err(err);
                 }
@@ -625,5 +790,145 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
         SharerEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Helper", text, *ts_ms),
         SharerEvent::Ended { result } => m.on_revoke_result(result.clone()),
         SharerEvent::Failed(msg) => m.failure_notice = Some(msg.clone()),
+    }
+}
+
+#[cfg(all(test, feature = "media-gst"))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use tuna_remote_daemon::discovery::InMemoryRendezvous;
+    use tuna_remote_daemon::media::gst_pipeline::{init_gstreamer, VideoCapturePipeline};
+    use tuna_remote_daemon::portal::MockPortalBackend;
+
+    #[tokio::test]
+    async fn captured_video_frames_reach_helper_only_after_view_consent() {
+        use gstreamer::prelude::*;
+
+        init_gstreamer().unwrap();
+        let elem = gstreamer::parse::launch(
+            "appsrc name=src is-live=true format=time ! video/x-h264,width=640,height=360 ! appsink name=sink sync=false",
+        )
+        .unwrap();
+        let pipeline = elem.downcast::<gstreamer::Pipeline>().unwrap();
+        let src = pipeline
+            .by_name("src")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        let sink = pipeline
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        let caps = gstreamer::Caps::builder("video/x-h264")
+            .field("width", 640i32)
+            .field("height", 360i32)
+            .build();
+        src.set_caps(Some(&caps));
+
+        let rv = Arc::new(InMemoryRendezvous::new());
+        let hint = AddrHint::default();
+        let hstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let sstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let sharer_portal = Arc::new(MockPortalBackend::new());
+        let (sock, _peer) = UnixStream::pair().unwrap();
+        sharer_portal.set_pipewire_fd(sock.into()).await;
+
+        let rt = tokio::runtime::Handle::current();
+        let (helper, mut hev) = HelperBridge::spawn(
+            &rt,
+            BridgeDeps {
+                portal: Arc::new(MockPortalBackend::new()),
+                store: hstore,
+                rendezvous: rv.clone(),
+                kdf: Argon2Params::TEST_FAST,
+                relay: RelayPolicy::Disabled,
+                addr_hint: Some(hint.clone()),
+            },
+        );
+
+        let (cmd_tx, mut cmd_rx) = unbounded_channel();
+        let (ev_tx, mut sev) = unbounded_channel();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_c = started.clone();
+        let mut starter_opt = Some((pipeline.clone(), sink));
+        let capture =
+            capture_slot::CaptureSlot::new(move |_fd: &std::os::fd::OwnedFd, node_id: u32| {
+                assert_eq!(node_id, 42);
+                started_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (p, s) = starter_opt.take().expect("capture started once");
+                VideoCapturePipeline::start_from_pipeline(p, &s)
+            });
+        let sdeps = BridgeDeps {
+            portal: sharer_portal,
+            store: sstore,
+            rendezvous: rv,
+            kdf: Argon2Params::TEST_FAST,
+            relay: RelayPolicy::Disabled,
+            addr_hint: Some(hint),
+        };
+        let sharer_task = rt.spawn(async move {
+            let _ = sharer_run_with_capture(sdeps, &mut cmd_rx, &ev_tx, capture).await;
+        });
+
+        helper.send(HelperCommand::NewSession);
+        let HelperEvent::CodeIssued { code, .. } = hev.recv().await.unwrap() else {
+            panic!("expected code")
+        };
+        let _ = cmd_tx.send(SharerCommand::Connect(code.formatted()));
+        assert!(matches!(
+            sev.recv().await.unwrap(),
+            SharerEvent::PeerConnected { .. }
+        ));
+        assert!(matches!(
+            hev.recv().await.unwrap(),
+            HelperEvent::PeerConnected
+        ));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+
+        let _ = cmd_tx.send(SharerCommand::AllowView);
+        assert!(matches!(
+            sev.recv().await.unwrap(),
+            SharerEvent::ViewGranted
+        ));
+        assert!(matches!(
+            hev.recv().await.unwrap(),
+            HelperEvent::ViewGranted
+        ));
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut buf = gstreamer::Buffer::from_slice(vec![0, 0, 0, 1, 0x65, 0x22]);
+        buf.get_mut()
+            .unwrap()
+            .set_pts(gstreamer::ClockTime::from_useconds(42_000));
+        src.push_buffer(buf).unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), hev.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let HelperEvent::Video(pkt) = ev else {
+            panic!("expected captured video packet, got {ev:?}")
+        };
+        assert_eq!(pkt.width, 640);
+        assert_eq!(pkt.height, 360);
+        assert_eq!(pkt.pts_us, 42_000);
+        assert!(pkt.keyframe);
+        assert_eq!(pkt.h264_au, vec![0, 0, 0, 1, 0x65, 0x22]);
+
+        let _ = cmd_tx.send(SharerCommand::Revoke);
+        assert!(matches!(
+            sev.recv().await.unwrap(),
+            SharerEvent::Ended { result: Ok(()) }
+        ));
+        assert!(matches!(
+            hev.recv().await.unwrap(),
+            HelperEvent::Ended { revoked: true, .. }
+        ));
+        let _ = sharer_task.await;
+
+        let (_, cur, _) = pipeline.state(gstreamer::ClockTime::from_mseconds(500));
+        assert_eq!(cur, gstreamer::State::Null);
     }
 }
