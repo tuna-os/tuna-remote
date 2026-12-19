@@ -24,11 +24,14 @@ use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
 use tuna_remote_protocol::{
-    compare_peer_logs, generate_session_id, Argon2Params, InputEvent, InvitationPayload,
-    LogComparison, PairingCode, SessionState, VideoFramePacket, RELAY_CONSENT_NOTICE,
-    V1_LIMITS_NOTICE,
+    compare_peer_logs, Argon2Params, InputEvent, InvitationPayload, LogComparison, SessionState,
+    VideoFramePacket, RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
 };
 
+use crate::bridge::{
+    apply_helper_event, apply_sharer_event, AddrHint, BridgeDeps, HelperBridge, HelperCommand,
+    HelperEvent, SharerBridge, SharerCommand, SharerEvent,
+};
 use crate::controller::{
     capability_rows, format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY,
     CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
@@ -114,16 +117,19 @@ fn build_main_window(
         .build();
     toolbar_view.add_top_bar(&relay_banner);
 
+    let (helper_chat_row, helper_chat_entry) = build_chat_row();
+    let (sharer_chat_row, sharer_chat_entry) = build_chat_row();
+
     // --- Tab 1: Get Help (Sharer Flow, #8) ---
     let (
         sharer_page,
         sharer_code_entry,
         sharer_status_label,
         sharer_identity_label,
-        _sharer_connect_btn,
+        sharer_connect_btn,
         sharer_revoke_btn,
         sharer_chat_label,
-    ) = build_sharer_page(sharer_model.clone(), &caps_group);
+    ) = build_sharer_page(&caps_group, &sharer_chat_row);
     stack.add_titled_with_icon(
         &sharer_page,
         Some("sharer"),
@@ -134,6 +140,7 @@ fn build_main_window(
     // --- Tab 2: Give Help (Helper Flow, #7) ---
     let (
         helper_page,
+        helper_new_btn,
         helper_code_label,
         helper_countdown_label,
         helper_sid_label,
@@ -142,7 +149,7 @@ fn build_main_window(
         helper_request_ctrl_btn,
         helper_end_btn,
         helper_chat_label,
-    ) = build_helper_page(helper_model.clone());
+    ) = build_helper_page(&helper_chat_row);
     stack.add_titled_with_icon(
         &helper_page,
         Some("helper"),
@@ -221,6 +228,21 @@ fn build_main_window(
         audit_group,
     });
 
+    if smoke_dir.is_none() {
+        wire_live_session(
+            &rt,
+            &widgets,
+            &helper_model,
+            &sharer_model,
+            LiveControls {
+                helper_new_btn,
+                sharer_connect_btn,
+                helper_chat_entry,
+                sharer_chat_entry,
+            },
+        );
+    }
+
     if let Some(out_dir) = smoke_dir {
         let app_clone = app.clone();
         gtk4::glib::idle_add_local_once(move || {
@@ -236,9 +258,324 @@ fn build_main_window(
     }
 }
 
+struct LiveControls {
+    helper_new_btn: gtk4::Button,
+    sharer_connect_btn: gtk4::Button,
+    helper_chat_entry: gtk4::Entry,
+    sharer_chat_entry: gtk4::Entry,
+}
+
+fn consent_dialog(
+    window: &adw::ApplicationWindow,
+    title: &str,
+    body: &str,
+    deny: (&str, &str),
+    allow: (&str, &str),
+    on_response: impl Fn(bool) + 'static,
+) {
+    let d = adw::AlertDialog::new(Some(title), Some(body));
+    d.add_response(deny.0, deny.1);
+    d.add_response(allow.0, allow.1);
+    d.set_response_appearance(allow.0, adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some(deny.0));
+    d.set_close_response(deny.0);
+    let allow_id = allow.0.to_owned();
+    d.connect_response(None, move |_, id| on_response(id == allow_id));
+    d.present(Some(window));
+}
+
+/// Wire the interactive buttons to live tokio `DaemonSession` bridges. Commands go
+/// to the bridge tasks; bridge events come back on tokio channels awaited from the
+/// GTK main context and are folded into the UI models.
+///
+/// Both roles run in this process over an in-memory rendezvous and mock portals
+/// (the production rendezvous/portal wiring is a follow-up), so a pairing code shown on
+/// "Give Help" can be entered on "Get Help" in the same window.
+fn wire_live_session(
+    rt: &tokio::runtime::Handle,
+    w: &Rc<AppWidgets>,
+    helper_model: &Rc<RefCell<HelperUiModel>>,
+    sharer_model: &Rc<RefCell<SharerUiModel>>,
+    c: LiveControls,
+) {
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let hint = AddrHint::default();
+    let mk = |store: Arc<LocalAuditStore>| BridgeDeps {
+        portal: Arc::new(MockPortalBackend::new()),
+        store,
+        rendezvous: rv.clone(),
+        kdf: Argon2Params::default(),
+        relay: RelayPolicy::Disabled,
+        addr_hint: Some(hint.clone()),
+    };
+    let hstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
+    let sstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
+    let (helper, mut hev) = HelperBridge::spawn(rt, mk(hstore));
+    let (sharer, mut sev) = SharerBridge::spawn(rt, mk(sstore));
+    let helper = Rc::new(helper);
+    let sharer = Rc::new(sharer);
+
+    // --- Helper buttons ---
+    c.helper_new_btn.connect_clicked({
+        let helper = helper.clone();
+        let w = w.clone();
+        move |_| {
+            w.helper_status_label.set_text("Creating session…");
+            helper.send(HelperCommand::NewSession);
+        }
+    });
+    w.helper_request_ctrl_btn.connect_clicked({
+        let helper = helper.clone();
+        let hm = helper_model.clone();
+        move |btn| {
+            let mut m = hm.borrow_mut();
+            if m.can_request_control() {
+                m.on_control_requested();
+                btn.set_sensitive(false);
+                helper.send(HelperCommand::RequestControl);
+            }
+        }
+    });
+    w.helper_end_btn.connect_clicked({
+        let helper = helper.clone();
+        move |btn| {
+            btn.set_sensitive(false);
+            helper.send(HelperCommand::End);
+        }
+    });
+    c.helper_chat_entry.connect_activate({
+        let helper = helper.clone();
+        let hm = helper_model.clone();
+        let w = w.clone();
+        move |e| {
+            let text = e.text().to_string();
+            if text.trim().is_empty()
+                || !matches!(
+                    hm.borrow().state,
+                    SessionState::Viewing | SessionState::Controlling
+                )
+            {
+                return;
+            }
+            e.set_text("");
+            hm.borrow_mut()
+                .push_untrusted_chat("You", &text, now_unix_ms());
+            render_chat(&w.helper_chat_label, &hm.borrow().chat);
+            helper.send(HelperCommand::SendChat(text));
+        }
+    });
+
+    // --- Sharer buttons ---
+    c.sharer_connect_btn.connect_clicked({
+        let sharer = sharer.clone();
+        let sm = sharer_model.clone();
+        let w = w.clone();
+        move |_| {
+            let raw = w.sharer_code_entry.text();
+            let mut m = sm.borrow_mut();
+            if m.validate_code_input(&raw).is_some() {
+                w.sharer_status_label.set_text("Connecting…");
+                sharer.send(SharerCommand::Connect(raw.to_string()));
+            } else {
+                w.sharer_status_label
+                    .set_text(m.code_error.as_deref().unwrap_or(USER_FACING_CODE_ERROR));
+            }
+            w.sharer_status_label.set_visible(true);
+        }
+    });
+    w.sharer_revoke_btn.connect_clicked({
+        let sharer = sharer.clone();
+        move |btn| {
+            btn.set_sensitive(false);
+            sharer.send(SharerCommand::Revoke);
+        }
+    });
+    c.sharer_chat_entry.connect_activate({
+        let sharer = sharer.clone();
+        let sm = sharer_model.clone();
+        let w = w.clone();
+        move |e| {
+            let text = e.text().to_string();
+            if text.trim().is_empty()
+                || !matches!(
+                    sm.borrow().state,
+                    SessionState::Viewing | SessionState::Controlling
+                )
+            {
+                return;
+            }
+            e.set_text("");
+            sm.borrow_mut()
+                .push_untrusted_chat("You", &text, now_unix_ms());
+            render_chat(&w.sharer_chat_label, &sm.borrow().chat);
+            sharer.send(SharerCommand::SendChat(text));
+        }
+    });
+
+    // --- Bridge events -> main thread ---
+    gtk4::glib::spawn_future_local({
+        let hm = helper_model.clone();
+        let w = w.clone();
+        async move {
+            while let Some(ev) = hev.recv().await {
+                let mut m = hm.borrow_mut();
+                apply_helper_event(&mut m, &ev);
+                match &ev {
+                    HelperEvent::CodeIssued { session_id, code } => {
+                        w.helper_code_label.set_text(&code.formatted());
+                        w.helper_countdown_label
+                            .set_text(&format!("Expires in {}", format_countdown(m.remaining_ms)));
+                        w.helper_sid_label
+                            .set_text(&format!("Session ID (verify out of band): {session_id}"));
+                        w.helper_end_btn.set_sensitive(true);
+                    }
+                    HelperEvent::Chat { .. } => render_chat(&w.helper_chat_label, &m.chat),
+                    HelperEvent::Ended { .. } => {
+                        w.helper_end_btn.set_sensitive(false);
+                        w.helper_request_ctrl_btn.set_sensitive(false);
+                    }
+                    _ => {}
+                }
+                w.helper_status_label
+                    .set_text(m.status_banner.as_deref().unwrap_or_default());
+                // Escalation is only offered while view-only and not already pending.
+                w.helper_request_ctrl_btn
+                    .set_sensitive(m.can_request_control());
+                if let Some(n) = &m.control_denied_notice {
+                    w.helper_status_label.set_text(n);
+                }
+                if m.can_send_input() {
+                    w.helper_status_label.set_text(
+                        "Controlling — pointer & keyboard active (click End Session to stop)",
+                    );
+                }
+            }
+        }
+    });
+    gtk4::glib::spawn_future_local({
+        let sm = sharer_model.clone();
+        let w = w.clone();
+        let sharer = sharer.clone();
+        async move {
+            while let Some(ev) = sev.recv().await {
+                let mut model = sm.borrow_mut();
+                apply_sharer_event(&mut model, &ev);
+                match &ev {
+                    SharerEvent::PeerConnected { .. } => {
+                        w.sharer_identity_label
+                            .set_text(model.identity_line.as_deref().unwrap_or_default());
+                        w.sharer_identity_label.set_visible(true);
+                        w.sharer_revoke_btn.set_sensitive(true);
+                        w.sharer_revoke_btn.set_visible(true);
+                        w.sharer_status_label.set_text(
+                            "Connected — verify session ID with your helper before sharing.",
+                        );
+                        let s = sharer.clone();
+                        consent_dialog(
+                            &w.window,
+                            VIEW_CONSENT_TITLE,
+                            VIEW_CONSENT_BODY,
+                            ("deny", "Deny"),
+                            ("allow", "Allow View-Only"),
+                            move |ok| {
+                                s.send(if ok {
+                                    SharerCommand::AllowView
+                                } else {
+                                    SharerCommand::DenyView
+                                })
+                            },
+                        );
+                    }
+                    SharerEvent::ControlRequested => {
+                        let s = sharer.clone();
+                        consent_dialog(
+                            &w.window,
+                            CONTROL_CONSENT_TITLE,
+                            CONTROL_CONSENT_BODY,
+                            ("deny", "Keep View-Only"),
+                            ("grant", "Allow Control"),
+                            move |ok| {
+                                s.send(if ok {
+                                    SharerCommand::GrantControl
+                                } else {
+                                    SharerCommand::DenyControl
+                                })
+                            },
+                        );
+                    }
+                    SharerEvent::Chat { .. } => render_chat(&w.sharer_chat_label, &model.chat),
+                    SharerEvent::ViewGranted => w
+                        .sharer_status_label
+                        .set_text("Sharing your screen (view-only)."),
+                    SharerEvent::Ended { .. } => {
+                        w.sharer_revoke_btn.set_visible(false);
+                        w.sharer_status_label
+                            .set_text("Session ended and portal access revoked.");
+                    }
+                    _ => {}
+                }
+                let notice = model
+                    .revoke_error_loud
+                    .as_ref()
+                    .or(model.failure_notice.as_ref())
+                    .or(model.code_error.as_ref());
+                if let Some(n) = notice {
+                    w.sharer_status_label.set_text(n);
+                }
+                w.sharer_status_label.set_visible(true);
+            }
+        }
+    });
+
+    // Code expiry countdown.
+    gtk4::glib::timeout_add_seconds_local(1, {
+        let hm = helper_model.clone();
+        let w = w.clone();
+        move || {
+            let mut m = hm.borrow_mut();
+            if m.state == SessionState::WaitingForSharer && !m.expired && m.session_id.is_some() {
+                m.tick_ms(1000);
+                w.helper_countdown_label
+                    .set_text(&format!("Expires in {}", format_countdown(m.remaining_ms)));
+                if m.expired {
+                    w.helper_status_label
+                        .set_text(m.status_banner.as_deref().unwrap_or_default());
+                }
+            }
+            gtk4::glib::ControlFlow::Continue
+        }
+    });
+}
+
+fn render_chat(
+    label: &gtk4::Label,
+    chat: &std::collections::VecDeque<crate::controller::UiChatMessage>,
+) {
+    let text: Vec<String> = chat
+        .iter()
+        .map(|m| format!("{}: {}", m.sender_label, m.text))
+        .collect();
+    label.set_text(&text.join("\n"));
+    label.set_visible(!text.is_empty());
+}
+
+fn build_chat_row() -> (gtk4::Box, gtk4::Entry) {
+    let row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let entry = gtk4::Entry::builder()
+        .hexpand(true)
+        .placeholder_text("Type an encrypted chat message…")
+        .max_length(tuna_remote_protocol::MAX_CHAT_TEXT_BYTES as i32)
+        .build();
+    row.append(&entry);
+    (row, entry)
+}
+
 fn build_sharer_page(
-    model: Rc<RefCell<SharerUiModel>>,
     caps_group: &adw::PreferencesGroup,
+    chat_row: &gtk4::Box,
 ) -> (
     gtk4::Widget,
     adw::EntryRow,
@@ -334,41 +671,7 @@ fn build_sharer_page(
     vbox.append(&limits_label);
     vbox.append(caps_group);
 
-    let m_connect = model.clone();
-    let entry_c = code_entry.clone();
-    let status_c = status_label.clone();
-    let id_c = identity_label.clone();
-    let revoke_c = revoke_btn.clone();
-    connect_btn.connect_clicked(move |_| {
-        let raw = entry_c.text();
-        let mut m = m_connect.borrow_mut();
-        match m.validate_code_input(&raw) {
-            Some(_) => {
-                status_c.set_text(&format!("{VIEW_CONSENT_TITLE} — {VIEW_CONSENT_BODY}"));
-                status_c.set_visible(true);
-                m.on_peer_connected("sr-PENDING", &[0xA1; 32], None);
-                if let Some(line) = &m.identity_line {
-                    id_c.set_text(line);
-                    id_c.set_visible(true);
-                }
-                revoke_c.set_visible(true);
-            }
-            None => {
-                status_c.set_text(m.code_error.as_deref().unwrap_or("that code did not work"));
-                status_c.set_visible(true);
-            }
-        }
-    });
-
-    let m_revoke = model;
-    let status_r = status_label.clone();
-    revoke_btn.connect_clicked(move |btn| {
-        let mut m = m_revoke.borrow_mut();
-        m.on_revoke_result(Ok(()));
-        status_r.set_text("Session ended and portal access revoked.");
-        status_r.set_visible(true);
-        btn.set_visible(false);
-    });
+    vbox.append(chat_row);
 
     clamp.set_child(Some(&vbox));
     scroll.set_child(Some(&clamp));
@@ -384,9 +687,10 @@ fn build_sharer_page(
 }
 
 fn build_helper_page(
-    model: Rc<RefCell<HelperUiModel>>,
+    chat_row: &gtk4::Box,
 ) -> (
     gtk4::Widget,
+    gtk4::Button,
     gtk4::Label,
     gtk4::Label,
     gtk4::Label,
@@ -472,24 +776,6 @@ fn build_helper_page(
     action_row.append(&request_ctrl_btn);
     action_row.append(&end_btn);
 
-    let m_new = model.clone();
-    let code_l = code_label.clone();
-    let cd_l = countdown_label.clone();
-    let sid_l = sid_label.clone();
-    let st_l = status_label.clone();
-    let end_c = end_btn.clone();
-    new_btn.connect_clicked(move |_| {
-        let code = PairingCode::generate();
-        let sid = generate_session_id();
-        let mut m = m_new.borrow_mut();
-        m.on_code_issued(sid.clone(), &code);
-        code_l.set_text(&code.formatted());
-        cd_l.set_text(&format!("Expires in {}", format_countdown(m.remaining_ms)));
-        sid_l.set_text(&format!("Session ID (verify out of band): {sid}"));
-        st_l.set_text("Waiting for sharer to enter code…");
-        end_c.set_sensitive(true);
-    });
-
     vbox.append(&new_btn);
     vbox.append(&code_label);
     vbox.append(&countdown_label);
@@ -498,11 +784,13 @@ fn build_helper_page(
     vbox.append(&viewer);
     vbox.append(&chat_label);
     vbox.append(&action_row);
+    vbox.append(chat_row);
 
     clamp.set_child(Some(&vbox));
     scroll.set_child(Some(&clamp));
     (
         scroll.upcast(),
+        new_btn,
         code_label,
         countdown_label,
         sid_label,
