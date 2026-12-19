@@ -1,0 +1,152 @@
+//! Two in-process daemons driven only through the UI session bridge (#20):
+//! pairing -> view consent -> control request/grant -> chat both ways -> revoke,
+//! with the UI models updated purely from bridge events.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc::UnboundedReceiver;
+use tuna_remote_app::bridge::{
+    apply_helper_event, apply_sharer_event, delete_local_copy, AddrHint, BridgeDeps, HelperBridge,
+    HelperCommand, HelperEvent, SharerBridge, SharerCommand, SharerEvent,
+};
+use tuna_remote_app::{HelperUiModel, SharerUiModel};
+use tuna_remote_daemon::audit::LocalAuditStore;
+use tuna_remote_daemon::discovery::InMemoryRendezvous;
+use tuna_remote_daemon::portal::MockPortalBackend;
+use tuna_remote_daemon::transport::RelayPolicy;
+use tuna_remote_protocol::{Argon2Params, SessionState, USER_FACING_CODE_ERROR};
+
+async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .expect("timed out waiting for bridge event")
+        .expect("bridge closed")
+}
+
+fn deps(
+    rv: &Arc<InMemoryRendezvous>,
+    store: &Arc<LocalAuditStore>,
+    hint: &AddrHint,
+) -> BridgeDeps<MockPortalBackend, InMemoryRendezvous> {
+    BridgeDeps {
+        portal: Arc::new(MockPortalBackend::new()),
+        store: store.clone(),
+        rendezvous: rv.clone(),
+        kdf: Argon2Params::TEST_FAST,
+        relay: RelayPolicy::Disabled,
+        addr_hint: Some(hint.clone()),
+    }
+}
+
+#[tokio::test]
+async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let hint = AddrHint::default();
+    let hstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let (helper, mut hev) = HelperBridge::spawn(
+        &tokio::runtime::Handle::current(),
+        deps(&rv, &hstore, &hint),
+    );
+    let (sharer, mut sev) = SharerBridge::spawn(
+        &tokio::runtime::Handle::current(),
+        deps(&rv, &sstore, &hint),
+    );
+    let mut hm = HelperUiModel::default();
+    let mut sm = SharerUiModel::default();
+
+    // A wrong code collapses to the generic message and the bridge stays usable.
+    sharer.send(SharerCommand::Connect("AAAA-BBBB".into()));
+    let ev = next(&mut sev).await;
+    assert!(matches!(&ev, SharerEvent::CodeRejected(m) if m == USER_FACING_CODE_ERROR));
+    apply_sharer_event(&mut sm, &ev);
+    assert_eq!(sm.code_error.as_deref(), Some(USER_FACING_CODE_ERROR));
+
+    // New Support Session
+    helper.send(HelperCommand::NewSession);
+    let ev = next(&mut hev).await;
+    let HelperEvent::CodeIssued { code, .. } = &ev else {
+        panic!("{ev:?}")
+    };
+    let code_text = code.formatted();
+    apply_helper_event(&mut hm, &ev);
+    assert_eq!(hm.state, SessionState::WaitingForSharer);
+
+    // Connect
+    sharer.send(SharerCommand::Connect(code_text));
+    let ev = next(&mut sev).await;
+    assert!(matches!(ev, SharerEvent::PeerConnected { .. }), "{ev:?}");
+    apply_sharer_event(&mut sm, &ev);
+    assert!(sm.pending_view_prompt);
+    assert!(sm.identity_line.is_some());
+    let ev = next(&mut hev).await;
+    assert!(matches!(ev, HelperEvent::PeerConnected));
+    apply_helper_event(&mut hm, &ev);
+
+    // View consent
+    sharer.send(SharerCommand::AllowView);
+    let ev = next(&mut sev).await;
+    assert!(matches!(ev, SharerEvent::ViewGranted));
+    apply_sharer_event(&mut sm, &ev);
+    let ev = next(&mut hev).await;
+    assert!(matches!(ev, HelperEvent::ViewGranted));
+    apply_helper_event(&mut hm, &ev);
+    assert_eq!(hm.state, SessionState::Viewing);
+    assert!(hm.can_request_control());
+    assert!(!hm.can_send_input());
+
+    // Request Mouse & Keyboard Control -> second consent -> granted
+    hm.on_control_requested();
+    helper.send(HelperCommand::RequestControl);
+    let ev = next(&mut sev).await;
+    assert!(matches!(ev, SharerEvent::ControlRequested));
+    apply_sharer_event(&mut sm, &ev);
+    assert!(sm.pending_control_prompt);
+    sharer.send(SharerCommand::GrantControl);
+    let ev = next(&mut sev).await;
+    assert!(matches!(ev, SharerEvent::ControlGranted));
+    apply_sharer_event(&mut sm, &ev);
+    assert_eq!(sm.state, SessionState::Controlling);
+    let ev = next(&mut hev).await;
+    assert!(matches!(ev, HelperEvent::ControlResponse(true)));
+    apply_helper_event(&mut hm, &ev);
+    assert!(hm.can_send_input());
+
+    // Encrypted chat both ways (untrusted text is sanitized by the models)
+    helper.send(HelperCommand::SendChat("hello from helper".into()));
+    let ev = next(&mut sev).await;
+    assert!(matches!(&ev, SharerEvent::Chat { text, .. } if text == "hello from helper"));
+    apply_sharer_event(&mut sm, &ev);
+    assert_eq!(sm.chat.back().unwrap().text, "hello from helper");
+    sharer.send(SharerCommand::SendChat("hello from sharer".into()));
+    let ev = next(&mut hev).await;
+    assert!(matches!(&ev, HelperEvent::Chat { text, .. } if text == "hello from sharer"));
+    apply_helper_event(&mut hm, &ev);
+    assert_eq!(hm.chat.back().unwrap().text, "hello from sharer");
+
+    // End & Revoke Session on the sharer reaches both sides and disables input.
+    sharer.send(SharerCommand::Revoke);
+    let ev = next(&mut sev).await;
+    assert!(
+        matches!(&ev, SharerEvent::Ended { result: Ok(()) }),
+        "{ev:?}"
+    );
+    apply_sharer_event(&mut sm, &ev);
+    assert_eq!(sm.state, SessionState::Ended { revoked: true });
+    let ev = next(&mut hev).await;
+    assert!(
+        matches!(ev, HelperEvent::Ended { revoked: true, .. }),
+        "{ev:?}"
+    );
+    apply_helper_event(&mut hm, &ev);
+    assert!(!hm.can_send_input());
+    assert!(!hm.can_request_control());
+
+    // Delete local copy removes only this device's log.
+    let sid = hm.session_id.clone().unwrap();
+    assert!(!hstore.load_verified(&sid).unwrap().is_empty());
+    assert!(delete_local_copy(&hstore, &sid).unwrap());
+    assert!(hstore.load_verified(&sid).unwrap().is_empty());
+    assert!(!sstore.load_verified(&sid).unwrap().is_empty());
+}

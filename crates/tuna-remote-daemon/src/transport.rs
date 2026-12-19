@@ -9,7 +9,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+pub use iroh::EndpointAddr;
+use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use rand::rngs::OsRng;
 use thiserror::Error;
 use tuna_remote_protocol::{
@@ -181,6 +182,7 @@ impl SessionEndpoint {
                 conn,
                 control_send: send,
                 control_recv: recv,
+                control_buf: Vec::new(),
             },
             peer_frame,
             relay_used,
@@ -250,6 +252,7 @@ impl SessionEndpoint {
                 conn,
                 control_send: send,
                 control_recv: recv,
+                control_buf: Vec::new(),
             },
             peer_frame,
             relay_used,
@@ -290,6 +293,8 @@ pub struct AuthenticatedChannel {
     conn: Connection,
     control_send: SendStream,
     control_recv: RecvStream,
+    /// Partially received control frame bytes, kept so `recv_control` is cancel-safe.
+    control_buf: Vec<u8>,
 }
 
 impl AuthenticatedChannel {
@@ -298,9 +303,33 @@ impl AuthenticatedChannel {
         write_length_prefixed(&mut self.control_send, &bytes, MAX_CONTROL_FRAME_BYTES).await
     }
 
+    /// Receive one control frame. Cancel-safe: dropping the future (e.g. in a
+    /// `select!` against UI commands) never loses or desynchronises partial frames.
     pub async fn recv_control(&mut self) -> Result<ControlMessage, TransportError> {
-        let bytes = read_length_prefixed(&mut self.control_recv, MAX_CONTROL_FRAME_BYTES).await?;
-        Ok(decode_control_frame(&bytes)?)
+        loop {
+            if self.control_buf.len() >= 4 {
+                let len =
+                    u32::from_be_bytes(self.control_buf[..4].try_into().expect("4 bytes")) as usize;
+                if len > MAX_CONTROL_FRAME_BYTES {
+                    return Err(TransportError::Wire(
+                        tuna_remote_protocol::WireError::FrameTooLarge {
+                            len,
+                            max: MAX_CONTROL_FRAME_BYTES,
+                        },
+                    ));
+                }
+                if self.control_buf.len() >= 4 + len {
+                    let frame: Vec<u8> = self.control_buf.drain(..4 + len).skip(4).collect();
+                    return Ok(decode_control_frame(&frame)?);
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            match self.control_recv.read(&mut chunk).await {
+                Ok(Some(n)) => self.control_buf.extend_from_slice(&chunk[..n]),
+                Ok(None) => return Err(TransportError::StreamIo("control stream closed".into())),
+                Err(e) => return Err(TransportError::StreamIo(e.to_string())),
+            }
+        }
     }
 
     pub async fn open_media_sender(&self) -> Result<SendStream, TransportError> {
