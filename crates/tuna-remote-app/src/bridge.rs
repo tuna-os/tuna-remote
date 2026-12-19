@@ -806,6 +806,13 @@ mod tests {
         use gstreamer::prelude::*;
 
         init_gstreamer().unwrap();
+        // CI images may lack gst-plugins-base (appsrc/appsink); skip there.
+        if gstreamer::ElementFactory::find("appsrc").is_none()
+            || gstreamer::ElementFactory::find("appsink").is_none()
+        {
+            eprintln!("skipping: appsrc/appsink GStreamer elements unavailable");
+            return;
+        }
         let elem = gstreamer::parse::launch(
             "appsrc name=src is-live=true format=time ! video/x-h264,width=640,height=360 ! appsink name=sink sync=false",
         )
