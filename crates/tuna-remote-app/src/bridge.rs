@@ -63,6 +63,8 @@ pub enum HelperCommand {
     /// "Request Mouse & Keyboard Control".
     RequestControl,
     SendChat(String),
+    /// Pointer/keyboard event from the viewer; forwarded only while CONTROLLING.
+    Input(tuna_remote_protocol::InputEvent),
     /// "End & Revoke Session".
     End,
 }
@@ -113,6 +115,9 @@ pub enum SharerEvent {
     ControlRequested,
     ControlGranted,
     ControlDenied,
+    /// An input message crossed the wire from the helper (before the daemon's
+    /// own gating). Lets tests verify the helper side withholds input.
+    RemoteInputReceived,
     Chat {
         text: String,
         ts_ms: u64,
@@ -321,6 +326,11 @@ where
                     let e = sess.send_encrypted_chat(&text).map_err(err)?;
                     chan.send_control(&ControlMessage::ChatSync { event: e }).await.map_err(err)?;
                 }
+                Some(HelperCommand::Input(e)) => {
+                    if sess.state_machine.state() == SessionState::Controlling {
+                        chan.send_control(&ControlMessage::Input(e)).await.map_err(err)?;
+                    }
+                }
                 Some(HelperCommand::NewSession) => {}
             },
             msg = chan.recv_control() => match msg {
@@ -505,6 +515,7 @@ where
                 }
                 // Input is gated by the daemon itself (dropped unless CONTROLLING).
                 Ok(ControlMessage::Input(e)) => {
+                    let _ = ev.send(SharerEvent::RemoteInputReceived);
                     let _ = sess.handle_remote_input(e).await;
                 }
                 Ok(ControlMessage::SessionEnd { .. }) => {
@@ -578,6 +589,7 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
             m.pending_control_prompt = false;
         }
         SharerEvent::ControlDenied => m.pending_control_prompt = false,
+        SharerEvent::RemoteInputReceived => {}
         SharerEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Helper", text, *ts_ms),
         SharerEvent::Ended { result } => m.on_revoke_result(result.clone()),
         SharerEvent::Failed(msg) => m.failure_notice = Some(msg.clone()),

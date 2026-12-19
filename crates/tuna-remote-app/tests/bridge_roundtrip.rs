@@ -150,3 +150,68 @@ async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
     assert!(hstore.load_verified(&sid).unwrap().is_empty());
     assert!(!sstore.load_verified(&sid).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn helper_input_reaches_sharer_portal_only_while_controlling() {
+    use tuna_remote_protocol::InputEvent;
+
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let hint = AddrHint::default();
+    let hstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sharer_portal = MockPortalBackend::new();
+    let mut sdeps = deps(&rv, &sstore, &hint);
+    sdeps.portal = Arc::new(sharer_portal.clone());
+    let rt = tokio::runtime::Handle::current();
+    let (helper, mut hev) = HelperBridge::spawn(&rt, deps(&rv, &hstore, &hint));
+    let (sharer, mut sev) = SharerBridge::spawn(&rt, sdeps);
+
+    helper.send(HelperCommand::NewSession);
+    let HelperEvent::CodeIssued { code, .. } = next(&mut hev).await else {
+        panic!("expected code")
+    };
+    sharer.send(SharerCommand::Connect(code.formatted()));
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::PeerConnected { .. }
+    ));
+    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+    sharer.send(SharerCommand::AllowView);
+    assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
+    assert!(matches!(next(&mut hev).await, HelperEvent::ViewGranted));
+
+    let click = InputEvent::PointerButton {
+        button: 0x110,
+        pressed: true,
+    };
+    // View-only: the helper bridge must not even forward it.
+    helper.send(HelperCommand::Input(click));
+    helper.send(HelperCommand::SendChat("sync1".into()));
+    // Control messages are ordered: the next sharer event being the chat (not
+    // RemoteInputReceived) proves nothing was forwarded over the wire.
+    assert!(matches!(next(&mut sev).await, SharerEvent::Chat { .. }));
+    assert!(sharer_portal.injected_events.lock().await.is_empty());
+
+    helper.send(HelperCommand::RequestControl);
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::ControlRequested
+    ));
+    sharer.send(SharerCommand::GrantControl);
+    assert!(matches!(next(&mut sev).await, SharerEvent::ControlGranted));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::ControlResponse(true)
+    ));
+
+    helper.send(HelperCommand::Input(click));
+    helper.send(HelperCommand::SendChat("sync2".into()));
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::RemoteInputReceived
+    ));
+    assert!(matches!(next(&mut sev).await, SharerEvent::Chat { .. }));
+    assert_eq!(*sharer_portal.injected_events.lock().await, vec![click]);
+
+    sharer.send(SharerCommand::Revoke);
+}
