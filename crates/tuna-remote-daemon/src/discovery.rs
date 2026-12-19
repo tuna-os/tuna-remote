@@ -419,6 +419,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_code_resolves_to_uniform_error_and_counts_as_failure() {
+        let rendezvous = Arc::new(InMemoryRendezvous::new());
+        let helper = DiscoveryService::new(rendezvous.clone(), Argon2Params::TEST_FAST);
+        let mut sharer = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let created = 1_700_000_000_000;
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0x11; 16]),
+            [0x22; 32],
+            [0x33; 32],
+            [0x44; 32],
+            created,
+        );
+        let keys = helper.publish_invitation(&code, &inv).await.unwrap();
+
+        // More than 10 minutes later the code no longer works.
+        let err = sharer
+            .resolve_code("7K3Q-9F2M", created + 10 * 60 * 1000 + 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+        assert_eq!(sharer.attempts_for_topic(&keys.topic), 1);
+    }
+
+    #[tokio::test]
+    async fn guessed_topic_with_undecryptable_blob_yields_uniform_error() {
+        let rendezvous = Arc::new(InMemoryRendezvous::new());
+        let mut sharer = DiscoveryService::new(rendezvous.clone(), Argon2Params::TEST_FAST);
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let topic = tuna_remote_protocol::derive_topic(&code);
+
+        // An attacker who knows only the topic can publish bytes under it, but
+        // cannot produce a blob that decrypts under the code-derived key.
+        rendezvous
+            .publish_blob(topic, vec![0xAB; 96])
+            .await
+            .unwrap();
+
+        let err = sharer
+            .resolve_code("7K3Q-9F2M", 1_700_000_000_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+        assert_eq!(sharer.attempts_for_topic(&topic), 1);
+    }
+
+    #[tokio::test]
     async fn discovery_attempt_cap_locks_after_five_failures() {
         let rendezvous = Arc::new(InMemoryRendezvous::new());
         let mut sharer = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
