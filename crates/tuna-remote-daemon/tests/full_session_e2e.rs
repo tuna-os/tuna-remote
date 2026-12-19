@@ -367,3 +367,34 @@ async fn locked_screen_fails_loudly_and_never_opens_session() {
         .iter()
         .any(|e| { e.event_type == tuna_remote_protocol::SessionEventType::ConsentViewDenied }));
 }
+
+#[tokio::test]
+async fn portal_denied_fails_loudly_and_never_opens_session() {
+    let portal = Arc::new(MockPortalBackend::new());
+    portal.set_deny_view(true);
+    let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let helper_id = tuna_remote_protocol::SessionIdentityKey::generate().public_bytes();
+    let mut sess = DaemonSession::new_sharer(
+        "sr-DENIED01".into(),
+        [0x78; 32],
+        false,
+        portal,
+        store.clone(),
+    )
+    .unwrap();
+    let sharer_id = sess.log_builder.author_public_bytes();
+    let peer_chat = tuna_remote_protocol::p2panda_boundary::ChatGroupCipher::generate()
+        .unwrap()
+        .own_public_bytes();
+    sess.open_authenticated_group(&sharer_id, &helper_id, [1; 32], [2; 32], peer_chat, None)
+        .unwrap();
+
+    let err = sess.grant_view_consent(None).await.unwrap_err();
+    assert!(matches!(err, SessionError::Portal(PortalError::UserDenied)));
+    assert_eq!(sess.state_machine.state(), SessionState::Connected);
+
+    let events = store.load_verified("sr-DENIED01").unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.event_type == tuna_remote_protocol::SessionEventType::ConsentViewDenied));
+}
