@@ -215,3 +215,49 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
 
     sharer.send(SharerCommand::Revoke);
 }
+
+#[tokio::test]
+async fn video_reaches_helper_only_after_view_consent() {
+    use tuna_remote_protocol::VideoFramePacket;
+
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let hint = AddrHint::default();
+    let hstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let rt = tokio::runtime::Handle::current();
+    let (helper, mut hev) = HelperBridge::spawn(&rt, deps(&rv, &hstore, &hint));
+    let (sharer, mut sev) = SharerBridge::spawn(&rt, deps(&rv, &sstore, &hint));
+
+    helper.send(HelperCommand::NewSession);
+    let HelperEvent::CodeIssued { code, .. } = next(&mut hev).await else {
+        panic!("expected code")
+    };
+    sharer.send(SharerCommand::Connect(code.formatted()));
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::PeerConnected { .. }
+    ));
+    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+
+    let pkt = |seq| VideoFramePacket {
+        seq,
+        pts_us: 16_666,
+        width: 640,
+        height: 360,
+        keyframe: true,
+        h264_au: vec![0, 0, 0, 1, 0x65],
+    };
+    // Before view consent nothing may leave the sharer.
+    sharer.send(SharerCommand::SendVideo(pkt(1)));
+    sharer.send(SharerCommand::AllowView);
+    assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
+    assert!(matches!(next(&mut hev).await, HelperEvent::ViewGranted));
+
+    sharer.send(SharerCommand::SendVideo(pkt(2)));
+    let HelperEvent::Video(got) = next(&mut hev).await else {
+        panic!("expected video")
+    };
+    assert_eq!(got.seq, 2, "pre-consent frame must have been withheld");
+
+    sharer.send(SharerCommand::Revoke);
+}

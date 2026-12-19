@@ -21,10 +21,11 @@ use tuna_remote_daemon::transport::{
 };
 use tuna_remote_protocol::{
     Argon2Params, ControlMessage, InvitationPayload, PairingCode, SessionEndReason, SessionState,
-    PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
+    VideoFramePacket, PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
 };
 
 use crate::controller::{HelperUiModel, SharerUiModel};
+use tuna_remote_daemon::media::validate_untrusted_video_packet;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -78,6 +79,9 @@ pub enum HelperEvent {
     PeerConnected,
     ViewGranted,
     ViewDenied,
+    /// A validated H.264 access unit from the sharer; only emitted once view
+    /// consent was granted.
+    Video(VideoFramePacket),
     ControlResponse(bool),
     Chat {
         text: String,
@@ -99,6 +103,8 @@ pub enum SharerCommand {
     GrantControl,
     DenyControl,
     SendChat(String),
+    /// One captured H.264 access unit; sent only while VIEWING/CONTROLLING.
+    SendVideo(VideoFramePacket),
     /// "End & Revoke Session".
     Revoke,
 }
@@ -305,6 +311,8 @@ where
     .map_err(err)?;
     let mut chan = chan;
     let _ = ev.send(HelperEvent::PeerConnected);
+    let (vtx, mut vrx) = unbounded_channel();
+    chan.spawn_video_receiver(vtx);
 
     let (revoked, error) = loop {
         tokio::select! {
@@ -333,6 +341,16 @@ where
                 }
                 Some(HelperCommand::NewSession) => {}
             },
+            Some(pkt) = vrx.recv() => {
+                // Untrusted: drop unless the sharer consented and the packet is sane.
+                if matches!(
+                    sess.state_machine.state(),
+                    SessionState::Viewing | SessionState::Controlling
+                ) && validate_untrusted_video_packet(&pkt).is_ok()
+                {
+                    let _ = ev.send(HelperEvent::Video(pkt));
+                }
+            }
             msg = chan.recv_control() => match msg {
                 Ok(ControlMessage::ViewConsent { granted: true, .. }) => {
                     sess.state_machine.grant_view().map_err(err)?;
@@ -500,6 +518,18 @@ where
                     let e = sess.send_encrypted_chat(&text).map_err(err)?;
                     chan.send_control(&ControlMessage::ChatSync { event: e }).await.map_err(err)?;
                 }
+                Some(SharerCommand::SendVideo(pkt)) => {
+                    if matches!(
+                        sess.state_machine.state(),
+                        SessionState::Viewing | SessionState::Controlling
+                    ) {
+                        let mut tx = chan.open_media_sender().await.map_err(err)?;
+                        AuthenticatedChannel::send_video_packet(&mut tx, &pkt)
+                            .await
+                            .map_err(err)?;
+                        let _ = tx.finish();
+                    }
+                }
                 Some(SharerCommand::Connect(_)) => {}
             },
             msg = chan.recv_control() => match msg {
@@ -550,6 +580,8 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
         HelperEvent::ViewDenied => {
             m.status_banner = Some("The person declined screen sharing.".into());
         }
+        // Frames go straight to the viewer; they do not change the model.
+        HelperEvent::Video(_) => {}
         HelperEvent::ControlResponse(granted) => m.on_control_response(*granted),
         HelperEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Sharer", text, *ts_ms),
         HelperEvent::Ended { revoked, error } => {

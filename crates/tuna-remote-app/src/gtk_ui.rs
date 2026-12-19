@@ -28,6 +28,8 @@ use tuna_remote_protocol::{
     VideoFramePacket, RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
 };
 
+use tuna_remote_daemon::media::{gst_pipeline, DecodedFrame};
+
 use crate::bridge::{
     apply_helper_event, apply_sharer_event, AddrHint, BridgeDeps, HelperBridge, HelperCommand,
     HelperEvent, SharerBridge, SharerCommand, SharerEvent,
@@ -284,6 +286,84 @@ fn consent_dialog(
     d.present(Some(window));
 }
 
+/// Feeds untrusted H.264 access units (already bounds-checked by the bridge) into a
+/// GStreamer decode pipeline and returns RGBA frames on a channel.
+struct FrameDecoder {
+    pipeline: gstreamer::Pipeline,
+    src: gstreamer_app::AppSrc,
+}
+
+impl FrameDecoder {
+    fn new() -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<DecodedFrame>), String> {
+        use gstreamer::prelude::*;
+        let (pipeline, src, sink) =
+            gst_pipeline::build_h264_decode_pipeline().map_err(|e| e.to_string())?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        sink.set_callbacks(
+            gstreamer_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                    let (Some(buf), Some(caps)) = (sample.buffer(), sample.caps()) else {
+                        return Err(gstreamer::FlowError::Error);
+                    };
+                    let st = caps.structure(0).ok_or(gstreamer::FlowError::Error)?;
+                    let width = st
+                        .get::<i32>("width")
+                        .map_err(|_| gstreamer::FlowError::Error)?;
+                    let height = st
+                        .get::<i32>("height")
+                        .map_err(|_| gstreamer::FlowError::Error)?;
+                    let map = buf
+                        .map_readable()
+                        .map_err(|_| gstreamer::FlowError::Error)?;
+                    let (w, h) = (width as usize, height as usize);
+                    if w == 0 || h == 0 || map.len() < w * h * 4 {
+                        return Err(gstreamer::FlowError::Error);
+                    }
+                    let _ = tx.send(DecodedFrame {
+                        width: w as u32,
+                        height: h as u32,
+                        stride: w * 4,
+                        rgba: map.as_slice().to_vec(),
+                    });
+                    Ok(gstreamer::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        pipeline
+            .set_state(gstreamer::State::Playing)
+            .map_err(|e| e.to_string())?;
+        Ok((Self { pipeline, src }, rx))
+    }
+
+    fn push(&self, pkt: &VideoFramePacket) {
+        let mut buf = gstreamer::Buffer::from_slice(pkt.h264_au.clone());
+        if let Some(b) = buf.get_mut() {
+            b.set_pts(gstreamer::ClockTime::from_useconds(pkt.pts_us));
+        }
+        let _ = self.src.push_buffer(buf);
+    }
+}
+
+impl Drop for FrameDecoder {
+    fn drop(&mut self) {
+        use gstreamer::prelude::*;
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+    }
+}
+
+/// Upload one decoded RGBA frame into the viewer picture.
+fn paint_frame(viewer: &gtk4::Picture, f: &DecodedFrame) {
+    let tex = gtk4::gdk::MemoryTexture::new(
+        f.width as i32,
+        f.height as i32,
+        gtk4::gdk::MemoryFormat::R8g8b8a8,
+        &gtk4::glib::Bytes::from(&f.rgba[..]),
+        f.stride,
+    );
+    viewer.set_paintable(Some(&tex));
+}
+
 /// Wire the interactive buttons to live tokio `DaemonSession` bridges. Commands go
 /// to the bridge tasks; bridge events come back on tokio channels awaited from the
 /// GTK main context and are folded into the UI models.
@@ -470,8 +550,10 @@ fn wire_live_session(
     });
 
     // --- Bridge events -> main thread ---
+    let decoder: Rc<RefCell<Option<FrameDecoder>>> = Rc::new(RefCell::new(None));
     gtk4::glib::spawn_future_local({
         let hm = helper_model.clone();
+        let decoder = decoder.clone();
         let w = w.clone();
         async move {
             while let Some(ev) = hev.recv().await {
@@ -487,7 +569,27 @@ fn wire_live_session(
                         w.helper_end_btn.set_sensitive(true);
                     }
                     HelperEvent::Chat { .. } => render_chat(&w.helper_chat_label, &m.chat),
+                    HelperEvent::Video(pkt) => {
+                        if decoder.borrow().is_none() {
+                            match FrameDecoder::new() {
+                                Ok((d, mut frames)) => {
+                                    *decoder.borrow_mut() = Some(d);
+                                    let viewer = w.helper_viewer.clone();
+                                    gtk4::glib::spawn_future_local(async move {
+                                        while let Some(f) = frames.recv().await {
+                                            paint_frame(&viewer, &f);
+                                        }
+                                    });
+                                }
+                                Err(e) => m.status_banner = Some(format!("Video unavailable: {e}")),
+                            }
+                        }
+                        if let Some(d) = decoder.borrow().as_ref() {
+                            d.push(pkt);
+                        }
+                    }
                     HelperEvent::Ended { .. } => {
+                        *decoder.borrow_mut() = None;
                         w.helper_end_btn.set_sensitive(false);
                         w.helper_request_ctrl_btn.set_sensitive(false);
                     }
