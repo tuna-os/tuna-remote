@@ -164,6 +164,16 @@ against that decision.
   relay, for users who do not want any third party involved. Its
   absence in v1 must be stated in the UI, not discovered by users.
 
+### Fallback order (Q7), what is verified
+
+The daemon does not choose between direct and relay: iroh dials through
+the relay immediately and switches to a direct path when hole punching
+succeeds. The daemon therefore never prefers the relay. Verified in
+`transport.rs` tests: with no direct path, a session completes through a
+local relay and `relay_used` is `true` on both peers. Not verified: true
+symmetric-NAT behaviour and the public relays themselves; these need a
+real network and are left to field telemetry (`relay_used`).
+
 ### When a Tuna-hosted relay makes sense
 
 If sessions need it: abuse handling (a Tuna relay can rate-limit and

@@ -301,5 +301,15 @@ daemon is in and what the user sees.
    flow is phone/chat support where screens aren't yet shared).
 7. **Relay fallback order (#4).** **iroh raced direct + relay path**
    with `>= 2` default public relays (avoids symmetric-NAT stalls and
-   single-relay SPOF), verified with `relay_used` telemetry. *(Empirical
-   symmetric-NAT confirmation recorded with `#4` telemetry.)*
+   single-relay SPOF), verified with `relay_used` telemetry.
+   What is verified: with no direct path available (IP transports
+   removed) two `SessionEndpoint`s connect through a local iroh relay and
+   `relay_used` is `true` on both sides
+   (`handshake_completes_over_local_relay_when_direct_unavailable`); with
+   a direct path, the connection completes without a relay requirement.
+   iroh dials via the relay first and upgrades to a direct path once hole
+   punching succeeds, so the daemon never needs to prefer the relay
+   itself. **Not verified:** real symmetric-NAT behaviour and
+   public-relay behaviour (no such network in CI); `relay_used` is
+   sampled once, right after authentication, so a later upgrade to a
+   direct path is not tracked.
