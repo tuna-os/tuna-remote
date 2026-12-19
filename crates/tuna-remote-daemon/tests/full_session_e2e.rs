@@ -282,12 +282,23 @@ async fn full_attended_two_daemon_session_with_three_point_consent_and_revoke() 
     assert!(!sharer_sess.handle_remote_input(key_press).await.unwrap());
     assert_eq!(sharer_portal.injected_count().await, 1);
 
-    // Verify full chain integrity on both sides
+    // Verify full chain integrity and all expected consent/control/revoke event types on both sides
     let sharer_events = sharer_store.load_verified(&sharer_sess.session_id).unwrap();
     let helper_events = helper_store.load_verified(&helper_sess.session_id).unwrap();
-    assert!(sharer_events
-        .iter()
-        .any(|e| { e.event_type == tuna_remote_protocol::SessionEventType::SessionRevoked }));
+    for expected in [
+        tuna_remote_protocol::SessionEventType::DiscoveryCompleted,
+        tuna_remote_protocol::SessionEventType::SessionOpened,
+        tuna_remote_protocol::SessionEventType::ConsentViewGranted,
+        tuna_remote_protocol::SessionEventType::MediaStarted,
+        tuna_remote_protocol::SessionEventType::ControlDenied,
+        tuna_remote_protocol::SessionEventType::ControlGranted,
+        tuna_remote_protocol::SessionEventType::SessionRevoked,
+    ] {
+        assert!(
+            sharer_events.iter().any(|e| e.event_type == expected),
+            "missing expected sharer audit event {expected:?}"
+        );
+    }
     assert!(matches!(
         compare_peer_logs(&sharer_sess.session_id, &sharer_events, &helper_events).unwrap(),
         LogComparison::PeerBehind { .. }
@@ -306,32 +317,179 @@ async fn full_attended_two_daemon_session_with_three_point_consent_and_revoke() 
     helper_ep.close_and_zeroize();
 }
 
+async fn open_connected_controlling_pair(
+    sharer_portal: Arc<MockPortalBackend>,
+) -> (
+    SessionEndpoint,
+    SessionEndpoint,
+    DaemonSession<MockPortalBackend>,
+    DaemonSession<MockPortalBackend>,
+) {
+    let helper_portal = Arc::new(MockPortalBackend::new());
+    let helper_store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sharer_store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+
+    let helper_ep = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+    let sharer_ep = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+
+    let (mut helper_sess, _code) =
+        DaemonSession::new_helper(helper_portal, helper_store, 600_000).unwrap();
+    let mut sharer_sess = DaemonSession::new_sharer(
+        helper_sess.session_id.clone(),
+        *helper_sess.session_key(),
+        false,
+        sharer_portal,
+        sharer_store,
+    )
+    .unwrap();
+
+    let helper_addr = helper_ep.addr();
+    let helper_id = helper_sess.session_id.clone();
+    let helper_key = *helper_sess.session_key();
+    let helper_identity = helper_sess.log_builder.author_public_bytes();
+    let helper_x25519 = helper_sess.chat_cipher.own_public_bytes();
+    let helper_ep_id = helper_ep.endpoint_id();
+
+    let accept_fut = tokio::spawn(async move {
+        let res = helper_ep
+            .accept_and_authenticate(
+                &helper_id,
+                &helper_key,
+                helper_identity,
+                helper_x25519,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        (helper_ep, res)
+    });
+
+    let (sharer_chan, helper_proof, _) = sharer_ep
+        .connect_and_authenticate(
+            helper_addr,
+            &sharer_sess.session_id,
+            sharer_sess.session_key(),
+            sharer_sess.log_builder.author_public_bytes(),
+            sharer_sess.chat_cipher.own_public_bytes(),
+            helper_ep_id,
+        )
+        .await
+        .unwrap();
+
+    let (helper_ep, (helper_chan, sharer_proof, _)) = accept_fut.await.unwrap();
+
+    sharer_sess
+        .open_authenticated_group(
+            &sharer_sess.log_builder.author_public_bytes(),
+            &helper_proof.sender_identity,
+            helper_proof.sender_endpoint,
+            sharer_ep.endpoint_id(),
+            helper_proof.sender_x25519,
+            Some(sharer_chan),
+        )
+        .unwrap();
+    helper_sess
+        .open_authenticated_group(
+            &sharer_proof.sender_identity,
+            &helper_sess.log_builder.author_public_bytes(),
+            helper_proof.sender_endpoint,
+            sharer_proof.sender_endpoint,
+            sharer_proof.sender_x25519,
+            Some(helper_chan),
+        )
+        .unwrap();
+
+    sharer_sess.grant_view_consent(None).await.unwrap();
+    helper_sess.state_machine.grant_view().unwrap();
+    sharer_sess.grant_control_consent().await.unwrap();
+    helper_sess.state_machine.grant_control().unwrap();
+
+    (helper_ep, sharer_ep, helper_sess, sharer_sess)
+}
+
 #[tokio::test]
 async fn drop_mid_revoke_leaves_no_active_portal_or_control() {
     let portal = Arc::new(MockPortalBackend::new());
-    let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
-    let helper_id = tuna_remote_protocol::SessionIdentityKey::generate().public_bytes();
-    let mut sess = DaemonSession::new_sharer(
-        "sr-MIDREV01".into(),
-        [0x88; 32],
-        false,
-        portal.clone(),
-        store.clone(),
-    )
-    .unwrap();
-    let sharer_id = sess.log_builder.author_public_bytes();
-    let peer_chat = tuna_remote_protocol::p2panda_boundary::ChatGroupCipher::generate()
-        .unwrap()
-        .own_public_bytes();
-    sess.open_authenticated_group(&sharer_id, &helper_id, [1; 32], [2; 32], peer_chat, None)
-        .unwrap();
-    sess.grant_view_consent(None).await.unwrap();
-    sess.grant_control_consent().await.unwrap();
+    let (helper_ep, sharer_ep, mut helper_sess, mut sharer_sess) =
+        open_connected_controlling_pair(portal.clone()).await;
 
-    // Simulate closing/dropping daemon mid-session
-    portal.close_session().await.unwrap();
-    drop(sess);
+    let click = InputEvent::PointerButton {
+        button: 0x110,
+        pressed: true,
+    };
+    assert!(sharer_sess.handle_remote_input(click).await.unwrap());
+    assert_eq!(portal.injected_count().await, 1);
+
+    // Pause close_session in flight so we can kill/abort the task running revoke()
+    // without calling portal.close_session() ourselves.
+    let (entered, _proceed) = portal.pause_next_close().await;
+    let revoke_task = tokio::spawn(async move {
+        let _ = sharer_sess.revoke("kill daemon mid-revoke").await;
+    });
+
+    entered.notified().await;
+    revoke_task.abort();
+    let join_err = revoke_task.await.unwrap_err();
+    assert!(join_err.is_cancelled());
+    assert_eq!(portal.close_call_count(), 1);
+
+    // Verify (do not assume) no portal session, no libei input sink, and no QUIC connection survives.
     portal.verify_session_closed().await.unwrap();
+    assert!(matches!(
+        portal.inject_input(click).await,
+        Err(PortalError::InputClosed)
+    ));
+    assert_eq!(portal.injected_count().await, 1);
+
+    assert!(helper_sess
+        .channel
+        .as_mut()
+        .unwrap()
+        .recv_control()
+        .await
+        .is_err());
+    assert!(helper_sess.channel.as_ref().unwrap().is_closed());
+
+    sharer_ep.close_and_zeroize();
+    helper_ep.close_and_zeroize();
+}
+
+#[tokio::test]
+async fn fault_injected_portal_failure_during_revoke_drops_connection_keys_and_fails_loudly() {
+    let portal = Arc::new(MockPortalBackend::new());
+    let (helper_ep, sharer_ep, mut helper_sess, mut sharer_sess) =
+        open_connected_controlling_pair(portal.clone()).await;
+
+    let click = InputEvent::PointerButton {
+        button: 0x110,
+        pressed: true,
+    };
+    assert!(sharer_sess.handle_remote_input(click).await.unwrap());
+
+    portal.set_fail_close_session(true);
+    let err = sharer_sess
+        .revoke("fault injected mid-revoke")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::RevokeVerificationFailed(_)));
+
+    // Even though portal close failed loudly, connection, state, keys, and input are dead.
+    assert!(sharer_sess.state_machine.is_ended());
+    assert_eq!(sharer_sess.session_key(), &[0u8; 32]);
+    assert!(sharer_sess.log_builder.is_key_discarded());
+    assert!(sharer_sess.channel.is_none());
+    assert!(!sharer_sess.handle_remote_input(click).await.unwrap());
+    assert_eq!(portal.injected_count().await, 1);
+    assert!(helper_sess
+        .channel
+        .as_mut()
+        .unwrap()
+        .recv_control()
+        .await
+        .is_err());
+
+    sharer_ep.close_and_zeroize();
+    helper_ep.close_and_zeroize();
 }
 
 #[tokio::test]

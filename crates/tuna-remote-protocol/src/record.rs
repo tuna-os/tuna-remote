@@ -347,23 +347,35 @@ impl fmt::Debug for SessionIdentityKey {
 /// Builder maintaining sequence and `prev` hash for a single author's session log.
 pub struct SessionLogBuilder {
     session_id: String,
-    key: SessionIdentityKey,
+    public_key: [u8; 32],
+    key: Option<SessionIdentityKey>,
     next_seq: u64,
     last_hash: Option<[u8; 32]>,
 }
 
 impl SessionLogBuilder {
     pub fn new(session_id: String, key: SessionIdentityKey) -> Self {
+        let public_key = key.public_bytes();
         Self {
             session_id,
-            key,
+            public_key,
+            key: Some(key),
             next_seq: 0,
             last_hash: None,
         }
     }
 
     pub fn author_public_bytes(&self) -> [u8; 32] {
-        self.key.public_bytes()
+        self.public_key
+    }
+
+    /// Discard and zeroize the per-session Ed25519 identity key on session end/revoke.
+    pub fn discard_key(&mut self) {
+        self.key = None;
+    }
+
+    pub fn is_key_discarded(&self) -> bool {
+        self.key.is_none()
     }
 
     pub fn append(
@@ -371,10 +383,11 @@ impl SessionLogBuilder {
         ts: u64,
         payload: SessionEventPayload,
     ) -> Result<SessionEvent, RecordVerifyError> {
+        let key = self.key.as_ref().ok_or(RecordVerifyError::KeyDiscarded)?;
         let event_type = payload.event_type();
         let mut event = SessionEvent {
             seq: self.next_seq,
-            author: self.key.public_bytes(),
+            author: self.public_key,
             session_id: self.session_id.clone(),
             ts,
             event_type,
@@ -383,7 +396,7 @@ impl SessionLogBuilder {
             sig: Vec::new(),
         };
         let unsigned = event.canonical_unsigned_bytes()?;
-        event.sig = self.key.sign(&unsigned).to_vec();
+        event.sig = key.sign(&unsigned).to_vec();
         self.last_hash = Some(event.event_hash()?);
         self.next_seq += 1;
         Ok(event)
@@ -394,6 +407,9 @@ impl SessionLogBuilder {
 pub enum RecordVerifyError {
     #[error("serialization failure: {0}")]
     Serialization(String),
+
+    #[error("per-session identity key already discarded")]
+    KeyDiscarded,
 
     #[error("invalid author public key")]
     InvalidAuthorKey,
@@ -794,6 +810,37 @@ mod tests {
         assert!(matches!(
             verify_event_chain(&sid, &[e0, e1]),
             Err(RecordVerifyError::BrokenHashChain { seq: 1 })
+        ));
+    }
+
+    #[test]
+    fn discarding_identity_key_prevents_signing_while_preserving_author_id() {
+        let mut builder =
+            SessionLogBuilder::new("sr-KEYDISC1".into(), SessionIdentityKey::generate());
+        let author = builder.author_public_bytes();
+        assert!(!builder.is_key_discarded());
+
+        builder
+            .append(
+                100,
+                SessionEventPayload::ControlDenied {
+                    session_id: "sr-KEYDISC1".into(),
+                },
+            )
+            .unwrap();
+
+        builder.discard_key();
+        assert!(builder.is_key_discarded());
+        assert_eq!(builder.author_public_bytes(), author);
+        assert!(matches!(
+            builder.append(
+                200,
+                SessionEventPayload::SessionRevoked {
+                    session_id: "sr-KEYDISC1".into(),
+                    reason: "late".into(),
+                },
+            ),
+            Err(RecordVerifyError::KeyDiscarded)
         ));
     }
 }
