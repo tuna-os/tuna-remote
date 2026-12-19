@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tuna_remote_protocol::p2panda_boundary::{ChatGroupCipher, SessionAuthGroup};
 use tuna_remote_protocol::{
     generate_session_id, ConsentTriad, ControlReleaseReason, InputEvent, MediaMode, PairingCode,
@@ -246,15 +246,28 @@ impl<P: PortalBackend> DaemonSession<P> {
                 "view consent must be granted before control".into(),
             )));
         }
-        self.state_machine.grant_control()?;
-        if let Some(group) = self.auth_group.as_mut() {
-            group.grant_control()?;
-        } else {
+        if self.state_machine.state() != SessionState::Viewing {
+            self.state_machine.grant_control()?;
+        }
+        if self.auth_group.is_none() {
             return Err(SessionError::Portal(PortalError::Failed(
                 "session auth group not open".into(),
             )));
         }
+
+        // Open libei and promote the p2panda-auth group before committing CONTROLLING so a
+        // portal or group failure leaves the session cleanly in VIEWING.
         self.portal.open_control_input().await?;
+        if let Err(err) = self
+            .auth_group
+            .as_mut()
+            .expect("checked auth_group is Some")
+            .grant_control()
+        {
+            let _ = self.portal.close_control_input().await;
+            return Err(err.into());
+        }
+        self.state_machine.grant_control()?;
 
         let ev = self
             .log_builder
@@ -391,49 +404,19 @@ impl<P: PortalBackend> DaemonSession<P> {
     /// 1. Close portal session + libei input sink
     /// 2. Drop iroh QUIC connection
     /// 3. Append `session.revoked` (or `session.ended`)
-    /// 4. Zeroize `session_key` and ephemeral chat keys; revoke p2panda-auth group
+    /// 4. Zeroize `session_key`, ephemeral chat keys, and per-session identity key; revoke p2panda-auth group
     /// 5. Verify portal session closure — fail loudly if portal session survived!
     pub async fn revoke(&mut self, reason: &str) -> Result<(), SessionError> {
         info!(session_id = %self.session_id, "executing single-action session revoke");
-
-        // 1. Close portal session & input
-        let close_res = self.portal.close_session().await;
-        self.portal_grant = None;
-
-        // 2. Drop iroh connection
-        if let Some(chan) = self.channel.take() {
-            chan.close(b"session revoked");
-        }
-
-        // 3. Record revocation in audit log & update state machine
-        self.state_machine.end(true);
-        if let Some(group) = self.auth_group.as_mut() {
-            let _ = group.revoke_helper();
-        }
-        let ev = self
-            .log_builder
-            .append(
-                now_unix_ms(),
-                SessionEventPayload::SessionRevoked {
-                    session_id: self.session_id.clone(),
-                    reason: reason.to_owned(),
-                },
-            )
-            .map_err(AuditError::Verify)?;
-        self.audit_store.append_event(&ev)?;
-
-        // 4. Discard session key & chat keys
-        self.session_key.zeroize();
-        self.chat_cipher.zeroize_keys();
-
-        // 5. Verify portal session actually closed — loud failure if verification fails!
-        if let Err(e) = close_res {
-            return Err(SessionError::RevokeVerificationFailed(e.to_string()));
-        }
-        self.portal
-            .verify_session_closed()
-            .await
-            .map_err(|e| SessionError::RevokeVerificationFailed(e.to_string()))?;
+        self.finish_session(
+            true,
+            b"session revoked",
+            SessionEventPayload::SessionRevoked {
+                session_id: self.session_id.clone(),
+                reason: reason.to_owned(),
+            },
+        )
+        .await?;
 
         self.portal
             .notify(
@@ -448,43 +431,98 @@ impl<P: PortalBackend> DaemonSession<P> {
 
     /// Clean non-revoke end (`session.ended`). Still tears down portal, connection, keys, and verifies closure.
     pub async fn end_cleanly(&mut self, reason: SessionEndReason) -> Result<(), SessionError> {
-        let close_res = self.portal.close_session().await;
+        self.finish_session(
+            false,
+            b"session ended",
+            SessionEventPayload::SessionEnded {
+                session_id: self.session_id.clone(),
+                reason,
+            },
+        )
+        .await
+    }
+
+    fn teardown_local(&mut self, revoked: bool, close_reason: &[u8]) {
+        self.state_machine.end(revoked);
         self.portal_grant = None;
-        if let Some(chan) = self.channel.take() {
-            chan.close(b"session ended");
-        }
-        self.state_machine.end(false);
         if let Some(group) = self.auth_group.as_mut() {
             let _ = group.revoke_helper();
         }
-        let ev = self
-            .log_builder
-            .append(
-                now_unix_ms(),
-                SessionEventPayload::SessionEnded {
-                    session_id: self.session_id.clone(),
-                    reason,
-                },
-            )
-            .map_err(AuditError::Verify)?;
-        self.audit_store.append_event(&ev)?;
+        if let Some(chan) = self.channel.take() {
+            chan.close(close_reason);
+        }
         self.session_key.zeroize();
         self.chat_cipher.zeroize_keys();
+    }
+
+    async fn finish_session(
+        &mut self,
+        revoked: bool,
+        close_reason: &[u8],
+        payload: SessionEventPayload,
+    ) -> Result<(), SessionError> {
+        // Perform all synchronous local teardown before any `.await` so cancelling or dropping
+        // the task mid-revoke cannot leave the state machine, group, channel, or keys alive.
+        self.teardown_local(revoked, close_reason);
+
+        let audit_res = if self.log_builder.is_key_discarded() {
+            Ok(())
+        } else {
+            let res = self
+                .log_builder
+                .append(now_unix_ms(), payload)
+                .map_err(AuditError::Verify)
+                .and_then(|ev| self.audit_store.append_event(&ev));
+            self.log_builder.discard_key();
+            res
+        };
+
+        struct RevokeDropGuard<'a, P: PortalBackend> {
+            portal: &'a P,
+            close_finished: bool,
+        }
+        impl<P: PortalBackend> Drop for RevokeDropGuard<'_, P> {
+            fn drop(&mut self) {
+                if !self.close_finished {
+                    self.portal.close_on_drop();
+                }
+            }
+        }
+
+        let mut drop_guard = RevokeDropGuard {
+            portal: &*self.portal,
+            close_finished: false,
+        };
+        let close_res = self.portal.close_session().await;
+        drop_guard.close_finished = true;
 
         if let Err(e) = close_res {
+            error!(
+                session_id = %self.session_id,
+                error = %e,
+                "portal close failed during session teardown"
+            );
             return Err(SessionError::RevokeVerificationFailed(e.to_string()));
         }
-        self.portal
-            .verify_session_closed()
-            .await
-            .map_err(|e| SessionError::RevokeVerificationFailed(e.to_string()))?;
+        self.portal.verify_session_closed().await.map_err(|e| {
+            error!(
+                session_id = %self.session_id,
+                error = %e,
+                "portal closure verification failed after session teardown"
+            );
+            SessionError::RevokeVerificationFailed(e.to_string())
+        })?;
+
+        audit_res?;
         Ok(())
     }
 }
 
 impl<P: PortalBackend> Drop for DaemonSession<P> {
     fn drop(&mut self) {
-        self.session_key.zeroize();
+        self.teardown_local(true, b"session dropped");
+        self.log_builder.discard_key();
+        self.portal.close_on_drop();
     }
 }
 
@@ -535,6 +573,7 @@ mod tests {
         assert_eq!(portal.injected_count().await, 1);
 
         // Disable point #2 (p2panda-auth permission): input dropped even if state == Controlling
+        // and portal_grant + libei are active.
         session
             .auth_group
             .as_mut()
@@ -543,7 +582,44 @@ mod tests {
             .unwrap();
         assert!(!session.handle_remote_input(click).await.unwrap());
         assert_eq!(portal.injected_count().await, 1);
-        assert!(session.dropped_input_attempts() >= 3);
+
+        // Re-enable point #2, then disable ONLY point #3 (daemon state machine != CONTROLLING):
+        // input dropped even with portal_grant, libei input_open, and auth_group Write active.
+        session
+            .auth_group
+            .as_mut()
+            .unwrap()
+            .grant_control()
+            .unwrap();
+        assert!(session.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 2);
+
+        session.state_machine.release_control().unwrap();
+        assert_eq!(session.state_machine.state(), SessionState::Viewing);
+        assert!(session.portal_grant.is_some());
+        assert!(session.auth_group.as_ref().unwrap().helper_can_control());
+        assert!(!session.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 2);
+
+        // Re-enable point #3, then disable ONLY point #1a (portal_grant cleared):
+        // input dropped even with auth_group Write and state == Controlling.
+        session.state_machine.grant_control().unwrap();
+        assert!(session.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 3);
+
+        let saved_grant = session.portal_grant.take();
+        assert!(session.auth_group.as_ref().unwrap().helper_can_control());
+        assert_eq!(session.state_machine.state(), SessionState::Controlling);
+        assert!(!session.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 3);
+
+        // Restore portal_grant, then disable ONLY point #1b (compositor/portal closes libei input):
+        // input dropped at the portal boundary even if daemon triad looks active.
+        session.portal_grant = saved_grant;
+        portal.close_control_input().await.unwrap();
+        assert!(!session.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 3);
+        assert!(session.dropped_input_attempts() >= 6);
     }
 
     #[tokio::test]
@@ -686,5 +762,67 @@ mod tests {
         assert!(s.handle_remote_input(click).await.unwrap());
         assert_eq!(portal.injected_count().await, 1);
         assert_eq!(s.dropped_input_attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_control_input_open_keeps_session_in_viewing() {
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut s = connected_sharer("sr-EISFAIL1", portal.clone()).await;
+        s.grant_view_consent(None).await.unwrap();
+        portal.set_fail_open_control(true);
+
+        assert!(s.grant_control_consent().await.is_err());
+        assert_eq!(s.state_machine.state(), SessionState::Viewing);
+        assert!(!s.auth_group.as_ref().unwrap().helper_can_control());
+        assert!(!s.consent_triad().is_control_allowed());
+
+        let click = InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        };
+        assert!(!s.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn revoke_discards_session_and_identity_keys() {
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut s = connected_sharer("sr-KEYREV1", portal.clone()).await;
+        s.grant_view_consent(None).await.unwrap();
+        s.grant_control_consent().await.unwrap();
+
+        s.revoke("user clicked end").await.unwrap();
+        assert_eq!(s.session_key(), &[0u8; 32]);
+        assert!(s.log_builder.is_key_discarded());
+        assert!(s.channel.is_none());
+        portal.verify_session_closed().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_cancelled_mid_flight_still_tears_down_session_and_portal() {
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut s = connected_sharer("sr-CANC01", portal.clone()).await;
+        s.grant_view_consent(None).await.unwrap();
+        s.grant_control_consent().await.unwrap();
+
+        let (entered, _proceed) = portal.pause_next_close().await;
+        tokio::select! {
+            _ = s.revoke("cancelled mid-revoke") => unreachable!("close_session is paused"),
+            _ = entered.notified() => {}
+        }
+
+        assert_eq!(portal.close_call_count(), 1);
+        assert!(s.state_machine.is_ended());
+        assert_eq!(s.session_key(), &[0u8; 32]);
+        assert!(s.log_builder.is_key_discarded());
+        assert!(s.portal_grant.is_none());
+        portal.verify_session_closed().await.unwrap();
+
+        let click = InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        };
+        assert!(!s.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 0);
     }
 }

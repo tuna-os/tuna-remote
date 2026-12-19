@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
@@ -22,7 +22,7 @@ use ashpd::desktop::screencast::{
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
 use reis::ei;
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tuna_remote_protocol::InputEvent;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -87,6 +87,9 @@ pub trait PortalBackend: Send + Sync {
     fn verify_session_closed<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), PortalError>> + Send + 'a>>;
+
+    /// Best-effort synchronous cleanup if `DaemonSession` or `revoke()` is dropped mid-flight.
+    fn close_on_drop(&self) {}
 
     /// Optional desktop notification helper (best-effort; never fatal).
     fn notify<'a>(
@@ -320,12 +323,29 @@ impl PortalBackend for AshpdPortalBackend {
             guard.ei_context = None;
             guard.pipewire_fd = None;
             guard.inhibit_handle = None;
+            guard.rd_proxy = None;
             if let Some(session) = guard.session.take() {
                 session.close().await.map_err(classify_ashpd_error)?;
             }
-            guard.rd_proxy = None;
             Ok(())
         })
+    }
+
+    fn close_on_drop(&self) {
+        if let Ok(mut guard) = self.state.try_lock() {
+            guard.input_open = false;
+            guard.ei_context = None;
+            guard.pipewire_fd = None;
+            guard.inhibit_handle = None;
+            guard.rd_proxy = None;
+            if let Some(session) = guard.session.take() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = session.close().await;
+                    });
+                }
+            }
+        }
     }
 
     fn verify_session_closed<'a>(
@@ -376,15 +396,26 @@ impl PortalBackend for AshpdPortalBackend {
     }
 }
 
+/// Test hook allowing a caller to pause `MockPortalBackend::close_session` in flight.
+#[derive(Clone)]
+pub struct ClosePauseHook {
+    pub entered: Arc<Notify>,
+    pub proceed: Arc<Notify>,
+}
+
 /// Deterministic in-memory portal backend for unit/integration tests of the
 /// 3-point consent triad, revoke verification, and simulated locked-screen/denial cases.
 #[derive(Clone, Default)]
 pub struct MockPortalBackend {
     pub locked_screen: Arc<AtomicBool>,
     pub deny_view: Arc<AtomicBool>,
+    pub fail_open_control: Arc<AtomicBool>,
+    pub fail_close_session: Arc<AtomicBool>,
     pub fail_verify_close: Arc<AtomicBool>,
     pub view_open: Arc<AtomicBool>,
     pub input_open: Arc<AtomicBool>,
+    pub close_calls: Arc<AtomicUsize>,
+    pub close_pause: Arc<Mutex<Option<ClosePauseHook>>>,
     pub injected_events: Arc<Mutex<Vec<InputEvent>>>,
     pub state_log: Arc<Mutex<HashMap<String, bool>>>,
 }
@@ -402,8 +433,30 @@ impl MockPortalBackend {
         self.deny_view.store(deny, Ordering::SeqCst);
     }
 
+    pub fn set_fail_open_control(&self, fail: bool) {
+        self.fail_open_control.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_close_session(&self, fail: bool) {
+        self.fail_close_session.store(fail, Ordering::SeqCst);
+    }
+
     pub fn set_fail_verify_close(&self, fail: bool) {
         self.fail_verify_close.store(fail, Ordering::SeqCst);
+    }
+
+    pub async fn pause_next_close(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        *self.close_pause.lock().await = Some(ClosePauseHook {
+            entered: entered.clone(),
+            proceed: proceed.clone(),
+        });
+        (entered, proceed)
+    }
+
+    pub fn close_call_count(&self) -> usize {
+        self.close_calls.load(Ordering::SeqCst)
     }
 
     pub async fn injected_count(&self) -> usize {
@@ -445,6 +498,9 @@ impl PortalBackend for MockPortalBackend {
             if !self.view_open.load(Ordering::SeqCst) {
                 return Err(PortalError::Failed("portal view session not open".into()));
             }
+            if self.fail_open_control.load(Ordering::SeqCst) {
+                return Err(PortalError::Failed("injected EIS open failure".into()));
+            }
             self.input_open.store(true, Ordering::SeqCst);
             Ok(())
         })
@@ -476,7 +532,15 @@ impl PortalBackend for MockPortalBackend {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), PortalError>> + Send + 'a>> {
         Box::pin(async move {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.close_pause.lock().await.take() {
+                hook.entered.notify_one();
+                hook.proceed.notified().await;
+            }
             self.input_open.store(false, Ordering::SeqCst);
+            if self.fail_close_session.load(Ordering::SeqCst) {
+                return Err(PortalError::Failed("injected portal close failure".into()));
+            }
             if !self.fail_verify_close.load(Ordering::SeqCst) {
                 self.view_open.store(false, Ordering::SeqCst);
                 self.state_log
@@ -486,6 +550,16 @@ impl PortalBackend for MockPortalBackend {
             }
             Ok(())
         })
+    }
+
+    fn close_on_drop(&self) {
+        self.input_open.store(false, Ordering::SeqCst);
+        if !self.fail_verify_close.load(Ordering::SeqCst) {
+            self.view_open.store(false, Ordering::SeqCst);
+            if let Ok(mut log) = self.state_log.try_lock() {
+                log.insert("mock-portal-1".into(), false);
+            }
+        }
     }
 
     fn verify_session_closed<'a>(
