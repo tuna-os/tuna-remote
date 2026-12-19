@@ -426,6 +426,11 @@ fn wire_live_session(
     match build_live_deps(rt) {
         Ok((hdeps, sdeps)) => {
             let (hstore, sstore) = (hdeps.store.clone(), sdeps.store.clone());
+            populate_audit_group(
+                &w.audit_group,
+                &w.audit_rows,
+                &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
+            );
             wire_bridges(
                 rt,
                 w,
@@ -443,10 +448,23 @@ fn wire_live_session(
             let text = format!("Live mode unavailable: {msg}");
             w.helper_status_label.set_text(&text);
             w.sharer_status_label.set_text(&text);
+            w.sharer_status_label.set_visible(true);
             c.helper_new_btn.set_sensitive(false);
             c.sharer_connect_btn.set_sensitive(false);
         }
     }
+}
+
+/// Opens the per-role on-disk audit stores (helper, sharer) under `dir`.
+fn open_live_stores(
+    dir: &std::path::Path,
+) -> Result<(Arc<LocalAuditStore>, Arc<LocalAuditStore>), String> {
+    let open = |name: &str| {
+        LocalAuditStore::open_path(&dir.join(name))
+            .map(Arc::new)
+            .map_err(|e| format!("audit store {name}: {e}"))
+    };
+    Ok((open("audit-helper.db")?, open("audit-sharer.db")?))
 }
 
 type LiveDeps = BridgeDeps<AshpdPortalBackend, P2pandaNetRendezvous>;
@@ -462,13 +480,7 @@ fn build_live_deps(rt: &tokio::runtime::Handle) -> Result<(LiveDeps, LiveDeps), 
         .map_err(|e| format!("rendezvous node failed to start: {e}"))?;
     let rv = Arc::new(P2pandaNetRendezvous::new(node, Duration::from_secs(20)));
     let dir = gtk4::glib::user_data_dir().join("tuna-remote");
-    let open = |name: &str| {
-        LocalAuditStore::open_path(&dir.join(name))
-            .map(Arc::new)
-            .map_err(|e| format!("audit store {name}: {e}"))
-    };
-    let hstore = open("audit-helper.db")?;
-    let sstore = open("audit-sharer.db")?;
+    let (hstore, sstore) = open_live_stores(&dir)?;
     let mk = |store: Arc<LocalAuditStore>| BridgeDeps {
         portal: Arc::new(AshpdPortalBackend::new()),
         store,
@@ -1605,4 +1617,25 @@ fn run_smoke_walkthrough(
         helper_ep.close_and_zeroize_async().await;
     });
     app.quit();
+}
+
+#[cfg(test)]
+mod live_store_tests {
+    use super::*;
+
+    #[test]
+    fn live_stores_are_separate_files_on_disk() {
+        let dir = std::env::temp_dir().join(format!("tuna-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(open_live_stores(&dir).is_ok());
+        assert!(dir.join("audit-helper.db").exists());
+        assert!(dir.join("audit-sharer.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unwritable_store_dir_is_an_error_not_a_panic() {
+        let missing = std::path::Path::new("/nonexistent-tuna-dir/x");
+        assert!(open_live_stores(missing).is_err());
+    }
 }

@@ -43,7 +43,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 3. Launch the app on each machine:
 
    ```sh
-   flatpak run org.tunaos.Remote
+   flatpak run org.tunaos.Remote --live
    ```
 
    (The Flatpak entrypoint is `/app/bin/tuna-remote`. Passing `--smoke-dir <DIR>` runs the automated single-window `MockPortalBackend` screenshot walkthrough instead of an interactive session.)
@@ -55,7 +55,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 - Passing the environment variable into the Flatpak:
 
   ```sh
-  flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote
+  flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote --live
   ```
 
 - If testing on a LAN or behind restrictive NAT/firewalls, note in the results whether the session connected directly or via a public iroh relay (and confirm the relay notice banner appears at the top of the window with its **Details** dialog).
