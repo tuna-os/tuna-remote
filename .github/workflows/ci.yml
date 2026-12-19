@@ -14,7 +14,7 @@ jobs:
     name: fmt, clippy & test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -39,7 +39,7 @@ jobs:
     name: MSRV (1.96)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.96
       - run: cargo check --workspace
 
@@ -47,7 +47,7 @@ jobs:
     name: cargo audit & deny
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
@@ -59,7 +59,7 @@ jobs:
     name: coverage (cargo-llvm-cov)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
@@ -79,7 +79,7 @@ jobs:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Move preinstalled Flatpak installations into writable layer
         working-directory: /
         run: |
@@ -114,7 +114,7 @@ jobs:
       BUNDLE: TunaOS-Remote-Linux-x86_64.flatpak
       APP: org.tunaos.Remote
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           name: TunaOS-Remote-Linux-x86_64.flatpak
