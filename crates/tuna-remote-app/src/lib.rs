@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod controller;
+pub mod launch;
 
 #[cfg(feature = "gtk-ui")]
 pub mod gtk_ui;

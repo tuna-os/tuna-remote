@@ -18,11 +18,14 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use tuna_remote_daemon::audit::{LocalAuditStore, DEFAULT_RETENTION_DAYS};
-use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
-use tuna_remote_daemon::portal::MockPortalBackend;
+use tuna_remote_daemon::discovery::{
+    DiscoveryService, InMemoryRendezvous, P2pandaNetRendezvous, RendezvousBackend,
+};
+use tuna_remote_daemon::portal::{AshpdPortalBackend, MockPortalBackend, PortalBackend};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
+use tuna_remote_daemon::{default_bootstrap, LiveNodeConfig, LiveRendezvousNode};
 use tuna_remote_protocol::{
     compare_peer_logs, Argon2Params, InputEvent, InvitationPayload, LogComparison, SessionState,
     VideoFramePacket, RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
@@ -39,7 +42,7 @@ use crate::controller::{
     CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
 
-pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i32 {
+pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live: bool) -> i32 {
     if smoke_dir.is_some() && std::env::var_os("GSK_RENDERER").is_none() {
         // Ensure deterministic software rendering inside headless CI runners.
         // Note: setting env var before GTK init; std::env::set_var is safe in Rust 2021.
@@ -62,7 +65,7 @@ pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>) -> i3
     let smoke_cell = Rc::new(RefCell::new(smoke_dir));
     app.connect_activate(move |app| {
         let smoke = smoke_cell.borrow_mut().take();
-        build_main_window(app, rt.clone(), smoke);
+        build_main_window(app, rt.clone(), smoke, live);
     });
 
     i32::from(app.run_with_args::<&str>(&[]))
@@ -97,6 +100,7 @@ fn build_main_window(
     app: &adw::Application,
     rt: tokio::runtime::Handle,
     smoke_dir: Option<PathBuf>,
+    live: bool,
 ) {
     let helper_model = Rc::new(RefCell::new(HelperUiModel::default()));
     let sharer_model = Rc::new(RefCell::new(SharerUiModel::default()));
@@ -243,6 +247,7 @@ fn build_main_window(
             &widgets,
             &helper_model,
             &sharer_model,
+            live,
             LiveControls {
                 helper_new_btn,
                 sharer_connect_btn,
@@ -386,22 +391,112 @@ fn wire_live_session(
     w: &Rc<AppWidgets>,
     helper_model: &Rc<RefCell<HelperUiModel>>,
     sharer_model: &Rc<RefCell<SharerUiModel>>,
+    live: bool,
     c: LiveControls,
 ) {
-    let rv = Arc::new(InMemoryRendezvous::new());
-    let hint = AddrHint::default();
+    if !live {
+        let rv = Arc::new(InMemoryRendezvous::new());
+        let hint = AddrHint::default();
+        let mk = |store: Arc<LocalAuditStore>| BridgeDeps {
+            portal: Arc::new(MockPortalBackend::new()),
+            store,
+            rendezvous: rv.clone(),
+            kdf: Argon2Params::default(),
+            relay: RelayPolicy::Disabled,
+            addr_hint: Some(hint.clone()),
+        };
+        let hstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
+        let sstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
+        let hdeps = mk(hstore.clone());
+        let sdeps = mk(sstore.clone());
+        wire_bridges(
+            rt,
+            w,
+            helper_model,
+            sharer_model,
+            c,
+            hdeps,
+            sdeps,
+            hstore,
+            sstore,
+        );
+        return;
+    }
+
+    match build_live_deps(rt) {
+        Ok((hdeps, sdeps)) => {
+            let (hstore, sstore) = (hdeps.store.clone(), sdeps.store.clone());
+            wire_bridges(
+                rt,
+                w,
+                helper_model,
+                sharer_model,
+                c,
+                hdeps,
+                sdeps,
+                hstore,
+                sstore,
+            );
+        }
+        Err(msg) => {
+            tracing::error!("live mode unavailable: {msg}");
+            let text = format!("Live mode unavailable: {msg}");
+            w.helper_status_label.set_text(&text);
+            w.sharer_status_label.set_text(&text);
+            c.helper_new_btn.set_sensitive(false);
+            c.sharer_connect_btn.set_sensitive(false);
+        }
+    }
+}
+
+type LiveDeps = BridgeDeps<AshpdPortalBackend, P2pandaNetRendezvous>;
+
+/// Production wiring: real portals, p2panda rendezvous, relays, on-disk audit stores.
+fn build_live_deps(rt: &tokio::runtime::Handle) -> Result<(LiveDeps, LiveDeps), String> {
+    let bootstrap = default_bootstrap().map_err(|e| format!("bad bootstrap peers: {e}"))?;
+    let node = rt
+        .block_on(LiveRendezvousNode::spawn(LiveNodeConfig {
+            bind_v4: None,
+            bootstrap,
+        }))
+        .map_err(|e| format!("rendezvous node failed to start: {e}"))?;
+    let rv = Arc::new(P2pandaNetRendezvous::new(node, Duration::from_secs(20)));
+    let dir = gtk4::glib::user_data_dir().join("tuna-remote");
+    let open = |name: &str| {
+        LocalAuditStore::open_path(&dir.join(name))
+            .map(Arc::new)
+            .map_err(|e| format!("audit store {name}: {e}"))
+    };
+    let hstore = open("audit-helper.db")?;
+    let sstore = open("audit-sharer.db")?;
     let mk = |store: Arc<LocalAuditStore>| BridgeDeps {
-        portal: Arc::new(MockPortalBackend::new()),
+        portal: Arc::new(AshpdPortalBackend::new()),
         store,
         rendezvous: rv.clone(),
         kdf: Argon2Params::default(),
-        relay: RelayPolicy::Disabled,
-        addr_hint: Some(hint.clone()),
+        relay: RelayPolicy::PublicDefault,
+        addr_hint: None,
     };
-    let hstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
-    let sstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
-    let (helper, mut hev) = HelperBridge::spawn(rt, mk(hstore.clone()));
-    let (sharer, mut sev) = SharerBridge::spawn(rt, mk(sstore.clone()));
+    Ok((mk(hstore), mk(sstore)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_bridges<P, B>(
+    rt: &tokio::runtime::Handle,
+    w: &Rc<AppWidgets>,
+    helper_model: &Rc<RefCell<HelperUiModel>>,
+    sharer_model: &Rc<RefCell<SharerUiModel>>,
+    c: LiveControls,
+    hdeps: BridgeDeps<P, B>,
+    sdeps: BridgeDeps<P, B>,
+    hstore: Arc<LocalAuditStore>,
+    sstore: Arc<LocalAuditStore>,
+) where
+    P: PortalBackend + 'static,
+    B: RendezvousBackend + 'static,
+{
+    let (helper, mut hev) = HelperBridge::spawn(rt, hdeps);
+    let (sharer, mut sev) = SharerBridge::spawn(rt, sdeps);
     let helper = Rc::new(helper);
     let sharer = Rc::new(sharer);
 
