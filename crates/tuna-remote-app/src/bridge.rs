@@ -115,6 +115,9 @@ pub enum SharerEvent {
     ControlRequested,
     ControlGranted,
     ControlDenied,
+    /// An input message crossed the wire from the helper (before the daemon's
+    /// own gating). Lets tests verify the helper side withholds input.
+    RemoteInputReceived,
     Chat {
         text: String,
         ts_ms: u64,
@@ -512,6 +515,7 @@ where
                 }
                 // Input is gated by the daemon itself (dropped unless CONTROLLING).
                 Ok(ControlMessage::Input(e)) => {
+                    let _ = ev.send(SharerEvent::RemoteInputReceived);
                     let _ = sess.handle_remote_input(e).await;
                 }
                 Ok(ControlMessage::SessionEnd { .. }) => {
@@ -585,6 +589,7 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
             m.pending_control_prompt = false;
         }
         SharerEvent::ControlDenied => m.pending_control_prompt = false,
+        SharerEvent::RemoteInputReceived => {}
         SharerEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Helper", text, *ts_ms),
         SharerEvent::Ended { result } => m.on_revoke_result(result.clone()),
         SharerEvent::Failed(msg) => m.failure_notice = Some(msg.clone()),

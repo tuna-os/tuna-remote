@@ -187,6 +187,8 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
     // View-only: the helper bridge must not even forward it.
     helper.send(HelperCommand::Input(click));
     helper.send(HelperCommand::SendChat("sync1".into()));
+    // Control messages are ordered: the next sharer event being the chat (not
+    // RemoteInputReceived) proves nothing was forwarded over the wire.
     assert!(matches!(next(&mut sev).await, SharerEvent::Chat { .. }));
     assert!(sharer_portal.injected_events.lock().await.is_empty());
 
@@ -204,6 +206,10 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
 
     helper.send(HelperCommand::Input(click));
     helper.send(HelperCommand::SendChat("sync2".into()));
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::RemoteInputReceived
+    ));
     assert!(matches!(next(&mut sev).await, SharerEvent::Chat { .. }));
     assert_eq!(*sharer_portal.injected_events.lock().await, vec![click]);
 
