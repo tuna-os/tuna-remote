@@ -365,6 +365,63 @@ fn wire_live_session(
         }
     });
 
+    // --- Viewer input controllers: forward only while CONTROLLING ---
+    w.helper_viewer.set_focusable(true);
+    let motion = gtk4::EventControllerMotion::new();
+    motion.connect_enter({
+        let viewer = w.helper_viewer.clone();
+        let hm = helper_model.clone();
+        move |_, _, _| {
+            if hm.borrow().can_send_input() {
+                viewer.grab_focus();
+            }
+        }
+    });
+    motion.connect_motion({
+        let helper = helper.clone();
+        let hm = helper_model.clone();
+        let viewer = w.helper_viewer.clone();
+        move |_, x, y| {
+            if !hm.borrow().can_send_input() {
+                return;
+            }
+            let (vw, vh) = (f64::from(viewer.width()), f64::from(viewer.height()));
+            if vw > 0.0 && vh > 0.0 {
+                helper.send(HelperCommand::Input(InputEvent::PointerMotionAbsolute {
+                    x_norm: (x / vw).clamp(0.0, 1.0),
+                    y_norm: (y / vh).clamp(0.0, 1.0),
+                }));
+            }
+        }
+    });
+    w.helper_viewer.add_controller(motion);
+    let keys = gtk4::EventControllerKey::new();
+    let key_event = |helper: &Rc<HelperBridge>, hm: &Rc<RefCell<HelperUiModel>>, code, pressed| {
+        // GDK hardware keycodes are evdev + 8 (XKB offset).
+        if hm.borrow().can_send_input() && code >= 8 {
+            helper.send(HelperCommand::Input(InputEvent::KeyboardKey {
+                keycode: code - 8,
+                pressed,
+            }));
+            true
+        } else {
+            false
+        }
+    };
+    keys.connect_key_pressed({
+        let helper = helper.clone();
+        let hm = helper_model.clone();
+        move |_, _, code, _| gtk4::glib::Propagation::from(!key_event(&helper, &hm, code, true))
+    });
+    keys.connect_key_released({
+        let helper = helper.clone();
+        let hm = helper_model.clone();
+        move |_, _, code, _| {
+            key_event(&helper, &hm, code, false);
+        }
+    });
+    w.helper_viewer.add_controller(keys);
+
     // --- Sharer buttons ---
     c.sharer_connect_btn.connect_clicked({
         let sharer = sharer.clone();

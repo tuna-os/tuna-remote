@@ -63,6 +63,8 @@ pub enum HelperCommand {
     /// "Request Mouse & Keyboard Control".
     RequestControl,
     SendChat(String),
+    /// Pointer/keyboard event from the viewer; forwarded only while CONTROLLING.
+    Input(tuna_remote_protocol::InputEvent),
     /// "End & Revoke Session".
     End,
 }
@@ -320,6 +322,11 @@ where
                 Some(HelperCommand::SendChat(text)) => {
                     let e = sess.send_encrypted_chat(&text).map_err(err)?;
                     chan.send_control(&ControlMessage::ChatSync { event: e }).await.map_err(err)?;
+                }
+                Some(HelperCommand::Input(e)) => {
+                    if sess.state_machine.state() == SessionState::Controlling {
+                        chan.send_control(&ControlMessage::Input(e)).await.map_err(err)?;
+                    }
                 }
                 Some(HelperCommand::NewSession) => {}
             },
