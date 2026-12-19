@@ -346,6 +346,21 @@ impl AuthenticatedChannel {
             .map_err(|e| TransportError::StreamIo(e.to_string()))
     }
 
+    /// Accept incoming media streams in the background and forward each decoded
+    /// packet to `tx`. Stops when the connection closes or `tx` is dropped.
+    pub fn spawn_video_receiver(&self, tx: tokio::sync::mpsc::UnboundedSender<VideoFramePacket>) {
+        let conn = self.conn.clone();
+        drop(tokio::spawn(async move {
+            while let Ok(mut rx) = conn.accept_uni().await {
+                while let Ok(pkt) = Self::recv_video_packet(&mut rx).await {
+                    if tx.send(pkt).is_err() {
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
     pub async fn send_video_packet(
         stream: &mut SendStream,
         pkt: &VideoFramePacket,

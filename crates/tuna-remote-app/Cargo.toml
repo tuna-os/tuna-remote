@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-gtk-ui = ["dep:gtk4", "dep:libadwaita", "tuna-remote-daemon/media-gst"]
+gtk-ui = ["dep:gtk4", "dep:libadwaita", "dep:gstreamer", "dep:gstreamer-app", "tuna-remote-daemon/media-gst"]
 
 [dependencies]
 tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }
@@ -28,3 +28,5 @@ tracing-subscriber.workspace = true
 
 gtk4 = { workspace = true, optional = true }
 libadwaita = { workspace = true, optional = true }
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
