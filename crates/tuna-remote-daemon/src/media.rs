@@ -264,11 +264,47 @@ mod tests {
     }
 
     #[cfg(feature = "media-gst")]
+    #[test]
+    fn sample_to_video_packet_rejects_empty_and_oversized_buffers() {
+        gst_pipeline::init_gstreamer().unwrap();
+        let caps = gstreamer::Caps::builder("video/x-h264")
+            .field("width", 1280i32)
+            .field("height", 720i32)
+            .build();
+
+        let empty_sample = gstreamer::Sample::builder()
+            .buffer(&gstreamer::Buffer::new())
+            .caps(&caps)
+            .build();
+        assert!(gst_pipeline::sample_to_video_packet(&empty_sample, 2).is_err());
+
+        let huge_sample = gstreamer::Sample::builder()
+            .buffer(&gstreamer::Buffer::from_slice(vec![
+                0xAA;
+                MAX_VIDEO_FRAME_BYTES
+                    + 1
+            ]))
+            .caps(&caps)
+            .build();
+        assert!(matches!(
+            gst_pipeline::sample_to_video_packet(&huge_sample, 3),
+            Err(MediaError::PacketTooLarge)
+        ));
+    }
+
+    #[cfg(feature = "media-gst")]
     #[tokio::test]
     async fn pipewire_capture_pipeline_emits_bounded_video_packets_and_stops_on_drop() {
         use gstreamer::prelude::*;
 
         gst_pipeline::init_gstreamer().unwrap();
+        // Minimal environments without gst-plugins-base lack appsrc/appsink; skip there.
+        if gstreamer::ElementFactory::find("appsrc").is_none()
+            || gstreamer::ElementFactory::find("appsink").is_none()
+        {
+            eprintln!("skipping: appsrc/appsink GStreamer elements unavailable");
+            return;
+        }
         let elem = gstreamer::parse::launch(
             "appsrc name=src is-live=true format=time ! video/x-h264,width=1280,height=720 ! appsink name=sink sync=false",
         )
@@ -327,26 +363,6 @@ mod tests {
         assert_eq!(p1.pts_us, 33_333);
         assert!(!p1.keyframe);
         assert_eq!(p1.h264_au, vec![0, 0, 0, 1, 0x41, 0x9a]);
-
-        // Bounds checks on sample_to_video_packet
-        let empty_sample = gstreamer::Sample::builder()
-            .buffer(&gstreamer::Buffer::new())
-            .caps(&caps)
-            .build();
-        assert!(gst_pipeline::sample_to_video_packet(&empty_sample, 2).is_err());
-
-        let huge_sample = gstreamer::Sample::builder()
-            .buffer(&gstreamer::Buffer::from_slice(vec![
-                0xAA;
-                MAX_VIDEO_FRAME_BYTES
-                    + 1
-            ]))
-            .caps(&caps)
-            .build();
-        assert!(matches!(
-            gst_pipeline::sample_to_video_packet(&huge_sample, 3),
-            Err(MediaError::PacketTooLarge)
-        ));
 
         drop(capture);
         let (_, cur, _) = pipeline.state(gstreamer::ClockTime::from_mseconds(500));

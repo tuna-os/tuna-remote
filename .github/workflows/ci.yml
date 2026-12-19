@@ -26,6 +26,7 @@ jobs:
             libadwaita-1-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
             libpipewire-0.3-dev \
             libclang-dev \
             pkg-config
