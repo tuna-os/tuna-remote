@@ -641,4 +641,50 @@ mod tests {
         assert_eq!(portal.injected_count().await, 1);
         assert!(session.dropped_input_attempts() >= 2);
     }
+
+    #[tokio::test]
+    async fn input_is_dropped_and_not_queued_in_every_non_controlling_state() {
+        let click = InputEvent::PointerButton {
+            button: 0x110,
+            pressed: true,
+        };
+
+        // WAITING_FOR_SHARER (helper before any sharer has connected).
+        let portal = Arc::new(MockPortalBackend::new());
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let (mut helper, _code) = DaemonSession::new_helper(portal.clone(), store, 60_000).unwrap();
+        assert_eq!(helper.state_machine.state(), SessionState::WaitingForSharer);
+        assert!(!helper.handle_remote_input(click).await.unwrap());
+        assert_eq!(helper.dropped_input_attempts(), 1);
+        assert_eq!(portal.injected_count().await, 0);
+
+        // DISCOVERED.
+        let portal = Arc::new(MockPortalBackend::new());
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let mut s =
+            DaemonSession::new_sharer("sr-DSC001".into(), [0x44; 32], false, portal.clone(), store)
+                .unwrap();
+        assert_eq!(s.state_machine.state(), SessionState::Discovered);
+        assert!(!s.handle_remote_input(click).await.unwrap());
+        assert_eq!(s.dropped_input_attempts(), 1);
+
+        // CONNECTED, VIEWING.
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut s = connected_sharer("sr-ALL001", portal.clone()).await;
+        assert_eq!(s.state_machine.state(), SessionState::Connected);
+        assert!(!s.handle_remote_input(click).await.unwrap());
+        s.grant_view_consent(None).await.unwrap();
+        assert_eq!(s.state_machine.state(), SessionState::Viewing);
+        assert!(!s.handle_remote_input(click).await.unwrap());
+        assert_eq!(s.dropped_input_attempts(), 2);
+        assert_eq!(portal.injected_count().await, 0);
+
+        // Nothing was queued: entering CONTROLLING delivers only new input.
+        s.grant_control_consent().await.unwrap();
+        assert_eq!(s.state_machine.state(), SessionState::Controlling);
+        assert_eq!(portal.injected_count().await, 0);
+        assert!(s.handle_remote_input(click).await.unwrap());
+        assert_eq!(portal.injected_count().await, 1);
+        assert_eq!(s.dropped_input_attempts(), 2);
+    }
 }
