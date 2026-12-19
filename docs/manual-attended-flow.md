@@ -2,7 +2,7 @@
 
 This runbook covers the one deferred acceptance criterion for issue #5: running the full attended remote-support flow inside the `org.tunaos.Remote` Flatpak against a real `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast`), PipeWire, and `libei` session on a live GNOME or TunaOS Wayland desktop, with a person answering the portal consent dialogs.
 
-> **Current wiring note:** Automated headless checks (`cargo test` and `tuna-remote --smoke-dir <DIR>`) exercise `DaemonSession`, `MockPortalBackend`, and `InMemoryRendezvous`. In `crates/tuna-remote-app/src/gtk_ui.rs`, `wire_live_session` still binds `MockPortalBackend`, `InMemoryRendezvous`, and `RelayPolicy::Disabled` in-process until the follow-up production UI wiring lands; `AshpdPortalBackend` and `P2pandaNetRendezvous` live in `crates/tuna-remote-daemon`. Run this runbook on a build/branch with production portal and rendezvous wiring enabled in the app (and see [internet-pairing.md](internet-pairing.md) for the standalone `P2pandaNetRendezvous` check).
+> **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). If the node or stores cannot start, the status labels show the error and the session buttons are disabled.
 
 ## 1. Prerequisites
 
@@ -43,7 +43,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 3. Launch the app on each machine:
 
    ```sh
-   flatpak run org.tunaos.Remote
+   flatpak run org.tunaos.Remote --live
    ```
 
    (The Flatpak entrypoint is `/app/bin/tuna-remote`. Passing `--smoke-dir <DIR>` runs the automated single-window `MockPortalBackend` screenshot walkthrough instead of an interactive session.)
@@ -55,7 +55,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 - Passing the environment variable into the Flatpak:
 
   ```sh
-  flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote
+  flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote --live
   ```
 
 - If testing on a LAN or behind restrictive NAT/firewalls, note in the results whether the session connected directly or via a public iroh relay (and confirm the relay notice banner appears at the top of the window with its **Details** dialog).

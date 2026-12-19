@@ -13,3 +13,6 @@ On every release, bump `tag` and `commit` here and regenerate `cargo-sources.jso
   verify the RemoteDesktop/ScreenCast portals, PipeWire H.264 capture, libei input and
   mid-revoke cleanup.
 - File the Flathub submission.
+
+- Follow [docs/manual-attended-flow.md](../../../docs/manual-attended-flow.md) and launch both
+  Flatpaks with `--live` (or `TUNA_REMOTE_LIVE=1`); without it the app runs on mocks.
