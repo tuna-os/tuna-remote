@@ -16,7 +16,7 @@ assertions:
    - *Role:* Scheduled/nightly or TunaOS proof-lane VM gate (matching `tuna-desktop`'s VM proof lanes).
 2. **Fast headless two-daemon CI suite (`crates/tuna-remote-daemon/tests/full_session_e2e.rs`):**
    - *Pros:* Runs on every PR in seconds over real `iroh` QUIC, real `p2panda-*` auth/encryption/PSI, real SQLite audit store, and deterministic `MockPortalBackend` simulating portal consent, locked-screen failures, and failed-revoke verification.
-   - *Cons:* Uses a mock portal rather than a live Wayland compositor.
+   - *Cons:* Uses a mock portal rather than a live Wayland compositor; live portal dialogs are verified manually using [manual-attended-flow.md](manual-attended-flow.md).
 3. **Sandboxed Flatpak container/headless Wayland lane (chosen hybrid for PR CI):**
    - Build & install `org.tunaos.Remote` via `flatpak-builder` in `org.gnome.Sdk:50`, verify manifest permissions and AppStream metadata, and run two sandboxed instances under a headless compositor (`weston --backend=headless` / `gnome-shell --headless` + `xdg-desktop-portal`) against a local `iroh-relay` when nested Wayland/D-Bus is available.
 
