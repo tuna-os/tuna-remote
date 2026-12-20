@@ -238,6 +238,22 @@ impl<P: PortalBackend> DaemonSession<P> {
         }
     }
 
+    /// Sharer declines view consent in the app: logs `consent.view.denied`. The caller then ends the session.
+    pub fn deny_view_consent(&mut self, reason: &str) -> Result<(), SessionError> {
+        let ev = self
+            .log_builder
+            .append(
+                now_unix_ms(),
+                SessionEventPayload::ConsentViewDenied {
+                    session_id: self.session_id.clone(),
+                    reason: reason.to_owned(),
+                },
+            )
+            .map_err(AuditError::Verify)?;
+        self.audit_store.append_event(&ev)?;
+        Ok(())
+    }
+
     /// Second, distinct control escalation: opens `libei`, promotes `p2panda-auth` group
     /// permission to `Write`, and transitions daemon state to `CONTROLLING`.
     pub async fn grant_control_consent(&mut self) -> Result<(), SessionError> {
