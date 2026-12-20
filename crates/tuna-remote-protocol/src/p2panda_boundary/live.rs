@@ -23,6 +23,8 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use super::{BoundaryError, ConfidentialTopic};
+use crate::pairing::PeerRole;
+use crate::signaling::SetupMessage;
 
 const TAG_REQUEST: u8 = 1;
 const TAG_BLOB: u8 = 2;
@@ -218,6 +220,70 @@ impl LiveRendezvousNode {
         }
     }
 
+    /// Open a setup-message channel for `role` on the signaling overlay derived
+    /// from `topic` (domain-separated from the rendezvous overlay).
+    pub async fn setup_channel(
+        &self,
+        topic: [u8; 32],
+        role: PeerRole,
+    ) -> Result<LiveSetupChannel, BoundaryError> {
+        let handle = self
+            .gossip
+            .stream(signaling_topic(&topic))
+            .await
+            .map_err(net_err)?;
+        let mut rx = handle.subscribe();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<SetupMessage>();
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel::<SetupMessage>();
+        let task = tokio::spawn(async move {
+            // Gossip does not replay history, so keep re-broadcasting what we sent
+            // until the channel is dropped; receivers de-duplicate.
+            let mut outbox: Vec<Vec<u8>> = Vec::new();
+            let mut seen: Vec<SetupMessage> = Vec::new();
+            let mut tick = tokio::time::interval(REQUEST_INTERVAL);
+            loop {
+                tokio::select! {
+                    m = out_rx.recv() => match m {
+                        Some(m) => {
+                            let mut bytes = Vec::new();
+                            if ciborium::into_writer(&m, &mut bytes).is_ok() {
+                                let _ = handle.publish(bytes.clone()).await;
+                                outbox.push(bytes);
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = tick.tick() => {
+                        for b in &outbox {
+                            let _ = handle.publish(b.clone()).await;
+                        }
+                    }
+                    m = rx.next() => match m {
+                        Some(Ok(bytes)) => {
+                            if let Ok(msg) = ciborium::from_reader::<SetupMessage, _>(&bytes[..]) {
+                                // Only the other role's messages; drop duplicates.
+                                if msg.sender() != role && !seen.contains(&msg) {
+                                    seen.push(msg.clone());
+                                    if in_tx.send(msg).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Err(_)) => {}
+                        None => break,
+                    },
+                }
+            }
+        });
+        Ok(LiveSetupChannel {
+            role,
+            out_tx,
+            in_rx: Mutex::new(in_rx),
+            task,
+        })
+    }
+
     /// Ask the overlay for blobs under `topic`, collecting until `timeout`
     /// (returns early once at least one blob arrived).
     pub async fn lookup(
@@ -250,6 +316,47 @@ impl LiveRendezvousNode {
         }
         Ok(found)
     }
+}
+
+/// One role's end of the live setup-message exchange (offer, capabilities,
+/// consent state, session proof) over `p2panda-net` gossip.
+pub struct LiveSetupChannel {
+    role: PeerRole,
+    out_tx: tokio::sync::mpsc::UnboundedSender<SetupMessage>,
+    in_rx: Mutex<tokio::sync::mpsc::UnboundedReceiver<SetupMessage>>,
+    task: JoinHandle<()>,
+}
+
+impl LiveSetupChannel {
+    /// Broadcast `msg` (its `from` must be this channel's role) to the other role.
+    pub fn send(&self, msg: SetupMessage) -> Result<(), BoundaryError> {
+        if msg.sender() != self.role {
+            return Err(BoundaryError::Network("setup message role mismatch".into()));
+        }
+        self.out_tx
+            .send(msg)
+            .map_err(|_| BoundaryError::Network("setup channel closed".into()))
+    }
+
+    /// Next message from the other role, or `None` on timeout.
+    pub async fn recv(&self, timeout: Duration) -> Option<SetupMessage> {
+        tokio::time::timeout(timeout, self.in_rx.lock().await.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for LiveSetupChannel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn signaling_topic(topic: &[u8; 32]) -> Topic {
+    let mut h = blake3::Hasher::new_derive_key("tuna-remote/v1/setup-signaling-overlay");
+    h.update(topic);
+    Topic::from(*h.finalize().as_bytes())
 }
 
 fn overlay_topic(topic: &[u8; 32]) -> Topic {
@@ -302,6 +409,98 @@ mod tests {
             .await
             .unwrap();
         assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn setup_messages_flow_over_live_gossip_before_group_opens() {
+        use crate::pairing::{compute_session_proof, verify_session_proof};
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            bootstrap: vec![],
+        };
+        let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let peer = BootstrapPeer {
+            node_id: a.node_id(),
+            addr: a.bound_addrs().await.unwrap()[0],
+        };
+        let b = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bootstrap: vec![peer],
+            ..cfg
+        })
+        .await
+        .unwrap();
+        let topic = [3u8; 32];
+        let helper = a.setup_channel(topic, PeerRole::Helper).await.unwrap();
+        let sharer = b.setup_channel(topic, PeerRole::Sharer).await.unwrap();
+        let wrong = helper.send(SetupMessage::Offer {
+            from: PeerRole::Sharer,
+            endpoint_id: [0; 32],
+        });
+        assert!(wrong.is_err());
+
+        let t = Duration::from_secs(20);
+        let helper_ep = [1u8; 32];
+        let sharer_ep = [2u8; 32];
+        let key = [9u8; 32];
+        helper
+            .send(SetupMessage::Offer {
+                from: PeerRole::Helper,
+                endpoint_id: helper_ep,
+            })
+            .unwrap();
+        helper
+            .send(SetupMessage::Capabilities {
+                from: PeerRole::Helper,
+                pointer: true,
+                keyboard: true,
+                h264_codecs: vec!["avc1".into()],
+            })
+            .unwrap();
+        helper
+            .send(SetupMessage::ConsentState {
+                from: PeerRole::Helper,
+                view: false,
+                control: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            sharer.recv(t).await,
+            Some(SetupMessage::Offer { endpoint_id, .. }) if endpoint_id == helper_ep
+        ));
+        assert!(matches!(
+            sharer.recv(t).await,
+            Some(SetupMessage::Capabilities { .. })
+        ));
+        assert!(matches!(
+            sharer.recv(t).await,
+            Some(SetupMessage::ConsentState { .. })
+        ));
+        // Sender never receives its own (or same-role) messages.
+        assert!(helper.recv(Duration::from_millis(600)).await.is_none());
+
+        // Proof gating: a forged proof is rejected, the genuine one verifies.
+        let forged = compute_session_proof(&[0u8; 32], PeerRole::Helper, &sharer_ep);
+        helper
+            .send(SetupMessage::SessionProof {
+                from: PeerRole::Helper,
+                proof: forged,
+            })
+            .unwrap();
+        let Some(SetupMessage::SessionProof { proof, .. }) = sharer.recv(t).await else {
+            panic!("expected proof");
+        };
+        assert!(verify_session_proof(&key, PeerRole::Helper, &sharer_ep, &proof).is_err());
+        let good = compute_session_proof(&key, PeerRole::Helper, &sharer_ep);
+        helper
+            .send(SetupMessage::SessionProof {
+                from: PeerRole::Helper,
+                proof: good,
+            })
+            .unwrap();
+        let Some(SetupMessage::SessionProof { proof, .. }) = sharer.recv(t).await else {
+            panic!("expected proof");
+        };
+        verify_session_proof(&key, PeerRole::Helper, &sharer_ep, &proof).unwrap();
     }
 
     #[test]

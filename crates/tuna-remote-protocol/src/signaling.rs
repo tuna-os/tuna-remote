@@ -38,6 +38,18 @@ pub enum SetupMessage {
     SessionProof { from: PeerRole, proof: [u8; 32] },
 }
 
+impl SetupMessage {
+    /// The role that sent this message.
+    pub fn sender(&self) -> PeerRole {
+        match self {
+            Self::Offer { from, .. }
+            | Self::Capabilities { from, .. }
+            | Self::ConsentState { from, .. }
+            | Self::SessionProof { from, .. } => *from,
+        }
+    }
+}
+
 /// Pluggable gossip abstraction keyed by the (confidential) pairing topic.
 pub trait SetupGossip: Send + Sync {
     /// Broadcast `msg` on `topic`; delivered to the *other* role only.
@@ -67,18 +79,9 @@ fn role_idx(r: PeerRole) -> u8 {
     }
 }
 
-fn sender(msg: &SetupMessage) -> PeerRole {
-    match msg {
-        SetupMessage::Offer { from, .. }
-        | SetupMessage::Capabilities { from, .. }
-        | SetupMessage::ConsentState { from, .. }
-        | SetupMessage::SessionProof { from, .. } => *from,
-    }
-}
-
 impl SetupGossip for InMemoryGossip {
     fn publish(&self, topic: [u8; 32], msg: SetupMessage) {
-        let to = match sender(&msg) {
+        let to = match msg.sender() {
             PeerRole::Helper => PeerRole::Sharer,
             PeerRole::Sharer => PeerRole::Helper,
         };
