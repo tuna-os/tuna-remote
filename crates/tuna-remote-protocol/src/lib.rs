@@ -7,6 +7,7 @@
 
 pub mod pairing;
 pub mod record;
+pub mod signaling;
 pub mod state;
 pub mod wire;
 
@@ -27,6 +28,7 @@ pub use record::{
     SessionEndReason, SessionEvent, SessionEventPayload, SessionEventType, SessionIdentityKey,
     SessionLogBuilder,
 };
+pub use signaling::{InMemoryGossip, SetupGossip, SetupMessage};
 pub use state::{ConsentTriad, SessionState, SessionStateMachine, StateError};
 pub use wire::{
     decode_control_frame, decode_video_frame, encode_control_frame, encode_video_frame,

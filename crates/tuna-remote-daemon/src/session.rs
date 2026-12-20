@@ -34,6 +34,9 @@ pub enum SessionError {
     #[error("p2panda boundary error: {0}")]
     Boundary(#[from] tuna_remote_protocol::p2panda_boundary::BoundaryError),
 
+    #[error("session-key proof did not verify; session group not opened")]
+    SessionProofFailed,
+
     #[error("revoke succeeded locally EXCEPT portal closure verification failed: {0}")]
     RevokeVerificationFailed(String),
 }
@@ -144,6 +147,38 @@ impl<P: PortalBackend> DaemonSession<P> {
 
     pub fn dropped_input_attempts(&self) -> u64 {
         self.dropped_input_attempts
+    }
+
+    /// Open the session group only after the peer's session-key proof verifies.
+    /// A bad proof leaves the session without a group and in its prior state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_group_after_proof(
+        &mut self,
+        prover_role: tuna_remote_protocol::PeerRole,
+        received_proof: &[u8; 32],
+        own_endpoint_id: &[u8; 32],
+        sharer_identity: &[u8; 32],
+        helper_identity: &[u8; 32],
+        helper_endpoint: [u8; 32],
+        sharer_endpoint: [u8; 32],
+        peer_chat_x25519: [u8; 32],
+        channel: Option<AuthenticatedChannel>,
+    ) -> Result<(), SessionError> {
+        tuna_remote_protocol::verify_session_proof(
+            &self.session_key,
+            prover_role,
+            own_endpoint_id,
+            received_proof,
+        )
+        .map_err(|_| SessionError::SessionProofFailed)?;
+        self.open_authenticated_group(
+            sharer_identity,
+            helper_identity,
+            helper_endpoint,
+            sharer_endpoint,
+            peer_chat_x25519,
+            channel,
+        )
     }
 
     /// Complete QUIC handshake + open 2-member `p2panda-auth` session group (`CONNECTED`).
@@ -840,5 +875,125 @@ mod tests {
         };
         assert!(!s.handle_remote_input(click).await.unwrap());
         assert_eq!(portal.injected_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn setup_messages_flow_before_media_and_group_opens_only_after_proof() {
+        use tuna_remote_protocol::{
+            compute_session_proof, InMemoryGossip, PeerRole, SetupGossip, SetupMessage,
+        };
+        let gossip = InMemoryGossip::new();
+        let topic = [9u8; 32];
+        let key = [0x44u8; 32];
+        let helper_ep = [1u8; 32];
+        let sharer_ep = [2u8; 32];
+
+        let portal = Arc::new(MockPortalBackend::new());
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let mut sharer =
+            DaemonSession::new_sharer("sr-SIG001".into(), key, false, portal, store).unwrap();
+        let sharer_id = sharer.log_builder.author_public_bytes();
+        let helper_id = SessionIdentityKey::generate().public_bytes();
+        let peer_chat = ChatGroupCipher::generate().unwrap().own_public_bytes();
+
+        // Helper signals offer, capabilities and consent state over gossip.
+        gossip.publish(
+            topic,
+            SetupMessage::Offer {
+                from: PeerRole::Helper,
+                endpoint_id: helper_ep,
+            },
+        );
+        gossip.publish(
+            topic,
+            SetupMessage::Capabilities {
+                from: PeerRole::Helper,
+                pointer: true,
+                keyboard: true,
+                h264_codecs: vec!["h264".into()],
+            },
+        );
+        gossip.publish(
+            topic,
+            SetupMessage::ConsentState {
+                from: PeerRole::Helper,
+                view: false,
+                control: false,
+            },
+        );
+        // A bogus proof arrives first.
+        gossip.publish(
+            topic,
+            SetupMessage::SessionProof {
+                from: PeerRole::Helper,
+                proof: [0; 32],
+            },
+        );
+        gossip.publish(
+            topic,
+            SetupMessage::SessionProof {
+                from: PeerRole::Helper,
+                proof: compute_session_proof(&key, PeerRole::Helper, &sharer_ep),
+            },
+        );
+
+        // Sharer consumes setup messages; no media channel, no group yet.
+        assert!(matches!(
+            gossip.poll(topic, PeerRole::Sharer),
+            Some(SetupMessage::Offer { .. })
+        ));
+        assert!(matches!(
+            gossip.poll(topic, PeerRole::Sharer),
+            Some(SetupMessage::Capabilities { .. })
+        ));
+        assert!(matches!(
+            gossip.poll(topic, PeerRole::Sharer),
+            Some(SetupMessage::ConsentState { .. })
+        ));
+        assert!(sharer.channel.is_none());
+        assert!(sharer.auth_group.is_none());
+
+        let Some(SetupMessage::SessionProof { proof: bad, .. }) =
+            gossip.poll(topic, PeerRole::Sharer)
+        else {
+            panic!("expected proof")
+        };
+        let err = sharer
+            .open_group_after_proof(
+                PeerRole::Helper,
+                &bad,
+                &sharer_ep,
+                &sharer_id,
+                &helper_id,
+                helper_ep,
+                sharer_ep,
+                peer_chat,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, SessionError::SessionProofFailed));
+        assert!(sharer.auth_group.is_none());
+        assert_eq!(sharer.state_machine.state(), SessionState::Discovered);
+
+        let Some(SetupMessage::SessionProof { proof: good, .. }) =
+            gossip.poll(topic, PeerRole::Sharer)
+        else {
+            panic!("expected proof")
+        };
+        sharer
+            .open_group_after_proof(
+                PeerRole::Helper,
+                &good,
+                &sharer_ep,
+                &sharer_id,
+                &helper_id,
+                helper_ep,
+                sharer_ep,
+                peer_chat,
+                None,
+            )
+            .unwrap();
+        assert!(sharer.auth_group.is_some());
+        assert_eq!(sharer.state_machine.state(), SessionState::Connected);
     }
 }
