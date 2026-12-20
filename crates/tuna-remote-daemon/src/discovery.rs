@@ -272,6 +272,29 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
         Err(DiscoveryError::CodeDidNotWork)
     }
 
+    /// Like [`Self::resolve_code`] but bounded by `timeout`. A timeout is a
+    /// failed attempt: it counts against the cap and yields the same uniform error.
+    pub async fn resolve_code_with_timeout(
+        &mut self,
+        raw_code: &str,
+        now_ms: u64,
+        timeout: Duration,
+    ) -> Result<(PairingKeys, InvitationPayload), DiscoveryError> {
+        let topic = PairingCode::parse(raw_code)
+            .ok()
+            .and_then(|c| derive_pairing_keys(&c, self.kdf_params).ok())
+            .map(|k| k.topic);
+        match tokio::time::timeout(timeout, self.resolve_code(raw_code, now_ms)).await {
+            Ok(r) => r,
+            Err(_) => {
+                if let Some(t) = topic {
+                    self.attempt_limiter.record_failure(&t);
+                }
+                Err(DiscoveryError::CodeDidNotWork)
+            }
+        }
+    }
+
     pub async fn withdraw_invitation(&self, topic: [u8; 32]) {
         self.backend.revoke_topic(topic).await;
     }
@@ -487,5 +510,51 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+    }
+
+    /// Backend that never answers, to exercise the timeout path.
+    struct HangingBackend;
+    impl RendezvousBackend for HangingBackend {
+        fn publish_blob<'a>(
+            &'a self,
+            _: [u8; 32],
+            _: Vec<u8>,
+        ) -> BoxFuture<'a, Result<(), DiscoveryError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn psi_lookup<'a>(
+            &'a self,
+            _: HashSet<[u8; 32]>,
+        ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>> {
+            Box::pin(std::future::pending())
+        }
+        fn revoke_topic<'a>(&'a self, _: [u8; 32]) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_timeout_is_uniform_error_counts_attempt_and_does_not_hang() {
+        let mut sharer = DiscoveryService::new(Arc::new(HangingBackend), Argon2Params::TEST_FAST);
+        let topic = tuna_remote_protocol::derive_topic(&PairingCode::parse("7K3Q-9F2M").unwrap());
+        let err = sharer
+            .resolve_code_with_timeout("7K3Q-9F2M", 1_700_000_000_000, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+        assert_eq!(sharer.attempts_for_topic(&topic), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_blob_with_timeout_wrapper_counts_attempt() {
+        let mut sharer =
+            DiscoveryService::new(Arc::new(InMemoryRendezvous::new()), Argon2Params::TEST_FAST);
+        let topic = tuna_remote_protocol::derive_topic(&PairingCode::parse("7K3Q-9F2M").unwrap());
+        let err = sharer
+            .resolve_code_with_timeout("7K3Q-9F2M", 1_700_000_000_000, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), USER_FACING_CODE_ERROR);
+        assert_eq!(sharer.attempts_for_topic(&topic), 1);
     }
 }
