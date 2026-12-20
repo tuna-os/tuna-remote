@@ -12,7 +12,7 @@ env:
 jobs:
   check:
     name: fmt, clippy & test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -38,7 +38,7 @@ jobs:
 
   msrv:
     name: MSRV (1.96)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.96
@@ -46,7 +46,7 @@ jobs:
 
   security-audit:
     name: cargo audit & deny
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -58,7 +58,7 @@ jobs:
 
   coverage:
     name: coverage (cargo-llvm-cov)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -74,7 +74,7 @@ jobs:
 
   flatpak:
     name: flatpak (x86_64)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
@@ -109,7 +109,7 @@ jobs:
   verify:
     name: verify & capture screenshots/video
     needs: flatpak
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     env:
       BUNDLE: TunaOS-Remote-Linux-x86_64.flatpak
