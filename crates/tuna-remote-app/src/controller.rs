@@ -336,6 +336,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn view_failure_notices_are_distinct_and_plain() {
+        let mut locked = SharerUiModel::default();
+        locked.on_locked_screen_blocked();
+        let mut denied = SharerUiModel::default();
+        denied.on_portal_denied();
+        assert!(locked.failure_notice.as_deref().unwrap().contains("locked"));
+        assert!(denied
+            .failure_notice
+            .as_deref()
+            .unwrap()
+            .contains("declined"));
+        assert_ne!(locked.failure_notice, denied.failure_notice);
+    }
+
+    #[test]
     fn capability_rows_map_probe_to_text() {
         use tuna_remote_daemon::tuna_desktop::DesktopFlavor;
         let mut caps = DesktopCapabilities {

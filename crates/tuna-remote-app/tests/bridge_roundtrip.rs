@@ -8,14 +8,14 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tuna_remote_app::bridge::{
     apply_helper_event, apply_sharer_event, delete_local_copy, AddrHint, BridgeDeps, HelperBridge,
-    HelperCommand, HelperEvent, SharerBridge, SharerCommand, SharerEvent,
+    HelperCommand, HelperEvent, SharerBridge, SharerCommand, SharerEvent, ViewDenyKind,
 };
 use tuna_remote_app::{HelperUiModel, SharerUiModel};
 use tuna_remote_daemon::audit::LocalAuditStore;
 use tuna_remote_daemon::discovery::InMemoryRendezvous;
 use tuna_remote_daemon::portal::MockPortalBackend;
 use tuna_remote_daemon::transport::RelayPolicy;
-use tuna_remote_protocol::{Argon2Params, SessionState, USER_FACING_CODE_ERROR};
+use tuna_remote_protocol::{Argon2Params, SessionEventType, SessionState, USER_FACING_CODE_ERROR};
 
 async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
     tokio::time::timeout(Duration::from_secs(15), rx.recv())
@@ -327,4 +327,110 @@ async fn sharer_consumes_portal_pipewire_fd_on_allow_view_and_survives_capture_f
         next(&mut hev).await,
         HelperEvent::Ended { revoked: true, .. }
     ));
+}
+
+/// Drive a pairing up to the sharer's view prompt, with a configurable sharer portal.
+async fn pair_until_prompt(
+    portal: MockPortalBackend,
+) -> (
+    SharerBridge,
+    UnboundedReceiver<SharerEvent>,
+    UnboundedReceiver<HelperEvent>,
+    Arc<LocalAuditStore>,
+    String,
+    HelperBridge,
+) {
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let hint = AddrHint::default();
+    let hstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let sstore = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let mut sdeps = deps(&rv, &sstore, &hint);
+    sdeps.portal = Arc::new(portal);
+    let rt = tokio::runtime::Handle::current();
+    let (helper, mut hev) = HelperBridge::spawn(&rt, deps(&rv, &hstore, &hint));
+    let (sharer, mut sev) = SharerBridge::spawn(&rt, sdeps);
+    helper.send(HelperCommand::NewSession);
+    let HelperEvent::CodeIssued { code, .. } = next(&mut hev).await else {
+        panic!("expected code")
+    };
+    sharer.send(SharerCommand::Connect(code.formatted()));
+    let SharerEvent::PeerConnected { session_id, .. } = next(&mut sev).await else {
+        panic!("expected peer")
+    };
+    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+    (sharer, sev, hev, sstore, session_id, helper)
+}
+
+async fn assert_denied_ends_both_sides(
+    cmd: SharerCommand,
+    portal: MockPortalBackend,
+    expect: ViewDenyKind,
+) -> SharerUiModel {
+    let (sharer, mut sev, mut hev, sstore, sid, _helper) = pair_until_prompt(portal).await;
+    sharer.send(cmd);
+    let mut sm = SharerUiModel::default();
+    let ev = next(&mut sev).await;
+    assert!(
+        matches!(&ev, SharerEvent::ViewDenied(k) if *k == expect),
+        "{ev:?}"
+    );
+    apply_sharer_event(&mut sm, &ev);
+    let ev = next(&mut sev).await;
+    assert!(
+        matches!(&ev, SharerEvent::Ended { result: Ok(()) }),
+        "{ev:?}"
+    );
+    apply_sharer_event(&mut sm, &ev);
+    assert_eq!(sm.state, SessionState::Ended { revoked: false });
+
+    // Helper is told and its session closes too.
+    let mut ended = false;
+    for _ in 0..4 {
+        if let HelperEvent::Ended { revoked, error } = next(&mut hev).await {
+            assert!(!revoked && error.is_none());
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "helper session did not end");
+
+    let events = sstore.load_verified(&sid).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.event_type == SessionEventType::ConsentViewDenied));
+    assert!(events
+        .iter()
+        .any(|e| e.event_type == SessionEventType::SessionEnded));
+    sm
+}
+
+#[tokio::test]
+async fn deny_view_logs_consent_denied_and_ends_session_on_both_sides() {
+    let sm = assert_denied_ends_both_sides(
+        SharerCommand::DenyView,
+        MockPortalBackend::new(),
+        ViewDenyKind::Declined,
+    )
+    .await;
+    assert!(sm.failure_notice.as_deref().unwrap().contains("declined"));
+}
+
+#[tokio::test]
+async fn locked_screen_ends_session_and_surfaces_locked_notice() {
+    let portal = MockPortalBackend::new();
+    portal.set_locked(true);
+    let sm =
+        assert_denied_ends_both_sides(SharerCommand::AllowView, portal, ViewDenyKind::ScreenLocked)
+            .await;
+    assert!(sm.failure_notice.as_deref().unwrap().contains("locked"));
+}
+
+#[tokio::test]
+async fn portal_denial_ends_session_and_surfaces_portal_notice() {
+    let portal = MockPortalBackend::new();
+    portal.set_deny_view(true);
+    let sm =
+        assert_denied_ends_both_sides(SharerCommand::AllowView, portal, ViewDenyKind::PortalDenied)
+            .await;
+    assert!(sm.failure_notice.as_deref().unwrap().contains("declined"));
 }

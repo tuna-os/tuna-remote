@@ -14,8 +14,8 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tuna_remote_daemon::audit::{AuditError, LocalAuditStore};
 use tuna_remote_daemon::discovery::{DiscoveryService, RendezvousBackend};
-use tuna_remote_daemon::portal::PortalBackend;
-use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
+use tuna_remote_daemon::portal::{PortalBackend, PortalError};
+use tuna_remote_daemon::session::{now_unix_ms, DaemonSession, SessionError};
 use tuna_remote_daemon::transport::{
     endpoint_addr_from_bytes, AuthenticatedChannel, EndpointAddr, RelayPolicy, SessionEndpoint,
 };
@@ -109,6 +109,18 @@ pub enum SharerCommand {
     Revoke,
 }
 
+/// Why view consent did not start; the session is ended in every case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewDenyKind {
+    /// The sharer pressed "Don't share" in the app.
+    Declined,
+    /// The system portal dialog was declined.
+    PortalDenied,
+    /// The screen is locked, so the portal refused to start a screencast.
+    ScreenLocked,
+    Other(String),
+}
+
 #[derive(Debug)]
 pub enum SharerEvent {
     CodeRejected(String),
@@ -117,7 +129,7 @@ pub enum SharerEvent {
         helper_endpoint: [u8; 32],
     },
     ViewGranted,
-    ViewDenied(String),
+    ViewDenied(ViewDenyKind),
     ControlRequested,
     ControlGranted,
     ControlDenied,
@@ -643,17 +655,22 @@ where
                         capture.maybe_start(&*portal, grant.pipewire_node_id, ev).await;
                     }
                     Err(e) => {
-                        let _ = chan.send_control(&ControlMessage::ViewConsent {
-                            granted: false, reason: "declined".into(),
-                        }).await;
-                        let _ = ev.send(SharerEvent::ViewDenied(err(e)));
+                        // `grant_view_consent` already logged `consent.view.denied`.
+                        let kind = match &e {
+                            SessionError::Portal(PortalError::ScreenLocked) => ViewDenyKind::ScreenLocked,
+                            SessionError::Portal(PortalError::UserDenied) => ViewDenyKind::PortalDenied,
+                            other => ViewDenyKind::Other(other.to_string()),
+                        };
+                        capture.stop();
+                        let _ = ev.send(SharerEvent::ViewDenied(kind));
+                        break end_after_view_denied(&mut sess, &mut chan).await;
                     }
                 },
                 Some(SharerCommand::DenyView) => {
-                    chan.send_control(&ControlMessage::ViewConsent {
-                        granted: false, reason: "declined".into(),
-                    }).await.map_err(err)?;
-                    let _ = ev.send(SharerEvent::ViewDenied("You declined screen sharing.".into()));
+                    let logged = sess.deny_view_consent("sharer declined").map_err(err);
+                    let _ = ev.send(SharerEvent::ViewDenied(ViewDenyKind::Declined));
+                    let ended = end_after_view_denied(&mut sess, &mut chan).await;
+                    break logged.and(ended);
                 }
                 Some(SharerCommand::GrantControl) => match sess.grant_control_consent().await {
                     Ok(()) => {
@@ -730,6 +747,29 @@ where
     Ok(true)
 }
 
+/// Tell the helper view was declined, then close the session cleanly.
+async fn end_after_view_denied<P: PortalBackend>(
+    sess: &mut DaemonSession<P>,
+    chan: &mut AuthenticatedChannel,
+) -> Result<(), String> {
+    let _ = chan
+        .send_control(&ControlMessage::ViewConsent {
+            granted: false,
+            reason: "declined".into(),
+        })
+        .await;
+    let _ = chan
+        .send_control(&ControlMessage::SessionEnd {
+            revoked: false,
+            reason: "sharer declined screen sharing".into(),
+        })
+        .await;
+    close_after_peer_ack(chan).await;
+    sess.end_cleanly(SessionEndReason::SharerEnded)
+        .await
+        .map_err(err)
+}
+
 /// Fold a bridge event into the helper UI model.
 pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
     match e {
@@ -776,9 +816,19 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
             m.state = SessionState::Viewing;
             m.pending_view_prompt = false;
         }
-        SharerEvent::ViewDenied(msg) => {
+        SharerEvent::ViewDenied(kind) => {
             m.pending_view_prompt = false;
-            m.failure_notice = Some(msg.clone());
+            match kind {
+                ViewDenyKind::ScreenLocked => m.on_locked_screen_blocked(),
+                ViewDenyKind::PortalDenied => m.on_portal_denied(),
+                ViewDenyKind::Declined => {
+                    m.failure_notice =
+                        Some("You declined screen sharing. The session has ended.".into())
+                }
+                ViewDenyKind::Other(e) => m.failure_notice = Some(e.clone()),
+            }
+            // Denial is a normal end, not a revocation.
+            m.state = SessionState::Ended { revoked: false };
         }
         SharerEvent::ControlRequested => m.pending_control_prompt = true,
         SharerEvent::ControlGranted => {
@@ -788,7 +838,17 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
         SharerEvent::ControlDenied => m.pending_control_prompt = false,
         SharerEvent::RemoteInputReceived => {}
         SharerEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Helper", text, *ts_ms),
-        SharerEvent::Ended { result } => m.on_revoke_result(result.clone()),
+        SharerEvent::Ended { result } => {
+            if m.state == (SessionState::Ended { revoked: false }) {
+                if let Err(e) = result {
+                    m.failure_notice = Some(format!(
+                        "Session ended, but cleanup could not be verified ({e})."
+                    ));
+                }
+            } else {
+                m.on_revoke_result(result.clone());
+            }
+        }
         SharerEvent::Failed(msg) => m.failure_notice = Some(msg.clone()),
     }
 }
