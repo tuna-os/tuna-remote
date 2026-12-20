@@ -57,6 +57,9 @@ pub enum BoundaryError {
     #[error("p2panda-net error: {0}")]
     Network(String),
 
+    #[error("session record sync did not finish with the group member in time")]
+    SyncTimeout,
+
     #[error("p2panda-store SQLite error: {0}")]
     Store(String),
 }
