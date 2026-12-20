@@ -14,16 +14,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use p2panda_core::{SigningKey, Topic, VerifyingKey};
+use p2panda_core::{Body, Header, Operation, SigningKey, Topic, VerifyingKey};
 use p2panda_net::addrs::NodeInfo;
 use p2panda_net::iroh_endpoint::IrohConfig;
+use p2panda_net::sync::authoriser::{BlockListMode, SyncBlockList};
 use p2panda_net::utils::from_verifying_key;
-use p2panda_net::{AddressBook, Discovery, Endpoint, Gossip};
+use p2panda_net::{AddressBook, Discovery, Endpoint, Gossip, LogSync};
+use p2panda_store::operations::OperationStore;
+use p2panda_store::topics::TopicStore;
+use p2panda_store::{SqliteStoreBuilder, Transaction};
+use p2panda_sync::protocols::TopicLogSyncEvent;
+use p2panda_sync::FromSync;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use super::{BoundaryError, ConfidentialTopic};
 use crate::pairing::PeerRole;
+use crate::record::SessionEvent;
 use crate::signaling::SetupMessage;
 
 const TAG_REQUEST: u8 = 1;
@@ -117,6 +124,7 @@ struct Holder {
 /// A running p2panda-net node used as a confidential rendezvous.
 pub struct LiveRendezvousNode {
     node_id: VerifyingKey,
+    signing_key: SigningKey,
     address_book: AddressBook,
     endpoint: Endpoint,
     _discovery: Discovery,
@@ -128,6 +136,7 @@ impl LiveRendezvousNode {
     pub async fn spawn(config: LiveNodeConfig) -> Result<Arc<Self>, BoundaryError> {
         let signing_key = SigningKey::generate();
         let node_id = signing_key.verifying_key();
+        let log_key = signing_key.clone();
         let address_book = AddressBook::builder().spawn().await.map_err(net_err)?;
         for peer in &config.bootstrap {
             let id =
@@ -159,6 +168,7 @@ impl LiveRendezvousNode {
             .map_err(net_err)?;
         Ok(Arc::new(Self {
             node_id,
+            signing_key: log_key,
             address_book,
             endpoint,
             _discovery: discovery,
@@ -284,6 +294,101 @@ impl LiveRendezvousNode {
         })
     }
 
+    /// Replicate the signed session record with the remote group member over
+    /// `p2panda-sync` (log sync on `p2panda-net`), returning the remote's events
+    /// ordered by `seq`.
+    ///
+    /// Both members call this concurrently. The sync topic is derived from the
+    /// pairing `topic` and `session_id` under its own domain (distinct from the
+    /// rendezvous and signaling overlays), and sessions are accepted only with
+    /// `remote_identity` (the remote node id from the verified session proof);
+    /// any other peer is rejected. Returns `SyncTimeout` if no sync with the
+    /// member finishes within `timeout`. Events are *not* trusted: callers must
+    /// run `verify_event_chain` (the daemon does, via `AuditStore::sync_peer_events`).
+    pub async fn sync_session_record(
+        &self,
+        topic: [u8; 32],
+        session_id: &str,
+        local_events: &[SessionEvent],
+        remote_identity: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<Vec<SessionEvent>, BoundaryError> {
+        let remote =
+            VerifyingKey::from_bytes(remote_identity).map_err(|_| BoundaryError::InvalidKey)?;
+        let sync_topic = record_sync_topic(&topic, session_id);
+        let store = SqliteStoreBuilder::memory()
+            .build()
+            .await
+            .map_err(|e| BoundaryError::Store(e.to_string()))?;
+
+        // One p2panda operation per event, chained by backlink, in log 0.
+        let log_id: u64 = 0;
+        let mut backlink = None;
+        for (seq, ev) in local_events.iter().enumerate() {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(ev, &mut bytes).map_err(net_err)?;
+            let body = Body::from_bytes(&bytes);
+            let header = Header::builder()
+                .seq_num(seq as u32)
+                .backlink(backlink)
+                .body(&body)
+                .build(&self.signing_key, ());
+            let op = Operation::from_parts(header, Some(body));
+            backlink = Some(op.hash);
+            let permit = store.begin().await.map_err(net_err)?;
+            OperationStore::insert_operation_tx(&store, &op.hash, &op, &log_id)
+                .await
+                .map_err(net_err)?;
+            store.commit(permit).await.map_err(net_err)?;
+        }
+        let permit = store.begin().await.map_err(net_err)?;
+        TopicStore::associate_tx(&store, &sync_topic, &self.node_id, &log_id)
+            .await
+            .map_err(net_err)?;
+        store.commit(permit).await.map_err(net_err)?;
+
+        let allow = SyncBlockList::with_mode(BlockListMode::Restrictive);
+        allow.allow(remote).await;
+        let log_sync: LogSync<_, u64, ()> =
+            LogSync::builder(store, self.endpoint.clone(), self.gossip.clone())
+                .hooks(allow)
+                .spawn()
+                .await
+                .map_err(net_err)?;
+        let handle = log_sync.stream(sync_topic, false).await.map_err(net_err)?;
+        let mut sub = handle.subscribe().await.map_err(net_err)?;
+
+        let mut received: Vec<SessionEvent> = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let outcome = loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break Err(BoundaryError::SyncTimeout),
+                m = sub.next() => match m {
+                    Some(Ok(FromSync { remote: from, event, .. })) if from == remote => match event {
+                        TopicLogSyncEvent::OperationReceived { operation, .. }
+                            if operation.header.verifying_key == remote =>
+                        {
+                            if let Some(body) = &operation.body {
+                                let ev = ciborium::from_reader::<SessionEvent, _>(body.to_bytes().as_slice())
+                                    .map_err(net_err)?;
+                                received.push(ev);
+                            }
+                        }
+                        TopicLogSyncEvent::SyncFinished { .. } => break Ok(()),
+                        _ => {}
+                    },
+                    Some(_) => {}
+                    None => break Err(BoundaryError::SyncTimeout),
+                },
+            }
+        };
+        let _ = handle.close().await;
+        outcome?;
+        received.sort_by_key(|e| e.seq);
+        received.dedup_by_key(|e| e.seq);
+        Ok(received)
+    }
+
     /// Ask the overlay for blobs under `topic`, collecting until `timeout`
     /// (returns early once at least one blob arrived).
     pub async fn lookup(
@@ -356,6 +461,13 @@ impl Drop for LiveSetupChannel {
 fn signaling_topic(topic: &[u8; 32]) -> Topic {
     let mut h = blake3::Hasher::new_derive_key("tuna-remote/v1/setup-signaling-overlay");
     h.update(topic);
+    Topic::from(*h.finalize().as_bytes())
+}
+
+fn record_sync_topic(topic: &[u8; 32], session_id: &str) -> Topic {
+    let mut h = blake3::Hasher::new_derive_key("tuna-remote/v1/session-record-sync");
+    h.update(topic);
+    h.update(session_id.as_bytes());
     Topic::from(*h.finalize().as_bytes())
 }
 
@@ -501,6 +613,77 @@ mod tests {
             panic!("expected proof");
         };
         verify_session_proof(&key, PeerRole::Helper, &sharer_ep, &proof).unwrap();
+    }
+
+    fn session_log(sid: &str, n: usize) -> Vec<SessionEvent> {
+        use crate::record::{SessionEventPayload, SessionIdentityKey, SessionLogBuilder};
+        let mut b = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+        (0..n)
+            .map(|i| {
+                b.append(
+                    i as u64,
+                    SessionEventPayload::ConsentViewRequested {
+                        session_id: sid.into(),
+                    },
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_record_syncs_over_p2panda_sync_and_rejects_outsiders() {
+        use crate::record::verify_event_chain;
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            bootstrap: vec![],
+        };
+        let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let peer = BootstrapPeer {
+            node_id: a.node_id(),
+            addr: a.bound_addrs().await.unwrap()[0],
+        };
+        let cfg2 = LiveNodeConfig {
+            bootstrap: vec![peer],
+            ..cfg
+        };
+        let b = LiveRendezvousNode::spawn(cfg2.clone()).await.unwrap();
+        let topic = [5u8; 32];
+        let sid = "sess-1";
+        let a_log = session_log(sid, 3);
+        let b_log = session_log(sid, 2);
+        let t = Duration::from_secs(30);
+        let (a_id, b_id) = (a.node_id(), b.node_id());
+
+        let (a_got, b_got) = tokio::join!(
+            a.sync_session_record(topic, sid, &a_log, &b_id, t),
+            b.sync_session_record(topic, sid, &b_log, &a_id, t),
+        );
+        let (a_got, b_got) = (a_got.unwrap(), b_got.unwrap());
+        assert_eq!(a_got, b_log);
+        assert_eq!(b_got, a_log);
+        verify_event_chain(sid, &a_got).unwrap();
+
+        // A tampered peer log still travels, but verification rejects it.
+        let mut tampered = a_log.clone();
+        tampered[1].ts += 1;
+        let (_, got) = tokio::join!(
+            a.sync_session_record(topic, "sess-2", &tampered, &b_id, t),
+            b.sync_session_record(topic, "sess-2", &b_log, &a_id, t),
+        );
+        let got = got.unwrap();
+        assert_eq!(got, tampered);
+        assert!(verify_event_chain(sid, &got).is_err());
+
+        // A non-member `c` cannot sync with `a`, which only accepts `b`.
+        let c = LiveRendezvousNode::spawn(cfg2).await.unwrap();
+        let short = Duration::from_secs(6);
+        let (a_res, c_res) = tokio::join!(
+            a.sync_session_record(topic, "sess-3", &a_log, &b_id, short),
+            c.sync_session_record(topic, "sess-3", &a_log, &a_id, short),
+        );
+        assert!(matches!(a_res, Err(BoundaryError::SyncTimeout)));
+        assert!(matches!(c_res, Err(BoundaryError::SyncTimeout)));
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use rusqlite::{params, Connection};
 use thiserror::Error;
+use tuna_remote_protocol::p2panda_boundary::live::LiveRendezvousNode;
 use tuna_remote_protocol::p2panda_boundary::ChatGroupCipher;
 use tuna_remote_protocol::{
     compare_peer_logs, encode_canonical_cbor, verify_event_chain, LogComparison, RecordVerifyError,
@@ -23,6 +24,9 @@ pub enum AuditError {
 
     #[error("audit verification failed: {0}")]
     Verify(#[from] RecordVerifyError),
+
+    #[error("session record sync failed: {0}")]
+    Sync(String),
 
     #[error("chat encryption/decryption failed: {0}")]
     ChatCrypto(String),
@@ -145,6 +149,25 @@ impl LocalAuditStore {
             self.append_event(ev)?;
         }
         Ok(cmp)
+    }
+
+    /// Replicate this session's record with the remote group member over
+    /// `p2panda-sync` (via the protocol crate), then verify and store what arrived.
+    /// Tampered peer logs are rejected by `verify_event_chain`; nothing is stored.
+    pub async fn sync_session_record(
+        &self,
+        node: &LiveRendezvousNode,
+        topic: [u8; 32],
+        session_id: &str,
+        remote_identity: &[u8; 32],
+        timeout: std::time::Duration,
+    ) -> Result<LogComparison, AuditError> {
+        let local = self.load_verified(session_id)?;
+        let peer = node
+            .sync_session_record(topic, session_id, &local, remote_identity, timeout)
+            .await
+            .map_err(|e| AuditError::Sync(e.to_string()))?;
+        self.sync_peer_events(session_id, &peer)
     }
 
     /// List all local sessions with verification status.
@@ -367,5 +390,63 @@ mod tests {
         ));
         // Local copy is untouched by the rejected sync.
         assert_eq!(local.load_verified(sid).unwrap(), evs);
+    }
+
+    #[tokio::test]
+    async fn record_sync_over_live_node_verifies_and_rejects_tampering() {
+        use tuna_remote_protocol::p2panda_boundary::live::{
+            BootstrapPeer, LiveNodeConfig, LiveRendezvousNode,
+        };
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            bootstrap: vec![],
+        };
+        let na = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let peer = BootstrapPeer {
+            node_id: na.node_id(),
+            addr: na.bound_addrs().await.unwrap()[0],
+        };
+        let nb = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bootstrap: vec![peer],
+            ..cfg
+        })
+        .await
+        .unwrap();
+        let sid = "sr-SYNC01";
+        let mk = |ts| {
+            let mut l = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+            l.append(
+                ts,
+                SessionEventPayload::CodeIssued {
+                    session_id: sid.into(),
+                    expires_at: ts + 1,
+                },
+            )
+            .unwrap()
+        };
+        let (ea, eb) = (mk(1), mk(2));
+        let (sa, sb) = (
+            LocalAuditStore::open_in_memory().unwrap(),
+            LocalAuditStore::open_in_memory().unwrap(),
+        );
+        sa.append_event(&ea).unwrap();
+        sb.append_event(&eb).unwrap();
+        let (ida, idb) = (na.node_id(), nb.node_id());
+        let t = std::time::Duration::from_secs(30);
+        let (ra, rb) = tokio::join!(
+            sa.sync_session_record(&na, [1; 32], sid, &idb, t),
+            sb.sync_session_record(&nb, [1; 32], sid, &ida, t),
+        );
+        ra.unwrap();
+        rb.unwrap();
+        assert_eq!(sa.load_verified(sid).unwrap().len(), 2);
+        assert_eq!(sb.load_verified(sid).unwrap().len(), 2);
+
+        // A peer log with a tampered event is rejected and not stored.
+        let mut bad = eb.clone();
+        bad.ts = 99;
+        let sc = LocalAuditStore::open_in_memory().unwrap();
+        assert!(sc.sync_peer_events(sid, &[bad]).is_err());
+        assert!(sc.load_verified(sid).unwrap().is_empty());
     }
 }
