@@ -287,6 +287,12 @@ daemon is in and what the user sees.
    laptop exceeds 400 ms. **The slowest-hardware measurement is pending
    and tracked in #19**; these values are unmeasured defaults
    (target 150-300 ms) and will be updated here once measured.
+   To measure, run on the slowest target hardware (or a VM/hardware
+   run) and post the output on #19:
+   `cargo run --release -p tuna-remote-protocol --example argon2_bench`.
+   If the `DEFAULT_MVP` median is over 400 ms, a follow-up switches
+   `DEFAULT_MVP` to `LOW_SPEC_FALLBACK` and updates these docs and the
+   pinned test vectors.
 3. **Endpoint key rotation (#4).** **Fresh iroh endpoint key per
    session.** Prevents relay correlation across sessions; UI verifies
    identity via `session_id` + endpoint fingerprint.
