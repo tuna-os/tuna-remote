@@ -100,7 +100,7 @@ jobs:
           arch: x86_64
           cache-key: tuna-remote-flatpak-x86_64-${{ hashFiles('Cargo.lock') }}
           upload-artifact: false
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: TunaOS-Remote-Linux-x86_64.flatpak
           path: TunaOS-Remote-Linux-x86_64.flatpak
@@ -116,7 +116,7 @@ jobs:
       APP: org.tunaos.Remote
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: TunaOS-Remote-Linux-x86_64.flatpak
       - name: Install bundle and capture dependencies
@@ -150,7 +150,7 @@ jobs:
             -vf "fps=10,scale=800:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" \
             screenshots/tuna-remote-demo.gif
           ls -lh screenshots/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: tuna-remote-screenshots
