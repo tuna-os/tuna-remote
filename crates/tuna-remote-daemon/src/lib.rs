@@ -21,7 +21,8 @@ pub use discovery::{
     DiscoveryError, DiscoveryService, InMemoryRendezvous, P2pandaNetRendezvous, RendezvousBackend,
 };
 pub use media::{
-    select_h264_encoder_description, validate_untrusted_video_packet, DecodedFrame, MediaError,
+    select_h264_decoder, select_h264_encoder_description, validate_untrusted_video_packet,
+    DecodedFrame, MediaError,
 };
 pub use portal::{AshpdPortalBackend, MockPortalBackend, PortalBackend, PortalError, PortalGrant};
 pub use session::{now_unix_ms, DaemonSession, SessionError};
