@@ -21,8 +21,8 @@ use tuna_remote_daemon::transport::{
     SessionEndpoint, TransportError,
 };
 use tuna_remote_protocol::{
-    Argon2Params, ControlMessage, InvitationPayload, PairingCode, SessionEndReason, SessionState,
-    VideoFramePacket, PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
+    Argon2Params, ControlMessage, InvitationPayload, PairingCode, SessionEndReason, SessionEvent,
+    SessionEventType, SessionState, VideoFramePacket, PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
 };
 
 use crate::controller::{HelperUiModel, SharerUiModel};
@@ -93,6 +93,8 @@ pub enum HelperEvent {
         error: Option<String>,
     },
     Failed(String),
+    /// Follows `Ended`: the other side's last log events have arrived, or will not.
+    LogComplete,
 }
 
 #[derive(Debug)]
@@ -145,6 +147,8 @@ pub enum SharerEvent {
         result: Result<(), String>,
     },
     Failed(String),
+    /// Follows `Ended`: the other side's last log events have arrived, or will not.
+    LogComplete,
 }
 
 /// Handle used by the UI to drive the helper-side session task.
@@ -266,17 +270,91 @@ impl PeerEventLimit {
     }
 }
 
-/// Tell the peer that the session is over, wait briefly for it to hang up so that it
-/// reads the message before the connection is torn down, then close.
+/// Send the peer what was added to this side's log, in order.
+async fn send_log<P: PortalBackend>(
+    sess: &mut DaemonSession<P>,
+    chan: &mut AuthenticatedChannel,
+) -> Result<(), String> {
+    for event in sess.log_builder.take_unsent() {
+        let msg = if event.event_type == SessionEventType::ChatMessage {
+            ControlMessage::ChatSync { event }
+        } else {
+            ControlMessage::AuditSyncBatch {
+                events: vec![event],
+            }
+        };
+        chan.send_control(&msg).await.map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Store log events from the peer. Each one counts against the message limit.
+fn receive_log<P: PortalBackend>(
+    sess: &mut DaemonSession<P>,
+    limit: &mut PeerEventLimit,
+    events: &[SessionEvent],
+) -> Result<(), String> {
+    for event in events {
+        limit.check()?;
+        sess.receive_peer_event(event).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Exchange the last log events and close the connection. Both sides send `SessionEnd`
+/// after their last event; whoever has the other's hangs up.
 ///
-/// Call this only after the local teardown: the peer decides how long it takes.
-async fn notify_end_and_close(chan: &mut AuthenticatedChannel, end: ControlMessage) {
-    let _ = chan.send_control(&end).await;
+/// Call this only after the local teardown: the peer decides how long it takes, up to two
+/// seconds.
+async fn say_goodbye<P: PortalBackend>(
+    sess: &mut DaemonSession<P>,
+    chan: &mut AuthenticatedChannel,
+    limit: &mut PeerEventLimit,
+    end: Goodbye,
+) {
+    let _ = send_log(sess, chan).await;
+    let _ = chan.send_control(&end.message).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while chan.recv_control().await.is_ok() {}
+        while let Ok(msg) = chan.recv_control().await {
+            let stored = match msg {
+                ControlMessage::SessionEnd { .. } if !end.peer_ended_first => return,
+                ControlMessage::AuditSyncBatch { events } => receive_log(sess, limit, &events),
+                ControlMessage::ChatSync { event } => receive_log(sess, limit, &[event]),
+                _ => Ok(()),
+            };
+            if stored.is_err() {
+                return;
+            }
+        }
     })
     .await;
     chan.close(b"session ended");
+}
+
+/// The message with which this side ends the session.
+struct Goodbye {
+    message: ControlMessage,
+    /// The peer has sent its `SessionEnd` already, so this one is the answer.
+    peer_ended_first: bool,
+}
+
+impl Goodbye {
+    fn new(revoked: bool, reason: &str) -> Self {
+        Self {
+            message: ControlMessage::SessionEnd {
+                revoked,
+                reason: reason.into(),
+            },
+            peer_ended_first: false,
+        }
+    }
+
+    fn answer(revoked: bool) -> Self {
+        Self {
+            peer_ended_first: true,
+            ..Self::new(revoked, "peer ended session")
+        }
+    }
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -385,16 +463,14 @@ where
     chan.spawn_video_receiver(vtx);
 
     let mut limit = PeerEventLimit::new();
-    let mut ended_by_us = None;
+    let mut goodbye = None;
     let outcome: Result<(bool, Option<String>), String> = async { Ok(loop {
-        tokio::select! {
+        send_log(&mut sess, &mut chan).await?;
+tokio::select! {
             c = cmds.recv() => match c {
                 Some(HelperCommand::End) | None => {
                     let error = sess.revoke("helper ended session").await.err().map(err);
-                    ended_by_us = Some(ControlMessage::SessionEnd {
-                        revoked: true,
-                        reason: "helper ended session".into(),
-                    });
+                    goodbye = Some(Goodbye::new(true, "helper ended session"));
                     break (true, error);
                 }
                 Some(HelperCommand::RequestControl) => {
@@ -403,8 +479,8 @@ where
                     }
                 }
                 Some(HelperCommand::SendChat(text)) => {
-                    let e = sess.send_encrypted_chat(&text).map_err(err)?;
-                    chan.send_control(&ControlMessage::ChatSync { event: e }).await.map_err(err)?;
+                    // `send_log` delivers it.
+sess.send_encrypted_chat(&text).map_err(err)?;
                 }
                 Some(HelperCommand::Input(e)) => {
                     if sess.state_machine.state() == SessionState::Controlling {
@@ -440,19 +516,22 @@ where
                     let _ = ev.send(HelperEvent::ControlResponse(granted));
                 }
                 Ok(ControlMessage::ChatSync { event }) => {
-                    limit.check()?;
+                    receive_log(&mut sess, &mut limit, std::slice::from_ref(&event))?;
                     if let Ok(text) = sess.decrypt_received_chat(&event) {
                         let _ = ev.send(HelperEvent::Chat { text, ts_ms: now_unix_ms() });
                     }
                 }
                 Ok(ControlMessage::SessionEnd { revoked, .. }) => {
-                    chan.close(b"peer ended");
+                    goodbye = Some(Goodbye::answer(revoked));
                     let r = if revoked {
                         sess.revoke("sharer revoked session").await
                     } else {
                         sess.end_cleanly(SessionEndReason::SharerEnded).await
                     };
                     break (revoked, r.err().map(err));
+                }
+                Ok(ControlMessage::AuditSyncBatch { events }) => {
+                    receive_log(&mut sess, &mut limit, &events)?;
                 }
                 Ok(_) => {}
                 Err(e) => return Err(format!("Connection lost: {e}")),
@@ -470,8 +549,9 @@ where
         }
     };
     let _ = ev.send(HelperEvent::Ended { revoked, error });
-    if let Some(end) = ended_by_us {
-        notify_end_and_close(&mut chan, end).await;
+    if let Some(end) = goodbye {
+        say_goodbye(&mut sess, &mut chan, &mut limit, end).await;
+        let _ = ev.send(HelperEvent::LogComplete);
     }
     ep.close_and_zeroize_async().await;
     Ok(true)
@@ -702,19 +782,17 @@ where
     let mut limit = PeerEventLimit::new();
     // Separate: moving the mouse is allowed to exceed the rate.
     let mut input_notices = PeerEventLimit::new();
-    // Set when this side ends the session: what to tell the helper, after the teardown.
-    let mut ended_by_us = None;
+    // Set when the session ends in order: what to tell the helper, after the teardown.
+    let mut goodbye = None;
     let outcome: Result<Result<(), String>, String> = async { Ok(loop {
-        tokio::select! {
+        send_log(&mut sess, &mut chan).await?;
+tokio::select! {
             c = cmds.recv() => match c {
                 Some(SharerCommand::Revoke) | None => {
                     capture.stop();
                     video.stop();
                     let result = sess.revoke("sharer revoked session").await.map_err(err);
-                    ended_by_us = Some(ControlMessage::SessionEnd {
-                        revoked: true,
-                        reason: "sharer revoked session".into(),
-                    });
+                    goodbye = Some(Goodbye::new(true, "sharer revoked session"));
                     break result;
                 }
                 Some(SharerCommand::AllowView) => match sess.grant_view_consent(None).await {
@@ -736,7 +814,7 @@ where
                         video.stop();
                         let _ = ev.send(SharerEvent::ViewDenied(kind));
                         let ended = sess.end_cleanly(SessionEndReason::SharerEnded).await;
-                        ended_by_us = Some(view_denied(&mut chan).await);
+                        goodbye = Some(view_denied(&mut chan).await);
                         break ended.map_err(err);
                     }
                 },
@@ -744,7 +822,7 @@ where
                     let logged = sess.deny_view_consent("sharer declined").map_err(err);
                     let _ = ev.send(SharerEvent::ViewDenied(ViewDenyKind::Declined));
                     let ended = sess.end_cleanly(SessionEndReason::SharerEnded).await;
-                    ended_by_us = Some(view_denied(&mut chan).await);
+                    goodbye = Some(view_denied(&mut chan).await);
                     break logged.and(ended.map_err(err));
                 }
                 Some(SharerCommand::GrantControl) => match sess.grant_control_consent().await {
@@ -766,8 +844,8 @@ where
                     let _ = ev.send(SharerEvent::ControlDenied);
                 }
                 Some(SharerCommand::SendChat(text)) => {
-                    let e = sess.send_encrypted_chat(&text).map_err(err)?;
-                    chan.send_control(&ControlMessage::ChatSync { event: e }).await.map_err(err)?;
+                    // `send_log` delivers it.
+sess.send_encrypted_chat(&text).map_err(err)?;
                 }
                 Some(SharerCommand::SendVideo(pkt)) => {
                     if matches!(
@@ -795,7 +873,7 @@ where
                     }
                 }
                 Ok(ControlMessage::ChatSync { event }) => {
-                    limit.check()?;
+                    receive_log(&mut sess, &mut limit, std::slice::from_ref(&event))?;
                     if let Ok(text) = sess.decrypt_received_chat(&event) {
                         let _ = ev.send(SharerEvent::Chat { text, ts_ms: now_unix_ms() });
                     }
@@ -810,8 +888,11 @@ where
                 Ok(ControlMessage::SessionEnd { .. }) => {
                     capture.stop();
                     video.stop();
-                    chan.close(b"peer ended");
+                    goodbye = Some(Goodbye::answer(false));
                     break sess.end_cleanly(SessionEndReason::HelperEnded).await.map_err(err);
+                }
+                Ok(ControlMessage::AuditSyncBatch { events }) => {
+                    receive_log(&mut sess, &mut limit, &events)?;
                 }
                 Ok(_) => {}
                 Err(e) => return Err(format!("Connection lost: {e}")),
@@ -831,25 +912,23 @@ where
         }
     };
     let _ = ev.send(SharerEvent::Ended { result });
-    if let Some(end) = ended_by_us {
-        notify_end_and_close(&mut chan, end).await;
+    if let Some(end) = goodbye {
+        say_goodbye(&mut sess, &mut chan, &mut limit, end).await;
+        let _ = ev.send(SharerEvent::LogComplete);
     }
     ep.close_and_zeroize_async().await;
     Ok(true)
 }
 
 /// Tell the helper that view was declined. Returns the message that ends the session.
-async fn view_denied(chan: &mut AuthenticatedChannel) -> ControlMessage {
+async fn view_denied(chan: &mut AuthenticatedChannel) -> Goodbye {
     let _ = chan
         .send_control(&ControlMessage::ViewConsent {
             granted: false,
             reason: "declined".into(),
         })
         .await;
-    ControlMessage::SessionEnd {
-        revoked: false,
-        reason: "sharer declined screen sharing".into(),
-    }
+    Goodbye::new(false, "sharer declined screen sharing")
 }
 
 /// Fold a bridge event into the helper UI model.
@@ -880,6 +959,7 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
             });
         }
         HelperEvent::Failed(msg) => m.status_banner = Some(msg.clone()),
+        HelperEvent::LogComplete => {}
     }
 }
 
@@ -932,6 +1012,7 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
             }
         }
         SharerEvent::Failed(msg) => m.failure_notice = Some(msg.clone()),
+        SharerEvent::LogComplete => {}
     }
 }
 

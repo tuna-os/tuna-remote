@@ -37,6 +37,9 @@ pub enum SessionError {
     #[error("session-key proof did not verify; session group not opened")]
     SessionProofFailed,
 
+    #[error("the other side's session log was refused: {0}")]
+    PeerLog(String),
+
     #[error("revoke succeeded locally EXCEPT portal closure verification failed: {0}")]
     RevokeVerificationFailed(String),
 }
@@ -55,6 +58,18 @@ pub struct DaemonSession<P: PortalBackend> {
     pub channel: Option<AuthenticatedChannel>,
     session_key: [u8; 32],
     dropped_input_attempts: u64,
+    peer_log: Option<PeerLog>,
+}
+
+/// Disk space that the peer's part of one session record may take up.
+const MAX_PEER_LOG_BYTES: usize = 32 * 1024 * 1024;
+
+/// How far the peer's own log has been received. Its next event must continue from here.
+struct PeerLog {
+    identity: [u8; 32],
+    next_seq: u64,
+    last_hash: Option<[u8; 32]>,
+    bytes: usize,
 }
 
 impl<P: PortalBackend> DaemonSession<P> {
@@ -98,6 +113,7 @@ impl<P: PortalBackend> DaemonSession<P> {
                 channel: None,
                 session_key,
                 dropped_input_attempts: 0,
+                peer_log: None,
             },
             code,
         ))
@@ -138,6 +154,7 @@ impl<P: PortalBackend> DaemonSession<P> {
             channel: None,
             session_key,
             dropped_input_attempts: 0,
+            peer_log: None,
         })
     }
 
@@ -195,6 +212,17 @@ impl<P: PortalBackend> DaemonSession<P> {
         self.chat_cipher.set_peer_public_bytes(peer_chat_x25519)?;
         let group = SessionAuthGroup::open(sharer_identity, helper_identity)?;
         self.auth_group = Some(group);
+        let own = self.log_builder.author_public_bytes();
+        self.peer_log = Some(PeerLog {
+            identity: if own == *helper_identity {
+                *sharer_identity
+            } else {
+                *helper_identity
+            },
+            next_seq: 0,
+            last_hash: None,
+            bytes: 0,
+        });
         self.channel = channel;
 
         let ev = self
@@ -445,6 +473,38 @@ impl<P: PortalBackend> DaemonSession<P> {
             .map_err(AuditError::Verify)?;
         self.audit_store.append_event(&ev)?;
         Ok(ev)
+    }
+
+    /// Verify and store one event of the peer's log. It must be signed by the peer that this
+    /// session was opened with, and continue its log without a gap.
+    ///
+    /// Works after the end of the session too: the peer's last event arrives then.
+    pub fn receive_peer_event(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
+        let refuse = |why: &str| Err(SessionError::PeerLog(why.to_owned()));
+        let Some(log) = self.peer_log.as_mut() else {
+            return refuse("no session is open");
+        };
+        if event.author != log.identity || event.session_id != self.session_id {
+            return refuse("an event is not from this session's peer");
+        }
+        if event.seq != log.next_seq || event.prev != log.last_hash {
+            return refuse("an event is missing or was changed");
+        }
+        let hash = event.event_hash().map_err(AuditError::Verify)?;
+        let size = tuna_remote_protocol::encode_canonical_cbor(event)
+            .map_err(AuditError::Verify)?
+            .len();
+        if log.bytes + size > MAX_PEER_LOG_BYTES {
+            return refuse("it is too large");
+        }
+        match self.audit_store.append_peer_event(event) {
+            Err(AuditError::Verify(e)) => return refuse(&e.to_string()),
+            other => other?,
+        };
+        log.next_seq += 1;
+        log.last_hash = Some(hash);
+        log.bytes += size;
+        Ok(())
     }
 
     pub fn decrypt_received_chat(&self, event: &SessionEvent) -> Result<String, SessionError> {

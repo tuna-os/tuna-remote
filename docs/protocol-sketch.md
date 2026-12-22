@@ -127,9 +127,16 @@ helper cancels, the code expires, or the cap is reached.
 ## 2. Session record schema
 
 The session record is a p2panda group log: an append-only, hash-chained
-sequence of signed events, one log per member, synced between the two
-endpoints with `p2panda-sync`. It is the audit trail — the answer to
-"who did what to this machine" — and it survives the session.
+sequence of signed events, one log per member. It is the audit trail — the
+answer to "who did what to this machine" — and it survives the session.
+
+Each side sends its new events to the other over the authenticated control
+stream, as they happen. The receiver accepts only events that are signed by
+the peer's identity from the handshake and that continue its log without a
+gap; anything else ends the session. To end a session, each side sends its
+last events and then `SessionEnd`, so both copies include how it ended. If the
+connection breaks first, the copies can differ in the last events. (The code
+can also sync a record over `p2panda-sync`; the app does not use that.)
 
 ### Event envelope
 
