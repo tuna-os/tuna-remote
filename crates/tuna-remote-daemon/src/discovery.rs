@@ -6,14 +6,14 @@
 //! single user-facing outcome `"that code did not work"`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
 use thiserror::Error;
-use tokio::sync::RwLock;
-use tuna_remote_protocol::p2panda_boundary::live::LiveRendezvousNode;
+use tokio::sync::{Mutex, RwLock};
+use tuna_remote_protocol::p2panda_boundary::live::{LiveNodeConfig, LiveRendezvousNode};
 use tuna_remote_protocol::p2panda_boundary::{psi_salt_topic, ConfidentialTopic};
 use tuna_remote_protocol::{
     decrypt_invitation, derive_pairing_keys, encrypt_invitation, pairing_epoch, pairing_epochs_at,
@@ -25,6 +25,9 @@ use tuna_remote_protocol::{
 pub enum DiscoveryError {
     #[error("{USER_FACING_CODE_ERROR}")]
     CodeDidNotWork,
+
+    #[error("rendezvous node failed to start: {0}")]
+    NodeFailed(String),
 
     #[error("failed to publish invitation: {0}")]
     PublishFailed(String),
@@ -144,20 +147,52 @@ impl RendezvousBackend for InMemoryRendezvous {
 /// blobs cross the network. See `docs/security-model.md` (Q1) for the rendezvous
 /// peer-IP rate-limiting behaviour.
 pub struct P2pandaNetRendezvous {
-    node: Arc<LiveRendezvousNode>,
+    /// `None` when the node was given to [`Self::new`], which then runs all the time.
+    config: Option<LiveNodeConfig>,
+    running: Mutex<Weak<LiveRendezvousNode>>,
+    /// Keeps a given node alive.
+    _given: Option<Arc<LiveRendezvousNode>>,
+    /// The node that holds each published topic.
+    published: Mutex<HashMap<[u8; 32], Arc<LiveRendezvousNode>>>,
     lookup_timeout: Duration,
 }
 
 impl P2pandaNetRendezvous {
+    /// Use a node that is running already.
     pub fn new(node: Arc<LiveRendezvousNode>, lookup_timeout: Duration) -> Self {
         Self {
-            node,
+            config: None,
+            running: Mutex::new(Arc::downgrade(&node)),
+            _given: Some(node),
+            published: Mutex::default(),
             lookup_timeout,
         }
     }
 
-    pub fn node(&self) -> &Arc<LiveRendezvousNode> {
-        &self.node
+    /// Run a node only while a code is published or looked up. Until then nothing is sent
+    /// to a relay or bootstrap peer. Each start uses a new node id.
+    pub fn on_demand(config: LiveNodeConfig, lookup_timeout: Duration) -> Self {
+        Self {
+            config: Some(config),
+            running: Mutex::default(),
+            _given: None,
+            published: Mutex::default(),
+            lookup_timeout,
+        }
+    }
+
+    /// The running node, or a new one. It stops when the last `Arc` is dropped.
+    async fn node(&self) -> Result<Arc<LiveRendezvousNode>, DiscoveryError> {
+        let mut running = self.running.lock().await;
+        if let Some(node) = running.upgrade() {
+            return Ok(node);
+        }
+        let config = self.config.clone().unwrap_or_default();
+        let node = LiveRendezvousNode::spawn(config)
+            .await
+            .map_err(|e| DiscoveryError::NodeFailed(e.to_string()))?;
+        *running = Arc::downgrade(&node);
+        Ok(node)
     }
 }
 
@@ -168,10 +203,12 @@ impl RendezvousBackend for P2pandaNetRendezvous {
         encrypted_blob: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), DiscoveryError>> {
         Box::pin(async move {
-            self.node
-                .publish(topic, encrypted_blob)
+            let node = self.node().await?;
+            node.publish(topic, encrypted_blob)
                 .await
-                .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))
+                .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))?;
+            self.published.lock().await.insert(topic, node);
+            Ok(())
         })
     }
 
@@ -180,11 +217,15 @@ impl RendezvousBackend for P2pandaNetRendezvous {
         querier_topics: HashSet<[u8; 32]>,
     ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>> {
         Box::pin(async move {
+            let node = self
+                .node()
+                .await
+                .inspect_err(|e| tracing::warn!("cannot look up a code: {e}"))?;
             // All topics at once, until one has an answer: at most one of them exists, and
             // the others only end by timeout.
             let mut lookups = tokio::task::JoinSet::new();
             for topic in querier_topics {
-                let (node, timeout) = (self.node.clone(), self.lookup_timeout);
+                let (node, timeout) = (node.clone(), self.lookup_timeout);
                 lookups.spawn(async move { node.lookup(topic, timeout).await });
             }
             while let Some(found) = lookups.join_next().await {
@@ -200,7 +241,12 @@ impl RendezvousBackend for P2pandaNetRendezvous {
     }
 
     fn revoke_topic<'a>(&'a self, topic: [u8; 32]) -> BoxFuture<'a, ()> {
-        Box::pin(async move { self.node.revoke(&topic).await })
+        Box::pin(async move {
+            let node = self.published.lock().await.remove(&topic);
+            if let Some(node) = node {
+                node.revoke(&topic).await;
+            }
+        })
     }
 }
 
@@ -338,7 +384,7 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
 mod tests {
     use super::*;
     use tuna_remote_protocol::encode_session_id;
-    use tuna_remote_protocol::p2panda_boundary::live::{BootstrapPeer, LiveNodeConfig};
+    use tuna_remote_protocol::p2panda_boundary::live::BootstrapPeer;
 
     fn topic_at(code: &PairingCode, now_ms: u64) -> [u8; 32] {
         derive_pairing_keys(code, pairing_epoch(now_ms), Argon2Params::TEST_FAST)
