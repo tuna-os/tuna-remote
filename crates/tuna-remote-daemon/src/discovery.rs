@@ -369,9 +369,9 @@ mod tests {
         };
         let bootstrap = tuna_remote_protocol::p2panda_boundary::live::default_bootstrap().unwrap();
         let node = LiveRendezvousNode::spawn(LiveNodeConfig {
-            bind_v4: None,
             bootstrap,
             relays: tuna_remote_protocol::p2panda_boundary::live::default_relays(),
+            ..LiveNodeConfig::default()
         })
         .await
         .unwrap();

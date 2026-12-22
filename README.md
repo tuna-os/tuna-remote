@@ -40,7 +40,7 @@ the security review has not happened. Checked against the code on 2026-12-22.
 | Pairing codes, encrypted invitations, signed session log, encrypted chat, consent states | Work, with automated tests |
 | Encrypted connection between two computers (iroh) | Works, directly or through a public relay |
 | Pairing, on one network or across isolated ones | Works in `--live` mode, if you supply a bootstrap node. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
-| Bootstrap node, which pairing needs | None is running, and this repository has no program to run one ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
+| Bootstrap node, which pairing needs | None is running. You can [run your own](docs/bootstrap-node.md) |
 | Screen capture through the GNOME portal | Written, with no recorded run against a real desktop ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
 | Mouse and keyboard control | **Does not work.** The real backend discards the input ([#58](https://github.com/tuna-os/tuna-remote/issues/58)) |
 | Check that the portal session closed after a revoke | Incomplete: it does not ask the real portal ([#58](https://github.com/tuna-os/tuna-remote/issues/58)) |
@@ -108,8 +108,8 @@ crates/
                           # PipeWire/GStreamer media, libei input,
                           # iroh endpoint, 3-point consent/revocation
   tuna-remote-app/        # GTK4/libadwaita helper and sharer UI
-  tuna-remote-relay/      # iroh relay plus discovery rendezvous (deferred:
-                          # the first release uses iroh's public relays)
+  tuna-remote-relay/      # tuna-remote-bootstrap, the node both sides know
+                          # (a Tuna-hosted iroh relay is deferred)
 docs/
   protocol-sketch.md
   security-model.md

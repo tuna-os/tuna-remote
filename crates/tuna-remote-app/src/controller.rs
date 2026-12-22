@@ -62,6 +62,80 @@ pub fn format_countdown(remaining_ms: u64) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
+/// Map a point on the viewer widget to normalized `[0, 1]` coordinates of a video
+/// frame drawn scaled-to-fit and centred (`ContentFit::Contain`).
+///
+/// Returns `None` in the letterbox/pillarbox bars, and for non-finite input or
+/// sizes that are not positive.
+pub fn viewer_point_to_norm(
+    x: f64,
+    y: f64,
+    widget_w: f64,
+    widget_h: f64,
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<(f64, f64)> {
+    // Absorbs float rounding at the edges of the picture.
+    const EDGE: f64 = 1e-9;
+
+    let valid_size = |v: f64| v.is_finite() && v > 0.0;
+    if !(x.is_finite() && y.is_finite())
+        || ![widget_w, widget_h, frame_w, frame_h]
+            .into_iter()
+            .all(valid_size)
+    {
+        return None;
+    }
+    let scale = (widget_w / frame_w).min(widget_h / frame_h);
+    let (image_w, image_h) = (frame_w * scale, frame_h * scale);
+    let x_norm = (x - (widget_w - image_w) / 2.0) / image_w;
+    let y_norm = (y - (widget_h - image_h) / 2.0) / image_h;
+    let on_image = |v: &f64| (-EDGE..=1.0 + EDGE).contains(v);
+    (on_image(&x_norm) && on_image(&y_norm))
+        .then_some((x_norm.clamp(0.0, 1.0), y_norm.clamp(0.0, 1.0)))
+}
+
+/// Translate a GDK mouse button number to its Linux evdev code (`BTN_*`).
+pub fn gdk_button_to_evdev(button: u32) -> Option<u32> {
+    match button {
+        1 => Some(0x110), // BTN_LEFT
+        2 => Some(0x112), // BTN_MIDDLE
+        3 => Some(0x111), // BTN_RIGHT
+        8 => Some(0x113), // BTN_SIDE
+        9 => Some(0x114), // BTN_EXTRA
+        _ => None,
+    }
+}
+
+/// Unit of a scroll delta; mirrors `gdk::ScrollUnit` without depending on GTK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDeltaUnit {
+    /// Mouse wheel detents.
+    Wheel,
+    /// Logical pixels (touchpads).
+    Surface,
+}
+
+/// Logical pixels sent for one wheel detent.
+const WHEEL_STEP_PX: f64 = 10.0;
+
+/// Largest scroll distance forwarded for a single event, per axis.
+pub const MAX_SCROLL_PX: f64 = 1000.0;
+
+/// Convert GDK scroll deltas to `InputEvent::PointerAxis` `(dx, dy)`: logical
+/// pixels, positive = right/down. `None` when there is nothing valid to send.
+pub fn scroll_to_axis(dx: f64, dy: f64, unit: ScrollDeltaUnit) -> Option<(f64, f64)> {
+    if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
+        return None;
+    }
+    let factor = match unit {
+        ScrollDeltaUnit::Wheel => WHEEL_STEP_PX,
+        ScrollDeltaUnit::Surface => 1.0,
+    };
+    let px = |delta: f64| (delta * factor).clamp(-MAX_SCROLL_PX, MAX_SCROLL_PX);
+    Some((px(dx), px(dy)))
+}
+
 /// Helper-side UI state machine (`#7`).
 #[derive(Clone, Debug)]
 pub struct HelperUiModel {
@@ -155,63 +229,6 @@ impl HelperUiModel {
             ts_ms,
         });
     }
-}
-
-/// Map a GDK mouse button number to its Linux evdev code.
-///
-/// Buttons without a mapping are not forwarded.
-pub fn gdk_button_to_evdev(button: u32) -> Option<u32> {
-    match button {
-        1 => Some(0x110), // BTN_LEFT
-        2 => Some(0x112), // BTN_MIDDLE
-        3 => Some(0x111), // BTN_RIGHT
-        8 => Some(0x113), // BTN_SIDE
-        9 => Some(0x114), // BTN_EXTRA
-        _ => None,
-    }
-}
-
-/// Map a position in the viewer widget to `[0, 1]` coordinates in the remote picture.
-///
-/// The picture is scaled to fit and centred, so bars appear when the aspect ratios
-/// differ. Returns `None` for a position in a bar and for unusable sizes or input.
-pub fn viewer_to_normalized(
-    x: f64,
-    y: f64,
-    widget_w: f64,
-    widget_h: f64,
-    frame_w: f64,
-    frame_h: f64,
-) -> Option<(f64, f64)> {
-    // Absorbs float rounding at the edges of the picture.
-    const EDGE: f64 = 1e-9;
-
-    let sizes = [widget_w, widget_h, frame_w, frame_h];
-    if !x.is_finite() || !y.is_finite() || sizes.iter().any(|s| !s.is_finite() || *s <= 0.0) {
-        return None;
-    }
-    let scale = (widget_w / frame_w).min(widget_h / frame_h);
-    let normalize = |pos: f64, widget: f64, frame: f64| {
-        let shown = frame * scale;
-        let n = (pos - (widget - shown) / 2.0) / shown;
-        (-EDGE..=1.0 + EDGE).contains(&n).then(|| n.clamp(0.0, 1.0))
-    };
-    Some((
-        normalize(x, widget_w, frame_w)?,
-        normalize(y, widget_h, frame_h)?,
-    ))
-}
-
-/// Logical pixels sent for one mouse wheel notch.
-const WHEEL_NOTCH_PX: f64 = 10.0;
-
-/// Convert a GDK scroll delta to `InputEvent::PointerAxis` logical pixels.
-///
-/// `is_wheel` is true for wheel units (notches) and false for surface units (pixels).
-pub fn scroll_to_axis(dx: f64, dy: f64, is_wheel: bool) -> Option<(f64, f64)> {
-    let factor = if is_wheel { WHEEL_NOTCH_PX } else { 1.0 };
-    let (dx, dy) = (dx * factor, dy * factor);
-    (dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0)).then_some((dx, dy))
 }
 
 /// Buttons and keys the helper has sent as pressed but not yet as released.
@@ -540,6 +557,70 @@ mod tests {
     }
 
     #[test]
+    fn viewer_point_maps_exact_fit_and_corners() {
+        // Same aspect ratio: the image fills the widget.
+        let at = |x, y| viewer_point_to_norm(x, y, 640.0, 360.0, 1920.0, 1080.0);
+        assert_eq!(at(0.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(at(640.0, 360.0), Some((1.0, 1.0)));
+        assert_eq!(at(640.0, 0.0), Some((1.0, 0.0)));
+        assert_eq!(at(320.0, 90.0), Some((0.5, 0.25)));
+        assert_eq!(at(-1.0, 10.0), None);
+        assert_eq!(at(10.0, 361.0), None);
+    }
+
+    #[test]
+    fn viewer_point_excludes_pillarbox_and_letterbox_bars() {
+        // Square frame in a wide widget: drawn 100x100 at x = 50..150.
+        let pillar = |x, y| viewer_point_to_norm(x, y, 200.0, 100.0, 50.0, 50.0);
+        assert_eq!(pillar(50.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(pillar(150.0, 100.0), Some((1.0, 1.0)));
+        assert_eq!(pillar(75.0, 50.0), Some((0.25, 0.5)));
+        assert_eq!(pillar(49.0, 50.0), None);
+        assert_eq!(pillar(151.0, 50.0), None);
+
+        // Wide frame in a square widget: drawn 100x50 at y = 25..75.
+        let letter = |x, y| viewer_point_to_norm(x, y, 100.0, 100.0, 400.0, 200.0);
+        assert_eq!(letter(0.0, 25.0), Some((0.0, 0.0)));
+        assert_eq!(letter(100.0, 75.0), Some((1.0, 1.0)));
+        assert_eq!(letter(50.0, 50.0), Some((0.5, 0.5)));
+        assert_eq!(letter(50.0, 24.0), None);
+        assert_eq!(letter(50.0, 76.0), None);
+    }
+
+    #[test]
+    fn viewer_point_rejects_bad_sizes_and_non_finite_input() {
+        let good = [10.0, 10.0, 100.0, 100.0, 100.0, 100.0];
+        let map = |a: [f64; 6]| viewer_point_to_norm(a[0], a[1], a[2], a[3], a[4], a[5]);
+        assert!(map(good).is_some());
+        for i in 0..good.len() {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut args = good;
+                args[i] = bad;
+                assert_eq!(map(args), None, "arg {i} = {bad}");
+            }
+        }
+        for i in 2..good.len() {
+            for bad in [0.0, -100.0] {
+                let mut args = good;
+                args[i] = bad;
+                assert_eq!(map(args), None, "arg {i} = {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_point_rounding_never_pushes_a_picture_edge_into_a_bar() {
+        for i in 1..500 {
+            let (w, h) = (f64::from(i) * 1.6, f64::from(i) * 0.9);
+            let at = |x, y| viewer_point_to_norm(x, y, w, h, 1920.0, 1080.0);
+            for (x, y, want) in [(0.0, 0.0, 0.0), (w, h, 1.0)] {
+                let (x_norm, y_norm) = at(x, y).unwrap_or_else(|| panic!("{x},{y} not mapped"));
+                assert!((x_norm - want).abs() < 1e-9 && (y_norm - want).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
     fn gdk_buttons_map_to_evdev_codes() {
         assert_eq!(gdk_button_to_evdev(1), Some(0x110));
         assert_eq!(gdk_button_to_evdev(2), Some(0x112));
@@ -547,99 +628,25 @@ mod tests {
         assert_eq!(gdk_button_to_evdev(8), Some(0x113));
         assert_eq!(gdk_button_to_evdev(9), Some(0x114));
         for unknown in [0, 4, 5, 6, 7, 10, u32::MAX] {
-            assert_eq!(gdk_button_to_evdev(unknown), None, "button {unknown}");
-        }
-    }
-
-    fn assert_maps(pos: (f64, f64), widget: (f64, f64), frame: (f64, f64), want: (f64, f64)) {
-        let got = viewer_to_normalized(pos.0, pos.1, widget.0, widget.1, frame.0, frame.1)
-            .unwrap_or_else(|| panic!("{pos:?} in {widget:?} was not mapped"));
-        assert!(
-            (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
-            "{pos:?} in {widget:?}: {got:?} != {want:?}"
-        );
-    }
-
-    #[test]
-    fn viewer_position_maps_across_the_whole_widget_at_the_same_aspect_ratio() {
-        let (w, f) = ((640.0, 360.0), (1920.0, 1080.0));
-        assert_maps((0.0, 0.0), w, f, (0.0, 0.0));
-        assert_maps((320.0, 90.0), w, f, (0.5, 0.25));
-        assert_maps((640.0, 360.0), w, f, (1.0, 1.0));
-        // Rounding must not push an edge of the picture into a bar.
-        for i in 1..500 {
-            let w = (f64::from(i) * 1.6, f64::from(i) * 0.9);
-            assert_maps((0.0, 0.0), w, f, (0.0, 0.0));
-            assert_maps(w, w, f, (1.0, 1.0));
+            assert_eq!(gdk_button_to_evdev(unknown), None);
         }
     }
 
     #[test]
-    fn viewer_position_accounts_for_bars_at_the_sides() {
-        // A 400x400 picture centred in 800x400: bars are x < 200 and x > 600.
-        let (w, f) = ((800.0, 400.0), (1000.0, 1000.0));
-        assert_maps((200.0, 0.0), w, f, (0.0, 0.0));
-        assert_maps((300.0, 100.0), w, f, (0.25, 0.25));
-        assert_maps((600.0, 400.0), w, f, (1.0, 1.0));
-        assert_eq!(
-            viewer_to_normalized(199.0, 200.0, 800.0, 400.0, 1.0, 1.0),
-            None
-        );
-        assert_eq!(
-            viewer_to_normalized(601.0, 200.0, 800.0, 400.0, 1.0, 1.0),
-            None
-        );
-    }
-
-    #[test]
-    fn viewer_position_accounts_for_bars_at_top_and_bottom() {
-        // An 800x400 picture centred in 800x600: bars are y < 100 and y > 500.
-        let (w, f) = ((800.0, 600.0), (2000.0, 1000.0));
-        assert_maps((0.0, 100.0), w, f, (0.0, 0.0));
-        assert_maps((400.0, 200.0), w, f, (0.5, 0.25));
-        assert_maps((800.0, 500.0), w, f, (1.0, 1.0));
-        assert_eq!(
-            viewer_to_normalized(400.0, 99.0, 800.0, 600.0, 2.0, 1.0),
-            None
-        );
-        assert_eq!(
-            viewer_to_normalized(400.0, 501.0, 800.0, 600.0, 2.0, 1.0),
-            None
-        );
-    }
-
-    #[test]
-    fn viewer_position_rejects_bad_sizes_and_non_finite_input() {
-        let good = [10.0, 10.0, 100.0, 100.0, 100.0, 100.0];
-        let map = |a: [f64; 6]| viewer_to_normalized(a[0], a[1], a[2], a[3], a[4], a[5]);
-        assert!(map(good).is_some());
-        for i in 0..6 {
-            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                let mut args = good;
-                args[i] = bad;
-                assert_eq!(map(args), None, "argument {i} = {bad}");
-            }
+    fn scroll_deltas_scale_by_unit_and_are_bounded() {
+        use ScrollDeltaUnit::{Surface, Wheel};
+        assert_eq!(scroll_to_axis(0.0, 1.0, Wheel), Some((0.0, 10.0)));
+        assert_eq!(scroll_to_axis(-0.5, 0.0, Wheel), Some((-5.0, 0.0)));
+        assert_eq!(scroll_to_axis(3.5, -7.25, Surface), Some((3.5, -7.25)));
+        for unit in [Wheel, Surface] {
+            assert_eq!(scroll_to_axis(0.0, 0.0, unit), None);
+            assert_eq!(scroll_to_axis(f64::NAN, 1.0, unit), None);
+            assert_eq!(scroll_to_axis(1.0, f64::INFINITY, unit), None);
+            assert_eq!(
+                scroll_to_axis(1e300, -1e300, unit),
+                Some((MAX_SCROLL_PX, -MAX_SCROLL_PX))
+            );
         }
-        for i in 2..6 {
-            for bad in [0.0, -100.0] {
-                let mut args = good;
-                args[i] = bad;
-                assert_eq!(map(args), None, "argument {i} = {bad}");
-            }
-        }
-    }
-
-    #[test]
-    fn scroll_converts_wheel_notches_to_logical_pixels() {
-        assert_eq!(scroll_to_axis(0.0, 1.0, true), Some((0.0, 10.0)));
-        assert_eq!(scroll_to_axis(-0.5, 2.0, true), Some((-5.0, 20.0)));
-        assert_eq!(scroll_to_axis(3.5, -7.0, false), Some((3.5, -7.0)));
-        for is_wheel in [true, false] {
-            assert_eq!(scroll_to_axis(0.0, 0.0, is_wheel), None);
-            assert_eq!(scroll_to_axis(f64::NAN, 1.0, is_wheel), None);
-            assert_eq!(scroll_to_axis(1.0, f64::INFINITY, is_wheel), None);
-        }
-        assert_eq!(scroll_to_axis(f64::MAX, 0.0, true), None);
     }
 
     #[test]
