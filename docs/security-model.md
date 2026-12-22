@@ -116,6 +116,9 @@ Peers find each other through bootstrap peers that operators configure via
 The rendezvous nodes and the session endpoints both use the public iroh
 relays. A bootstrap peer sees the node IDs, IP addresses and relay URLs of the
 nodes that contact it, and passes that address information on to others.
+Its operator can deny service but cannot join a session; see
+[bootstrap-node.md](bootstrap-node.md). With no peer set, live mode refuses to
+start and says why, instead of rejecting every code.
 
 ### What the relay can do
 

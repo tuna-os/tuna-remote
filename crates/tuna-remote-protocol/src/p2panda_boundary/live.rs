@@ -102,6 +102,15 @@ pub fn bootstrap_from_sources(
     Ok(out)
 }
 
+/// Fail with [`BoundaryError::NoBootstrap`] instead of letting every pairing end in
+/// "that code did not work": without a bootstrap peer no code can ever work.
+pub fn require_bootstrap(peers: Vec<BootstrapPeer>) -> Result<Vec<BootstrapPeer>, BoundaryError> {
+    if peers.is_empty() {
+        return Err(BoundaryError::NoBootstrap);
+    }
+    Ok(peers)
+}
+
 /// Bootstrap peers from [`DEFAULT_BOOTSTRAP_PEERS`] plus `TUNA_REMOTE_BOOTSTRAP`.
 pub fn default_bootstrap() -> Result<Vec<BootstrapPeer>, BoundaryError> {
     bootstrap_from_sources(
@@ -123,6 +132,9 @@ pub fn default_relays() -> Vec<String> {
 pub struct LiveNodeConfig {
     /// Local bind address (`None` binds all interfaces on random ports).
     pub bind_v4: Option<std::net::Ipv4Addr>,
+    /// Fixed UDP port for IPv4 and IPv6 (`None` picks random ports). Starting fails if
+    /// the IPv4 port is taken.
+    pub port: Option<u16>,
     pub bootstrap: Vec<BootstrapPeer>,
     /// iroh relay URLs. Without one, a node behind a router cannot be reached, so two
     /// computers on different networks never join the same overlay. Empty means direct
@@ -146,8 +158,24 @@ pub struct LiveRendezvousNode {
 }
 
 impl LiveRendezvousNode {
+    /// Start a node with a fresh key, so its node id is new each time.
     pub async fn spawn(config: LiveNodeConfig) -> Result<Arc<Self>, BoundaryError> {
-        let signing_key = SigningKey::generate();
+        Self::spawn_inner(config, SigningKey::generate()).await
+    }
+
+    /// Start a node with a stable identity. Only bootstrap nodes need this; the app
+    /// uses [`Self::spawn`] so that it cannot be recognised from one start to the next.
+    pub async fn spawn_with_key(
+        config: LiveNodeConfig,
+        secret: &[u8; 32],
+    ) -> Result<Arc<Self>, BoundaryError> {
+        Self::spawn_inner(config, SigningKey::from_bytes(secret)).await
+    }
+
+    async fn spawn_inner(
+        config: LiveNodeConfig,
+        signing_key: SigningKey,
+    ) -> Result<Arc<Self>, BoundaryError> {
         let node_id = signing_key.verifying_key();
         let log_key = signing_key.clone();
         let relays = config
@@ -175,13 +203,24 @@ impl LiveRendezvousNode {
         for url in relays {
             builder = builder.relay_url(url);
         }
+        let mut net = IrohConfig::default();
         if let Some(ip) = config.bind_v4 {
-            builder = builder.config(IrohConfig {
-                bind_ip_v4: ip,
-                ..IrohConfig::default()
-            });
+            net.bind_ip_v4 = ip;
         }
-        let endpoint = builder.spawn().await.map_err(net_err)?;
+        if let Some(port) = config.port {
+            // p2panda-net only logs a bind failure, so find out here.
+            std::net::UdpSocket::bind((net.bind_ip_v4, port))
+                .map_err(|_| BoundaryError::PortUnavailable(port))?;
+            net.bind_port_v4 = port;
+            net.bind_port_v6 = port;
+        }
+        let endpoint = builder.config(net).spawn().await.map_err(net_err)?;
+        if let Some(port) = config.port {
+            let bound = endpoint.endpoint().await.map_err(net_err)?.bound_sockets();
+            if !bound.iter().any(|a| a.is_ipv4() && a.port() == port) {
+                return Err(BoundaryError::PortUnavailable(port));
+            }
+        }
         let discovery = Discovery::builder(address_book.clone(), endpoint.clone())
             .spawn()
             .await
@@ -725,6 +764,61 @@ mod tests {
         for url in relays {
             url.parse::<iroh::RelayUrl>().unwrap();
         }
+    }
+
+    /// The bootstrap node is the only peer both sides know, and it never joins the
+    /// pairing topic itself.
+    #[tokio::test]
+    async fn two_nodes_meet_through_a_bootstrap_node_with_a_stable_id() {
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            ..LiveNodeConfig::default()
+        };
+        let secret = [0x42; 32];
+        let first = LiveRendezvousNode::spawn_with_key(cfg.clone(), &secret)
+            .await
+            .unwrap();
+        let hub = LiveRendezvousNode::spawn_with_key(cfg.clone(), &secret)
+            .await
+            .unwrap();
+        assert_eq!(first.node_id(), hub.node_id());
+        drop(first);
+
+        let with_hub = LiveNodeConfig {
+            bootstrap: vec![BootstrapPeer {
+                node_id: hub.node_id(),
+                addr: hub.bound_addrs().await.unwrap()[0],
+            }],
+            ..cfg
+        };
+        let a = LiveRendezvousNode::spawn(with_hub.clone()).await.unwrap();
+        let b = LiveRendezvousNode::spawn(with_hub).await.unwrap();
+        let topic = [8u8; 32];
+        a.publish(topic, b"sealed".to_vec()).await.unwrap();
+        let got = b.lookup(topic, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(got, vec![b"sealed".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_is_an_error_not_a_random_port() {
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let res = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            port: Some(port),
+            ..LiveNodeConfig::default()
+        })
+        .await;
+        assert!(matches!(res, Err(BoundaryError::PortUnavailable(p)) if p == port));
+    }
+
+    #[test]
+    fn no_bootstrap_peer_is_a_clear_error() {
+        let err = require_bootstrap(vec![]).unwrap_err();
+        assert!(matches!(err, BoundaryError::NoBootstrap));
+        assert!(err.to_string().contains(BOOTSTRAP_ENV));
+        let peer = format!("{}@1.2.3.4:1", "01".repeat(32)).parse().unwrap();
+        assert_eq!(require_bootstrap(vec![peer]).unwrap().len(), 1);
     }
 
     #[test]

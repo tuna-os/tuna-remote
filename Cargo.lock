@@ -5941,7 +5941,13 @@ dependencies = [
 name = "tuna-remote-relay"
 version = "0.1.0"
 dependencies = [
+ "hex",
+ "rand 0.8.8",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing-subscriber",
  "tuna-remote-protocol",
+ "zeroize",
 ]
 
 [[package]]
