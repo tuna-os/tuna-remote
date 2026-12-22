@@ -20,7 +20,7 @@ use ashpd::desktop::remote_desktop::{
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
 };
-use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
+use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
 use futures_util::StreamExt;
 use serde::Serialize;
 use thiserror::Error;
@@ -402,13 +402,18 @@ async fn confirm_session_gone(conn: &zbus::Connection, path: &str) -> Result<(),
 }
 
 fn classify_ashpd_error(err: ashpd::Error) -> PortalError {
+    // Not the text: "access denied" from the bus is not an answer from the user.
+    if matches!(
+        err,
+        ashpd::Error::Response(ResponseError::Cancelled)
+            | ashpd::Error::Portal(ashpd::PortalError::Cancelled(_))
+    ) {
+        return PortalError::UserDenied;
+    }
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
     if lower.contains("locked") || lower.contains("screensaver") {
         PortalError::ScreenLocked
-    } else if lower.contains("cancelled") || lower.contains("denied") || lower.contains("rejected")
-    {
-        PortalError::UserDenied
     } else {
         PortalError::Failed(msg)
     }
@@ -917,5 +922,33 @@ impl PortalBackend for MockPortalBackend {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Option<OwnedFd>> + Send + 'a>> {
         Box::pin(async move { self.pipewire_fd.lock().await.take() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_users_own_answer_counts_as_a_denial() {
+        assert_eq!(
+            classify_ashpd_error(ashpd::Error::Response(ResponseError::Cancelled)),
+            PortalError::UserDenied
+        );
+        // The portal refused the app before it asked anyone.
+        for refused in [
+            ashpd::Error::Portal(ashpd::PortalError::NotAllowed("access denied".into())),
+            ashpd::Error::Zbus(zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+                "rejected".into(),
+            )))),
+            ashpd::Error::Response(ResponseError::Other),
+        ] {
+            let text = refused.to_string();
+            let classified = classify_ashpd_error(refused);
+            assert!(
+                matches!(classified, PortalError::Failed(_)),
+                "{text}: {classified:?}"
+            );
+        }
     }
 }
