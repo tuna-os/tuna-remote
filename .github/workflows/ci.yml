@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
+      - name: Test the release gate script
+        run: scripts/test-release-gate.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

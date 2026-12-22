@@ -40,3 +40,7 @@ gstreamer-app = { workspace = true, optional = true }
 iroh = { workspace = true, features = ["test-utils"] }
 iroh-relay = { workspace = true, features = ["server"] }
 tracing-subscriber.workspace = true
+
+[[example]]
+name = "desktop_check"
+required-features = ["media-gst"]

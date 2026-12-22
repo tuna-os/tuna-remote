@@ -418,7 +418,10 @@ impl LiveRendezvousNode {
                 .spawn()
                 .await
                 .map_err(net_err)?;
-        let handle = log_sync.stream(sync_topic, false).await.map_err(net_err)?;
+        // Live mode, although nothing is sent live: only then does closing the stream send
+        // a last message and wait for the remote to have read up to it. Otherwise each side
+        // hangs up as soon as it is finished itself, which can cut off the end of its log.
+        let handle = log_sync.stream(sync_topic, true).await.map_err(net_err)?;
         let mut sub = handle.subscribe().await.map_err(net_err)?;
 
         let mut received: Vec<SessionEvent> = Vec::new();
@@ -747,6 +750,100 @@ mod tests {
         );
         assert!(matches!(a_res, Err(BoundaryError::SyncTimeout)));
         assert!(matches!(c_res, Err(BoundaryError::SyncTimeout)));
+    }
+
+    /// `sync_session_record` must not hang up when it has everything itself but the peer
+    /// is still reading (issue #73). The peer is driven by hand: it opens the only
+    /// session and pauses after its last message, so the other side finishes first.
+    #[tokio::test]
+    async fn the_side_that_finishes_first_waits_for_a_slow_reader() {
+        use futures_util::SinkExt;
+        use p2panda_net::codec::{into_codec_sink, into_codec_stream};
+        use p2panda_sync::protocols::{
+            LogSyncMessage, TopicHandshakeInitiator, TopicHandshakeMessage, TopicLogSyncMessage,
+        };
+        use p2panda_sync::traits::Protocol;
+        type Msg = TopicLogSyncMessage<u64>;
+
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            ..LiveNodeConfig::default()
+        };
+        let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let peer = BootstrapPeer {
+            node_id: a.node_id(),
+            addr: a.bound_addrs().await.unwrap()[0],
+        };
+        let b = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bootstrap: vec![peer],
+            ..cfg
+        })
+        .await
+        .unwrap();
+        let (topic, sid) = ([6u8; 32], "sess-slow");
+        let log = session_log(sid, 3);
+        let b_id = b.node_id();
+
+        let slow_reader = async {
+            // `a` refuses sessions until its stream is open, so try again until then.
+            let (connection, mut tx, mut rx) = loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let Ok(connection) = b.endpoint.connect(a.node_id, b"p2panda/log_sync/v1").await
+                else {
+                    continue;
+                };
+                let Ok((tx, rx)) = connection.open_bi().await else {
+                    continue;
+                };
+                let mut tx = into_codec_sink::<TopicHandshakeMessage<Topic>, _>(tx);
+                let mut rx = into_codec_stream::<TopicHandshakeMessage<Topic>, _>(rx);
+                let (events, _events_rx) = tokio::sync::mpsc::channel(8);
+                let handshake =
+                    TopicHandshakeInitiator::new(record_sync_topic(&topic, sid), events);
+                if handshake.run(&mut tx, &mut rx).await.is_err() {
+                    continue;
+                }
+                let Ok((tx, rx)) = connection.open_bi().await else {
+                    continue;
+                };
+                let mut tx = into_codec_sink::<Msg, _>(tx);
+                let mut rx = into_codec_stream::<Msg, _>(rx);
+                let have = Msg::Sync(LogSyncMessage::Have(Default::default()));
+                if tx.send(have).await.is_err() {
+                    continue;
+                }
+                if let Some(Ok(Msg::Sync(LogSyncMessage::Have(_)))) = rx.next().await {
+                    break (connection, tx, rx);
+                }
+            };
+            // Nothing to send, so `a` is finished once it has written its own log.
+            tx.send(Msg::Sync(LogSyncMessage::Done)).await.unwrap();
+            // Hanging up now would discard whatever has not been transmitted yet.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(connection.close_reason(), None, "hung up on the reader");
+
+            let mut operations = 0;
+            loop {
+                match rx.next().await.expect("stream ended before Done") {
+                    Ok(Msg::Sync(LogSyncMessage::Operation(_))) => operations += 1,
+                    Ok(Msg::Sync(LogSyncMessage::Done)) => break,
+                    Ok(_) => {}
+                    Err(e) => panic!("lost the log after {operations} events: {e:?}"),
+                }
+            }
+            let _ = tx.send(Msg::Close).await;
+            operations
+        };
+        let (a_got, operations) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                a.sync_session_record(topic, sid, &log, &b_id, Duration::from_secs(20)),
+                slow_reader,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(operations, log.len());
+        assert!(a_got.unwrap().is_empty());
     }
 
     #[tokio::test]

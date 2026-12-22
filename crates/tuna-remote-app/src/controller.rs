@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use tuna_remote_daemon::audit::StoredSessionSummary;
 use tuna_remote_daemon::tuna_desktop::DesktopCapabilities;
 use tuna_remote_protocol::{
-    PairingCode, SessionState, MAX_CHAT_TEXT_BYTES, PAIRING_TTL_MS, RELAY_CONSENT_NOTICE,
-    USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
+    InputEvent, PairingCode, SessionState, MAX_CHAT_TEXT_BYTES, PAIRING_TTL_MS,
+    RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
 };
 
 pub const VIEW_CONSENT_TITLE: &str = "Let this person see your screen?";
@@ -75,6 +75,9 @@ pub fn viewer_point_to_norm(
     frame_w: f64,
     frame_h: f64,
 ) -> Option<(f64, f64)> {
+    // Absorbs float rounding at the edges of the picture.
+    const EDGE: f64 = 1e-9;
+
     let valid_size = |v: f64| v.is_finite() && v > 0.0;
     if !(x.is_finite() && y.is_finite())
         || ![widget_w, widget_h, frame_w, frame_h]
@@ -87,8 +90,9 @@ pub fn viewer_point_to_norm(
     let (image_w, image_h) = (frame_w * scale, frame_h * scale);
     let x_norm = (x - (widget_w - image_w) / 2.0) / image_w;
     let y_norm = (y - (widget_h - image_h) / 2.0) / image_h;
-    let on_image = |v: &f64| (0.0..=1.0).contains(v);
-    (on_image(&x_norm) && on_image(&y_norm)).then_some((x_norm, y_norm))
+    let on_image = |v: &f64| (-EDGE..=1.0 + EDGE).contains(v);
+    (on_image(&x_norm) && on_image(&y_norm))
+        .then_some((x_norm.clamp(0.0, 1.0), y_norm.clamp(0.0, 1.0)))
 }
 
 /// Translate a GDK mouse button number to its Linux evdev code (`BTN_*`).
@@ -224,6 +228,59 @@ impl HelperUiModel {
             text: sanitize_untrusted_chat(raw_text),
             ts_ms,
         });
+    }
+}
+
+/// Buttons and keys the helper has sent as pressed but not yet as released.
+#[derive(Clone, Debug, Default)]
+pub struct HeldInput {
+    /// The release event owed for each held button or key, oldest first.
+    owed: Vec<InputEvent>,
+}
+
+impl HeldInput {
+    /// Record an event that is about to be sent. Returns false for a release whose
+    /// press was never sent, which must not be sent either.
+    pub fn observe(&mut self, ev: &InputEvent) -> bool {
+        let (release, pressed) = match *ev {
+            InputEvent::PointerButton { button, pressed } => (
+                InputEvent::PointerButton {
+                    button,
+                    pressed: false,
+                },
+                pressed,
+            ),
+            InputEvent::KeyboardKey { keycode, pressed } => (
+                InputEvent::KeyboardKey {
+                    keycode,
+                    pressed: false,
+                },
+                pressed,
+            ),
+            InputEvent::PointerMotionAbsolute { .. } | InputEvent::PointerAxis { .. } => {
+                return true
+            }
+        };
+        let held = self.owed.iter().position(|e| *e == release);
+        match (pressed, held) {
+            (true, None) => self.owed.push(release),
+            (true, Some(_)) => {}
+            (false, Some(i)) => {
+                self.owed.remove(i);
+            }
+            (false, None) => return false,
+        }
+        true
+    }
+
+    /// Release events still owed, most recently pressed first.
+    pub fn owed_releases(&self) -> Vec<InputEvent> {
+        self.owed.iter().rev().copied().collect()
+    }
+
+    /// Forget everything held, for when input can no longer be sent.
+    pub fn clear(&mut self) {
+        self.owed.clear();
     }
 }
 
@@ -552,6 +609,18 @@ mod tests {
     }
 
     #[test]
+    fn viewer_point_rounding_never_pushes_a_picture_edge_into_a_bar() {
+        for i in 1..500 {
+            let (w, h) = (f64::from(i) * 1.6, f64::from(i) * 0.9);
+            let at = |x, y| viewer_point_to_norm(x, y, w, h, 1920.0, 1080.0);
+            for (x, y, want) in [(0.0, 0.0, 0.0), (w, h, 1.0)] {
+                let (x_norm, y_norm) = at(x, y).unwrap_or_else(|| panic!("{x},{y} not mapped"));
+                assert!((x_norm - want).abs() < 1e-9 && (y_norm - want).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
     fn gdk_buttons_map_to_evdev_codes() {
         assert_eq!(gdk_button_to_evdev(1), Some(0x110));
         assert_eq!(gdk_button_to_evdev(2), Some(0x112));
@@ -578,5 +647,36 @@ mod tests {
                 Some((MAX_SCROLL_PX, -MAX_SCROLL_PX))
             );
         }
+    }
+
+    #[test]
+    fn held_input_owes_a_release_for_everything_still_pressed() {
+        let button = |button, pressed| InputEvent::PointerButton { button, pressed };
+        let key = |keycode, pressed| InputEvent::KeyboardKey { keycode, pressed };
+        let mut held = HeldInput::default();
+
+        // A release without a press that was sent is not passed on.
+        assert!(!held.observe(&button(0x110, false)));
+        assert!(!held.observe(&key(30, false)));
+
+        assert!(held.observe(&key(42, true)));
+        assert!(held.observe(&button(0x110, true)));
+        assert!(held.observe(&key(30, true)));
+        // Auto-repeat is passed on, but owes only one release.
+        assert!(held.observe(&key(30, true)));
+        // Motion and scroll are never held.
+        assert!(held.observe(&InputEvent::PointerAxis { dx: 0.0, dy: 10.0 }));
+        assert_eq!(
+            held.owed_releases(),
+            vec![key(30, false), button(0x110, false), key(42, false)]
+        );
+
+        assert!(held.observe(&button(0x110, false)));
+        assert!(!held.observe(&button(0x110, false)));
+        assert_eq!(held.owed_releases(), vec![key(30, false), key(42, false)]);
+
+        held.clear();
+        assert!(held.owed_releases().is_empty());
+        assert!(!held.observe(&key(30, false)));
     }
 }
