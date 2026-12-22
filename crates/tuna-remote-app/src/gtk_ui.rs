@@ -618,7 +618,7 @@ fn wire_viewer_input(
             let is_wheel = c.unit() == gtk4::gdk::ScrollUnit::Wheel;
             let sent = scroll_to_axis(dx, dy, is_wheel)
                 .is_some_and(|(dx, dy)| send(InputEvent::PointerAxis { dx, dy }));
-            gtk4::glib::Propagation::from(!sent)
+            gtk4::glib::Propagation::from(sent)
         }
     });
     viewer.add_controller(scroll);
@@ -631,7 +631,7 @@ fn wire_viewer_input(
     };
     keys.connect_key_pressed({
         let key_event = key_event.clone();
-        move |_, _, code, _| gtk4::glib::Propagation::from(!key_event(code, true))
+        move |_, _, code, _| gtk4::glib::Propagation::from(key_event(code, true))
     });
     keys.connect_key_released(move |_, _, code, _| {
         key_event(code, false);
@@ -1723,6 +1723,9 @@ fn run_smoke_walkthrough(
     });
     app.quit();
 }
+
+#[cfg(test)]
+mod viewer_input_tests;
 
 #[cfg(test)]
 mod live_store_tests {
