@@ -155,6 +155,17 @@ pub struct LiveRendezvousNode {
     _discovery: Discovery,
     gossip: Gossip,
     holders: Mutex<HashMap<[u8; 32], Holder>>,
+    /// Finished record syncs that still answer the other member, by sync topic.
+    finished_syncs: Mutex<HashMap<Topic, AbortOnDrop>>,
+}
+
+/// Stops its task when dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl LiveRendezvousNode {
@@ -237,6 +248,7 @@ impl LiveRendezvousNode {
             _discovery: discovery,
             gossip,
             holders: Mutex::new(HashMap::new()),
+            finished_syncs: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -366,7 +378,9 @@ impl LiveRendezvousNode {
     /// rendezvous and signaling overlays), and sessions are accepted only with
     /// `remote_identity` (the remote node id from the verified session proof);
     /// any other peer is rejected. Returns `SyncTimeout` if no sync with the
-    /// member finishes within `timeout`. Events are *not* trusted: callers must
+    /// member finishes within `timeout`. The two members finish at slightly different
+    /// moments, so after returning, this node keeps answering the other one until
+    /// `timeout` is over. Events are *not* trusted: callers must
     /// run `verify_event_chain` (the daemon does, via `AuditStore::sync_peer_events`).
     pub async fn sync_session_record(
         &self,
@@ -379,6 +393,7 @@ impl LiveRendezvousNode {
         let remote =
             VerifyingKey::from_bytes(remote_identity).map_err(|_| BoundaryError::InvalidKey)?;
         let sync_topic = record_sync_topic(&topic, session_id);
+        self.finished_syncs.lock().await.remove(&sync_topic);
         let store = SqliteStoreBuilder::memory()
             .build()
             .await
@@ -445,8 +460,21 @@ impl LiveRendezvousNode {
                 },
             }
         };
-        let _ = handle.close().await;
-        outcome?;
+        if let Err(e) = outcome {
+            let _ = handle.close().await;
+            return Err(e);
+        }
+        // Closing now would cut off the other member's last messages, and its retries
+        // would find nobody.
+        let answering = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let _ = handle.close().await;
+            drop(log_sync);
+        });
+        let mut finished = self.finished_syncs.lock().await;
+        finished.retain(|_, sync| !sync.0.is_finished());
+        finished.insert(sync_topic, AbortOnDrop(answering));
+        drop(finished);
         received.sort_by_key(|e| e.seq);
         received.dedup_by_key(|e| e.seq);
         Ok(received)
@@ -747,6 +775,46 @@ mod tests {
         );
         assert!(matches!(a_res, Err(BoundaryError::SyncTimeout)));
         assert!(matches!(c_res, Err(BoundaryError::SyncTimeout)));
+    }
+
+    #[tokio::test]
+    async fn a_member_that_finished_first_still_answers_the_other() {
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            ..LiveNodeConfig::default()
+        };
+        let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let peer = BootstrapPeer {
+            node_id: a.node_id(),
+            addr: a.bound_addrs().await.unwrap()[0],
+        };
+        let b_cfg = LiveNodeConfig {
+            bootstrap: vec![peer],
+            ..cfg
+        };
+        let b_key = [0x24; 32];
+        let b = LiveRendezvousNode::spawn_with_key(b_cfg.clone(), &b_key)
+            .await
+            .unwrap();
+        let (topic, sid) = ([6u8; 32], "sess-late");
+        let (a_log, b_log) = (session_log(sid, 3), session_log(sid, 2));
+        let (a_id, b_id) = (a.node_id(), b.node_id());
+        let (a_got, b_got) = tokio::join!(
+            a.sync_session_record(topic, sid, &a_log, &b_id, Duration::from_secs(60)),
+            b.sync_session_record(topic, sid, &b_log, &a_id, Duration::from_secs(60)),
+        );
+        assert_eq!(a_got.unwrap(), b_log);
+        assert_eq!(b_got.unwrap(), a_log);
+
+        // `a` has returned, and `b` lost its connection and has to ask again.
+        drop(b);
+        let b = LiveRendezvousNode::spawn_with_key(b_cfg, &b_key)
+            .await
+            .unwrap();
+        let again = b
+            .sync_session_record(topic, sid, &b_log, &a_id, Duration::from_secs(30))
+            .await;
+        assert_eq!(again.unwrap(), a_log);
     }
 
     #[tokio::test]
