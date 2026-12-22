@@ -1060,4 +1060,36 @@ mod tests {
         assert!(sharer.auth_group.is_some());
         assert_eq!(sharer.state_machine.state(), SessionState::Connected);
     }
+
+    #[test]
+    fn the_peers_log_cannot_grow_without_limit() {
+        let sid = "sr-BIG";
+        let portal = Arc::new(MockPortalBackend::new());
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let mut session =
+            DaemonSession::new_sharer(sid.into(), [1; 32], false, portal, store).unwrap();
+        let own = session.log_builder.author_public_bytes();
+        let mut peer = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+        let chat = ChatGroupCipher::generate().unwrap().own_public_bytes();
+        session
+            .open_authenticated_group(
+                &own,
+                &peer.author_public_bytes(),
+                [1; 32],
+                [2; 32],
+                chat,
+                None,
+            )
+            .unwrap();
+        let mut send = |bytes: usize| {
+            let payload = SessionEventPayload::SessionRevoked {
+                session_id: sid.into(),
+                reason: "x".repeat(bytes),
+            };
+            session.receive_peer_event(&peer.append(0, payload).unwrap())
+        };
+        send(MAX_PEER_LOG_BYTES - 10_000).unwrap();
+        send(1_000).unwrap();
+        assert!(matches!(send(10_000), Err(SessionError::PeerLog(m)) if m.contains("too large")));
+    }
 }
