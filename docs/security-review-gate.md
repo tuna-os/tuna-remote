@@ -149,23 +149,54 @@ issue, before any tag, package or image inclusion.
 `scripts/check-release-gate.sh` reads the section above. It fails, and lists
 every reason, unless all of these hold:
 
-- the checklist has no unticked item and at least 9 ticked ones;
-- the reviewer model, reviewer family and approval date (`YYYY-MM-DD`) are
-  filled in, and the final approver is `hanthor`;
+- the checklist has at least 9 ticked items, and every list item that starts
+  with a bracket is ticked as exactly `- [x] `;
+- the reviewer model and family are filled in, are not a placeholder such as
+  `TBD`, and do not name Claude, Gemini or their vendors;
+- the final approver is `hanthor`;
+- the approval date is a `YYYY-MM-DD` date, not in the future and not before
+  the reviewed commit was made (UTC, with one day of slack);
 - the reviewed commit is a full 40-character SHA and an ancestor of `HEAD`;
-- nothing changed between the reviewed commit and `HEAD`, except in `docs/`,
-  `README.md`, `packaging/flatpak/flathub/` and
-  `packaging/flatpak/org.tunaos.Remote.metainfo.xml`.
+- nothing changed between the reviewed commit and `HEAD`, except:
+  - `docs/`, `README.md`, `packaging/flatpak/flathub/README.md` and
+    `packaging/flatpak/org.tunaos.Remote.metainfo.xml`;
+  - the `tag` and `commit` values in
+    `packaging/flatpak/flathub/org.tunaos.Remote.yml`. Any other change to that
+    manifest, such as a sandbox permission, needs a new review commit.
+
+If another model family writes code here, add it to `authors` in the script and
+to "Code authorship" above.
 
 So the version bump in `Cargo.toml` and `Cargo.lock`, and a regenerated
 `packaging/flatpak/cargo-sources.json`, must land before the reviewed commit.
 Any later change to code, build files or workflows needs a new review commit.
 
 The `release-gate` job in `.github/workflows/publish-flatpak.yml` runs the
-script on every `v*` tag and manual run. The `build` job needs it, so an
-unsigned release publishes no bundle. There is no bypass input. CI runs
+script, and the `build` job needs it. There is no bypass input. CI runs
 `scripts/test-release-gate.sh`, which tests the script, on every pull request.
 
-The job cannot stop someone from pushing a tag, submitting to Flathub or adding
-the app to an image by hand, and it cannot tell whether the values are true.
-The policy above still covers those.
+### Limits
+
+GitHub runs the workflow file from the ref that triggered it. The gate
+therefore covers only `v*` tags and manual runs on refs whose
+`publish-flatpak.yml` has the `release-gate` job. These run without it:
+
+- a manual run on an older ref, including `v0.1.0`, or a re-run of an old run;
+- a new `v*` tag on a commit from before the job was added;
+- a tag or branch whose copy of the workflow or script was changed to drop the
+  check.
+
+A maintainer has to close that gap outside this repository's files:
+
+- add a tag ruleset for `v*` (Settings → Rules → Rulesets) that restricts
+  creations, updates and deletions, with only the final approver allowed to
+  bypass it;
+- tag only commits on `main` that contain the `release-gate` job;
+- start manual runs only on `main` or a tag that passed the gate, and never
+  re-run or start the workflow on `v0.1.0`. A tag ruleset does not stop manual
+  runs; anyone with write access can start one.
+
+The job also cannot stop someone from submitting to Flathub or adding the app to
+an image by hand. It cannot tell whether the sign-off values are true, or
+whether the Flathub manifest's `tag` and `commit` point at a release that passed
+the gate. The policy above still covers those.

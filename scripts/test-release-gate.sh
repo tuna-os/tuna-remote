@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # Tests for check-release-gate.sh. Builds throwaway git repositories in a temporary
-# directory; the fixtures come from the real gate document, so a format change there
-# that the gate cannot read fails here.
+# directory; the fixtures come from the real gate document and Flathub manifest, so a
+# format change there that the gate cannot read fails here.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 gate=$here/check-release-gate.sh
 doc=docs/security-review-gate.md
+flathub=packaging/flatpak/flathub
+manifest=$flathub/org.tunaos.Remote.yml
+now=$(date -u +%s)
+# day <offset>: the UTC date that many days from now.
+day() { date -u -d "@$((now + $1 * 86400))" +%F; }
+today=$(day 0)
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -53,13 +59,14 @@ commit() { git -C "$1" add -A && git -C "$1" commit -q -m "$2"; }
 # new_repo <name>: one commit with code and the unsigned document. Sets $repo and $sha.
 new_repo() {
   repo=$work/$1
-  mkdir -p "$repo/docs" "$repo/crates/app" "$repo/packaging/flatpak/flathub"
+  mkdir -p "$repo/docs" "$repo/crates/app" "$repo/$flathub"
   git init -q -b main "$repo"
   git -C "$repo" config user.name 'Release Gate Test'
   git -C "$repo" config user.email 'release-gate@example.invalid'
   echo 'fn main() {}' >"$repo/crates/app/main.rs"
   echo 'version' >"$repo/Cargo.toml"
   cp "$work/unsigned.md" "$repo/$doc"
+  cp "$root/$manifest" "$repo/$manifest"
   commit "$repo" 'code under review'
   sha=$(git -C "$repo" rev-parse HEAD)
 }
@@ -71,15 +78,16 @@ sign() {
     -e 's/^(- Agent reviewer model:).*/\1 example-model-1/' \
     -e 's/^(- Agent reviewer family:).*/\1 Example/' \
     -e "s/^(- Commit SHA reviewed:).*/\\1 $1/" \
-    -e 's/^(- Final approval date:).*/\1 2027-01-31/' \
+    -e "s/^(- Final approval date:).*/\1 $today/" \
     "$work/unsigned.md" >"$repo/$doc"
   commit "$repo" 'sign off'
 }
 
-# edit <sed expression>: change the document of $repo and commit it.
+# edit <sed expression> [file]: change the document, or another file, of $repo and
+# commit it. An expression that changes nothing fails the commit and so the tests.
 edit() {
-  sed -E -i -e "$1" "$repo/$doc"
-  commit "$repo" 'edit the document'
+  sed -E -i -e "$1" "$repo/${2:-$doc}"
+  commit "$repo" "edit ${2:-$doc}"
 }
 
 new_repo unsigned
@@ -92,15 +100,58 @@ expect_pass 'signed document, only docs changed since' "$repo"
 new_repo release-metadata
 sign "$sha"
 echo notes >"$repo/README.md"
-echo manifest >"$repo/packaging/flatpak/flathub/org.tunaos.Remote.yml"
+echo steps >"$repo/$flathub/README.md"
 echo release >"$repo/packaging/flatpak/org.tunaos.Remote.metainfo.xml"
 commit "$repo" 'release metadata'
 expect_pass 'release metadata changed after the review' "$repo"
+
+new_repo manifest-bump
+sign "$sha"
+edit "s/^( +tag:).*/\\1 v9.8.7/; s/^( +commit:).*/\\1 $sha/" "$manifest"
+expect_pass 'Flathub manifest: tag and commit bumped' "$repo"
+
+# manifest_edit <name> <sed expression>: an edit the review has to cover.
+manifest_edit() {
+  new_repo "manifest-${1// /-}"
+  sign "$sha"
+  edit "$2" "$manifest"
+  expect_fail "Flathub manifest: $1" "$repo" "$manifest"
+}
+manifest_edit 'finish-args changed' 's/--share=network/--filesystem=host/'
+manifest_edit 'finish-args added with a bump' \
+  's/^( +tag:).*/\1 v9.8.7/; s/^( +)- --share=network/&\n\1- --filesystem=host/'
+manifest_edit 'source URL changed' 's/^( +url:).*/\1 https:\/\/example.invalid\/x.git/'
+manifest_edit 'build command changed' 's/cargo --offline build/cargo build/'
+manifest_edit 'commit is not a SHA' 's/^( +commit:).*/\1 main/'
+manifest_edit 'tag is not a version' 's/^( +tag:).*/\1 main/'
+manifest_edit 'commit line removed' '/^ +commit:/d'
+
+new_repo manifest-deleted
+sign "$sha"
+git -C "$repo" rm -q "$manifest"
+commit "$repo" 'delete the manifest'
+expect_fail 'Flathub manifest: deleted' "$repo" "$manifest"
+
+new_repo flathub-file
+sign "$sha"
+echo patch >"$repo/$flathub/extra.patch"
+commit "$repo" 'add a file next to the manifest'
+expect_fail 'new file next to the Flathub manifest' "$repo" "$flathub/extra.patch"
 
 new_repo one-unticked
 sign "$sha"
 edit '0,/^- \[x\]/s//- [ ]/'
 expect_fail 'one unticked box' "$repo" 'unticked'
+
+# The nine standard items stay ticked; one more is there in another form.
+n=0
+for item in '- [~] extra' '1. [ ] extra' '2) [ ] extra' '1. [x] extra' '* [ ] extra' \
+  '  - [ ] extra' '> - [ ] extra' '- [] extra' '- [X] extra' '- [TODO] extra' '-[ ] extra'; do
+  new_repo "item-$((++n))"
+  sign "$sha"
+  edit "0,/^- \\[x\\]/s//$item\\n&/"
+  expect_fail "extra item: $item" "$repo" 'unticked'
+done
 
 new_repo item-removed
 sign "$sha"
@@ -125,7 +176,49 @@ sign "$sha"
 edit 's/^- Final approval date:.*/&\n&/'
 expect_fail 'a field given twice' "$repo" "'Final approval date'"
 
-for date in 31-01-2027 2027-02-30; do
+# bad_reviewer <field> <value> <text the message must contain>
+bad_reviewer() {
+  new_repo "reviewer-$((++n))"
+  sign "$sha"
+  edit "s|^(- $1:).*|\\1 $2|"
+  expect_fail "$1: $2" "$repo" "$3"
+}
+for name in Claude claude ANTHROPIC 'Anthropic Claude' Gemini Google 'google gemini'; do
+  bad_reviewer 'Agent reviewer family' "$name" 'wrote the code'
+done
+for name in claude-opus-5 opus-b agy-gemini google/gemini-3; do
+  bad_reviewer 'Agent reviewer model' "$name" 'wrote the code'
+done
+for field in 'Agent reviewer model' 'Agent reviewer family'; do
+  for value in ________ TBD tbd. 'TODO: fill in' N/A none unknown '<name>' '?' - xxx; do
+    bad_reviewer "$field" "$value" 'placeholder'
+  done
+done
+
+# Names that only look like a refused value.
+new_repo reviewer-lookalike
+sign "$sha"
+edit 's/^(- Agent reviewer model:).*/\1 octopus-nonesuch-3.1/'
+expect_pass 'reviewer name that contains a refused word' "$repo"
+
+new_repo date-tomorrow
+sign "$sha"
+edit "s/^(- Final approval date:).*/\\1 $(day 1)/"
+expect_pass 'approved tomorrow in UTC, today further east' "$repo"
+
+for date in 2099-01-01 "$(day 3)"; do
+  new_repo "date-$date"
+  sign "$sha"
+  edit "s/^(- Final approval date:).*/\\1 $date/"
+  expect_fail "approved in the future: $date" "$repo" 'in the future'
+done
+
+new_repo date-before-review
+sign "$sha"
+edit "s/^(- Final approval date:).*/\\1 $(day -3)/"
+expect_fail 'approved before the reviewed commit was made' "$repo" 'before the reviewed commit'
+
+for date in 31-01-2026 2026-02-30; do
   new_repo "date-$date"
   sign "$sha"
   edit "s/^(- Final approval date:).*/\\1 $date/"
