@@ -37,7 +37,7 @@ code merges, not after.
    - Single user-facing error (`"that code did not work"`) across missing,
      expired, and undecryptable discovery outcomes.
    - Input frames injected in `WAITING_FOR_SHARER`, `DISCOVERED`, `CONNECTED`,
-     and `VIEWING` states are dropped and logged, never queued or forwarded.
+     and `VIEWING` states are dropped and counted, never queued or forwarded.
    - Control requested before view consent, or granted when any of the 3
      enforcement points disagrees, fails closed.
    - Tampered payload, deleted event, reordered event, and forged signature

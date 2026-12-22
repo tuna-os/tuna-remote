@@ -376,6 +376,11 @@ impl SessionLogBuilder {
         self.public_key
     }
 
+    /// Sequence number that the next appended event will get.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     /// Discard and zeroize the per-session Ed25519 identity key on session end/revoke.
     pub fn discard_key(&mut self) {
         self.key = None;

@@ -436,6 +436,12 @@ impl UsedInvitationTracker {
         Ok(())
     }
 
+    /// Undo [`Self::mark_used`] for an invitation that led to no session.
+    pub fn release(&mut self, topic: &[u8; 32], session_id: &str) {
+        self.used_topics.remove(topic);
+        self.used_sessions.remove(session_id);
+    }
+
     pub fn is_topic_used(&self, topic: &[u8; 32]) -> bool {
         self.used_topics.contains(topic)
     }
