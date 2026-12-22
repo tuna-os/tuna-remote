@@ -44,6 +44,7 @@ use crate::controller::{
     HeldInput, HelperUiModel, ScrollDeltaUnit, SharerUiModel, CONTROL_CONSENT_BODY,
     CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
+use crate::held_keys::HeldKeys;
 
 pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live: bool) -> i32 {
     if smoke_dir.is_some() && std::env::var_os("GSK_RENDERER").is_none() {
@@ -658,23 +659,41 @@ fn wire_viewer_input(
     viewer.add_controller(scroll);
 
     let keys = gtk4::EventControllerKey::new();
-    // GDK hardware keycodes are evdev + 8 (XKB offset).
-    let key_event = move |code: u32, pressed| {
-        code.checked_sub(8)
-            .is_some_and(|keycode| send(InputEvent::KeyboardKey { keycode, pressed }))
-    };
+    let held_keys = Rc::new(RefCell::new(HeldKeys::default()));
     keys.connect_key_pressed({
-        let key_event = key_event.clone();
-        move |_, _, code, _| gtk4::glib::Propagation::from(key_event(code, true))
+        let model = model.clone();
+        let held_keys = held_keys.clone();
+        let send = send.clone();
+        move |_, _, code, _| {
+            if !model.borrow().can_send_input() {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let press = held_keys.borrow_mut().press(code);
+            if let Some(ev) = press {
+                send(ev);
+            }
+            // A repeat is not sent, but must not act on the local page either.
+            gtk4::glib::Propagation::Stop
+        }
     });
-    keys.connect_key_released(move |_, _, code, _| {
-        key_event(code, false);
+    keys.connect_key_released({
+        let held_keys = held_keys.clone();
+        move |_, _, code, _| {
+            let release = held_keys.borrow_mut().release(code);
+            if let Some(ev) = release {
+                send(ev);
+            }
+        }
     });
     viewer.add_controller(keys);
 
     // Without focus the viewer no longer sees key releases, so nothing may stay held.
     let focus = gtk4::EventControllerFocus::new();
-    focus.connect_leave(move |_| release_held(false));
+    focus.connect_leave(move |_| {
+        release_held(false);
+        // Those releases are sent; only forget the keys here.
+        held_keys.borrow_mut().release_all();
+    });
     viewer.add_controller(focus);
 }
 

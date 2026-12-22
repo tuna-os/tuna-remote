@@ -300,6 +300,12 @@ fn check_viewer_input(display: &str) {
     );
     assert!(viewer.has_focus(), "a sent Tab moved the local focus");
 
+    // The other desktop repeats a held key itself, so local repeats are not sent.
+    input.key(KEY_A, true);
+    pump_gtk_events(1500);
+    input.key(KEY_A, false);
+    expect("held key", &[key(KEY_A, true), key(KEY_A, false)]);
+
     // A press in a bar is ignored, but a drag that ends in one is still released.
     input.move_to(IN_BAR);
     input.click(1);

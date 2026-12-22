@@ -96,7 +96,7 @@ Run these steps in order with the **Helper** on the **Give Help** tab and the **
    - **Result:** `[ ] Pass  [ ] Fail`
 
 5. **Request and grant control (`VIEWING` -> `CONTROLLING`)**
-   - **Action:** On the Helper's **Give Help** tab, click **Request Mouse & Keyboard Control**. On the Sharer's second, distinct prompt (**"Let this person control your mouse and keyboard?"**), click **Allow Control**.
+   - **Action:** On the Helper's **Give Help** tab, click **Request Mouse & Keyboard Control**. The Sharer must have turned on **Allow Remote Interaction** in the system dialog of step 3; otherwise granting control fails with a message that says so. On the Sharer's second, distinct prompt (**"Let this person control your mouse and keyboard?"**), click **Allow Control**.
    - **Expected result:** Helper cannot control until this second approval completes. On approval, `grant_control_consent` calls `RemoteDesktop::connect_to_eis` to open the `libei` (`reis`) input socket, promotes the `p2panda-auth` group permission to `Write`, logs `control.granted`, sends the `"Remote control granted"` notification, and enters `CONTROLLING`. Helper status changes to `"Controlling — pointer & keyboard active (click End Session to stop)"`.
    - **Result:** `[ ] Pass  [ ] Fail`
 
