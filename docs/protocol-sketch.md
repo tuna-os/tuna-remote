@@ -34,11 +34,12 @@ base32 alphabet (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, no `I`, `L`, `O`,
   design never treats it as one.
 - Lifetime: **10 minutes** from issue. After expiry the code is useless
   and the helper must generate a new one.
-- Attempts: the listening daemon enforces **5 failed joins per topic**
-  and the joining daemon applies a local failure cooldown; rendezvous
-  peer-IP rate limiting applies where controlled by the rendezvous
-  without revealing the topic. A code that has been used to open a
-  session cannot be reused.
+- Attempts: each side counts for itself and stops at **5 failed joins per
+  code**. The helper ends its session and withdraws the code; the sharer's
+  app refuses the code until it is restarted. Rendezvous peer-IP rate
+  limiting applies where controlled by the rendezvous without revealing
+  the topic. A code that has opened a session cannot be reused; the
+  sharer's app checks this too, in case the helper left it published.
 
 ### What the code derives
 
@@ -123,6 +124,10 @@ discovery) and the encrypted blob cross the network.
    `BLAKE3("tuna-remote/v1/session-proof" || session_key || own_role || peer_endpoint_id)`
    and checks the peer's value. A peer that only guessed the topic but
    never decrypted the invitation cannot complete this step.
+   Each side also checks that the endpoint ID in the peer's message is the
+   one QUIC authenticated, and the sharer checks that the helper's identity
+   is the one in the invitation. The helper keeps listening while strangers
+   connect: each handshake has 10 seconds, and up to 16 run side by side.
 3. On success, both sides open a p2panda group (a two-member session
    group via `p2panda-auth`) and append `session.opened` to the session
    record (section 2). The sharer's portal consent dialog is still to
@@ -132,12 +137,22 @@ If the code has expired, the invitation is gone, or the session key
 proof fails, the connection is dropped and the attempt is counted
 against the cap.
 
+The helper withdraws the invitation as soon as the sharer is connected, the
+helper cancels, the code expires, or the cap is reached.
+
 ## 2. Session record schema
 
 The session record is a p2panda group log: an append-only, hash-chained
-sequence of signed events, one log per member, synced between the two
-endpoints with `p2panda-sync`. It is the audit trail — the answer to
-"who did what to this machine" — and it survives the session.
+sequence of signed events, one log per member. It is the audit trail — the
+answer to "who did what to this machine" — and it survives the session.
+
+Each side sends its new events to the other over the authenticated control
+stream, as they happen. The receiver accepts only events that are signed by
+the peer's identity from the handshake and that continue its log without a
+gap; anything else ends the session. To end a session, each side sends its
+last events and then `SessionEnd`, so both copies include how it ended. If the
+connection breaks first, the copies can differ in the last events. (The code
+can also sync a record over `p2panda-sync`; the app does not use that.)
 
 ### Event envelope
 
@@ -284,10 +299,11 @@ daemon is in and what the user sees.
 
 1. **Q1: attempt cap enforcement (#2).** The cap is **5 failed joins per
    topic** (`MAX_FAILED_ATTEMPTS_PER_TOPIC` in `pairing.rs`, tracked by
-   `AttemptLimiter`). It is enforced on the sharer's daemon, which is the
-   only party that can tell a failed join from a successful one: after 5
-   failures the code is burned and the invitation is withdrawn. The
-   helper app also applies a local cooldown on code entry. The
+   `AttemptLimiter`). The helper listens, so it counts the peers that
+   fail its session's proof: after 5 it ends the session and withdraws the
+   invitation. The sharer dials, so it counts failed lookups and
+   connections for the code that was typed. Neither trusts the other's
+   count. The
    rendezvous does **not** rate-limit topic lookups: it sees only
    `topic` hashes, so it cannot tell a guess from a legitimate lookup
    without learning the topic, and a per-topic cap there would not stop

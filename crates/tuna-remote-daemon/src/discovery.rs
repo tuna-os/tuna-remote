@@ -316,6 +316,15 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
         Err(DiscoveryError::CodeDidNotWork)
     }
 
+    /// Sharer side: the code was found, but no session came of it. The user may try the same
+    /// code again, up to the attempt cap. A code that led to a session stays used up here,
+    /// whether or not the helper's side withdrew it.
+    pub fn connection_failed(&mut self, keys: &PairingKeys, invitation: &InvitationPayload) {
+        self.replay_guard
+            .release(&keys.topic, &invitation.session_id);
+        self.attempt_limiter.record_failure(&keys.topic);
+    }
+
     pub async fn withdraw_invitation(&self, topic: [u8; 32]) {
         self.backend.revoke_topic(topic).await;
     }

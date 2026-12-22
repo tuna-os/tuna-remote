@@ -37,6 +37,9 @@ pub enum SessionError {
     #[error("session-key proof did not verify; session group not opened")]
     SessionProofFailed,
 
+    #[error("the other side's session log was refused: {0}")]
+    PeerLog(String),
+
     #[error("revoke succeeded locally EXCEPT portal closure verification failed: {0}")]
     RevokeVerificationFailed(String),
 }
@@ -55,6 +58,18 @@ pub struct DaemonSession<P: PortalBackend> {
     pub channel: Option<AuthenticatedChannel>,
     session_key: [u8; 32],
     dropped_input_attempts: u64,
+    peer_log: Option<PeerLog>,
+}
+
+/// Disk space that the peer's part of one session record may take up.
+const MAX_PEER_LOG_BYTES: usize = 32 * 1024 * 1024;
+
+/// How far the peer's own log has been received. Its next event must continue from here.
+struct PeerLog {
+    identity: [u8; 32],
+    next_seq: u64,
+    last_hash: Option<[u8; 32]>,
+    bytes: usize,
 }
 
 impl<P: PortalBackend> DaemonSession<P> {
@@ -64,6 +79,7 @@ impl<P: PortalBackend> DaemonSession<P> {
         audit_store: Arc<LocalAuditStore>,
         ttl_ms: u64,
     ) -> Result<(Self, PairingCode), SessionError> {
+        audit_store.prune_now()?;
         let code = PairingCode::generate();
         let session_id = generate_session_id();
         let mut session_key = [0u8; 32];
@@ -98,6 +114,7 @@ impl<P: PortalBackend> DaemonSession<P> {
                 channel: None,
                 session_key,
                 dropped_input_attempts: 0,
+                peer_log: None,
             },
             code,
         ))
@@ -111,6 +128,7 @@ impl<P: PortalBackend> DaemonSession<P> {
         portal: Arc<P>,
         audit_store: Arc<LocalAuditStore>,
     ) -> Result<Self, SessionError> {
+        audit_store.prune_now()?;
         let identity = SessionIdentityKey::generate();
         let mut log_builder = SessionLogBuilder::new(session_id.clone(), identity);
         let chat_cipher = ChatGroupCipher::generate()?;
@@ -138,6 +156,7 @@ impl<P: PortalBackend> DaemonSession<P> {
             channel: None,
             session_key,
             dropped_input_attempts: 0,
+            peer_log: None,
         })
     }
 
@@ -195,6 +214,17 @@ impl<P: PortalBackend> DaemonSession<P> {
         self.chat_cipher.set_peer_public_bytes(peer_chat_x25519)?;
         let group = SessionAuthGroup::open(sharer_identity, helper_identity)?;
         self.auth_group = Some(group);
+        let own = self.log_builder.author_public_bytes();
+        self.peer_log = Some(PeerLog {
+            identity: if own == *helper_identity {
+                *sharer_identity
+            } else {
+                *helper_identity
+            },
+            next_seq: 0,
+            last_hash: None,
+            bytes: 0,
+        });
         self.channel = channel;
 
         let ev = self
@@ -401,14 +431,16 @@ impl<P: PortalBackend> DaemonSession<P> {
     pub async fn handle_remote_input(&mut self, event: InputEvent) -> Result<bool, SessionError> {
         let triad = self.consent_triad();
         if !triad.is_control_allowed() {
-            self.dropped_input_attempts += 1;
-            warn!(
-                session_id = %self.session_id,
-                state = ?triad.daemon_state,
-                portal_active = triad.portal_control_active,
-                group_control = triad.group_control_granted,
-                "dropped remote input outside authorized CONTROLLING state"
-            );
+            if self.count_dropped_input() {
+                warn!(
+                    session_id = %self.session_id,
+                    state = ?triad.daemon_state,
+                    portal_active = triad.portal_control_active,
+                    group_control = triad.group_control_granted,
+                    dropped = self.dropped_input_attempts,
+                    "dropped remote input outside authorized CONTROLLING state"
+                );
+            }
             return Ok(false);
         }
 
@@ -419,23 +451,31 @@ impl<P: PortalBackend> DaemonSession<P> {
                 | PortalError::InputNotReady
                 | PortalError::InputRejected(_)),
             ) => {
-                self.dropped_input_attempts += 1;
-                warn!(session_id = %self.session_id, reason = %e, "dropped remote input");
+                if self.count_dropped_input() {
+                    warn!(
+                        session_id = %self.session_id,
+                        reason = %e,
+                        dropped = self.dropped_input_attempts,
+                        "dropped remote input"
+                    );
+                }
                 Ok(false)
             }
             Err(e) => Err(SessionError::Portal(e)),
         }
     }
 
+    /// Count a dropped input event. Returns whether to log it: the helper decides how many
+    /// there are, so only the 1st, 2nd, 4th, 8th and so on get a line, with the total.
+    fn count_dropped_input(&mut self) -> bool {
+        self.dropped_input_attempts += 1;
+        self.dropped_input_attempts.is_power_of_two()
+    }
+
     /// Encrypt and append an in-session chat message.
     pub fn send_encrypted_chat(&mut self, plaintext: &str) -> Result<SessionEvent, SessionError> {
         let author = self.log_builder.author_public_bytes();
-        let next_seq = self
-            .audit_store
-            .load_verified(&self.session_id)?
-            .iter()
-            .filter(|e| e.author == author)
-            .count() as u64;
+        let next_seq = self.log_builder.next_seq();
         let payload = encrypt_chat_payload(
             &self.chat_cipher,
             &self.session_id,
@@ -449,6 +489,38 @@ impl<P: PortalBackend> DaemonSession<P> {
             .map_err(AuditError::Verify)?;
         self.audit_store.append_event(&ev)?;
         Ok(ev)
+    }
+
+    /// Verify and store one event of the peer's log. It must be signed by the peer that this
+    /// session was opened with, and continue its log without a gap.
+    ///
+    /// Works after the end of the session too: the peer's last event arrives then.
+    pub fn receive_peer_event(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
+        let refuse = |why: &str| Err(SessionError::PeerLog(why.to_owned()));
+        let Some(log) = self.peer_log.as_mut() else {
+            return refuse("no session is open");
+        };
+        if event.author != log.identity || event.session_id != self.session_id {
+            return refuse("an event is not from this session's peer");
+        }
+        if event.seq != log.next_seq || event.prev != log.last_hash {
+            return refuse("an event is missing or was changed");
+        }
+        let hash = event.event_hash().map_err(AuditError::Verify)?;
+        let size = tuna_remote_protocol::encode_canonical_cbor(event)
+            .map_err(AuditError::Verify)?
+            .len();
+        if log.bytes + size > MAX_PEER_LOG_BYTES {
+            return refuse("it is too large");
+        }
+        match self.audit_store.append_peer_event(event) {
+            Err(AuditError::Verify(e)) => return refuse(&e.to_string()),
+            other => other?,
+        };
+        log.next_seq += 1;
+        log.last_hash = Some(hash);
+        log.bytes += size;
+        Ok(())
     }
 
     pub fn decrypt_received_chat(&self, event: &SessionEvent) -> Result<String, SessionError> {
@@ -592,6 +664,35 @@ pub fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::portal::MockPortalBackend;
+
+    #[test]
+    fn every_new_session_deletes_logs_past_the_retention_period() {
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let portal = Arc::new(MockPortalBackend::new());
+        let old_log = |sid: &str| {
+            let expires_at = 0;
+            let mut log = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+            let session_id = sid.to_owned();
+            let payload = SessionEventPayload::CodeIssued {
+                session_id,
+                expires_at,
+            };
+            store
+                .append_event(&log.append(0, payload).unwrap())
+                .unwrap();
+        };
+        let stored = |sid: &str| !store.load_verified(sid).unwrap().is_empty();
+
+        old_log("sr-OLD1");
+        assert!(stored("sr-OLD1"));
+        DaemonSession::new_helper(portal.clone(), store.clone(), 1_000).unwrap();
+        assert!(!stored("sr-OLD1"));
+
+        old_log("sr-OLD2");
+        DaemonSession::new_sharer("sr-NEW".into(), [1; 32], false, portal, store.clone()).unwrap();
+        assert!(!stored("sr-OLD2"));
+        assert!(stored("sr-NEW"));
+    }
 
     #[tokio::test]
     async fn three_point_consent_blocks_input_whenever_any_point_disagrees() {
@@ -999,5 +1100,75 @@ mod tests {
             .unwrap();
         assert!(sharer.auth_group.is_some());
         assert_eq!(sharer.state_machine.state(), SessionState::Connected);
+    }
+
+    #[test]
+    fn the_peers_log_cannot_grow_without_limit() {
+        let sid = "sr-BIG";
+        let portal = Arc::new(MockPortalBackend::new());
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let mut session =
+            DaemonSession::new_sharer(sid.into(), [1; 32], false, portal, store).unwrap();
+        let own = session.log_builder.author_public_bytes();
+        let mut peer = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+        let chat = ChatGroupCipher::generate().unwrap().own_public_bytes();
+        session
+            .open_authenticated_group(
+                &own,
+                &peer.author_public_bytes(),
+                [1; 32],
+                [2; 32],
+                chat,
+                None,
+            )
+            .unwrap();
+        let mut send = |bytes: usize| {
+            let payload = SessionEventPayload::SessionRevoked {
+                session_id: sid.into(),
+                reason: "x".repeat(bytes),
+            };
+            session.receive_peer_event(&peer.append(0, payload).unwrap())
+        };
+        send(MAX_PEER_LOG_BYTES - 10_000).unwrap();
+        send(1_000).unwrap();
+        assert!(matches!(send(10_000), Err(SessionError::PeerLog(m)) if m.contains("too large")));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogLines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refused_input_does_not_flood_the_log() {
+        let log = LogLines::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut session =
+            DaemonSession::new_sharer("sr-FLOOD".into(), [1; 32], false, portal, store).unwrap();
+        let key = InputEvent::KeyboardKey {
+            keycode: 30,
+            pressed: true,
+        };
+        for _ in 0..10_000 {
+            assert!(!session.handle_remote_input(key).await.unwrap());
+        }
+        assert_eq!(session.dropped_input_attempts(), 10_000);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines = text.lines().filter(|l| l.contains("dropped remote input"));
+        // 1, 2, 4, ... 8192.
+        assert_eq!(lines.count(), 14, "{text}");
     }
 }

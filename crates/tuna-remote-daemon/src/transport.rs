@@ -10,7 +10,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::endpoint::{presets, Connection, Incoming, RecvStream, SendStream};
 pub use iroh::EndpointAddr;
 use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use rand::rngs::OsRng;
@@ -20,9 +20,10 @@ use tokio::task::JoinSet;
 use tuna_remote_protocol::{
     compute_session_proof, decode_control_frame, decode_video_frame, encode_control_frame,
     encode_video_frame, verify_session_proof, ControlMessage, HandshakeProofFrame, PeerRole,
-    VideoFramePacket, DEFAULT_PUBLIC_RELAYS, MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES,
-    TUNA_REMOTE_ALPN,
+    VideoFramePacket, DEFAULT_PUBLIC_RELAYS, MAX_CONTROL_FRAME_BYTES,
+    MAX_FAILED_ATTEMPTS_PER_TOPIC, MAX_VIDEO_FRAME_BYTES, TUNA_REMOTE_ALPN,
 };
+use zeroize::Zeroizing;
 
 use crate::pacing::{FrameOnTheWay, FramePacer};
 
@@ -43,6 +44,9 @@ pub enum TransportError {
     #[error("session-key mutual proof failed: {0}")]
     AuthFailed(String),
 
+    #[error("a peer asked for another session")]
+    OtherSession,
+
     #[error("stream I/O error: {0}")]
     StreamIo(String),
 
@@ -59,6 +63,83 @@ pub enum RelayPolicy {
     Custom(Vec<String>),
     /// Strictly local / no relay (for isolated unit/integration tests).
     Disabled,
+}
+
+/// Time for one incoming connection to prove that it knows the session key.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Incoming connections that may be in the handshake at the same time.
+const MAX_PENDING_HANDSHAKES: usize = 16;
+
+/// An authenticated peer: the channel, the peer's proof frame, and whether a relay is used.
+pub type Authenticated = (AuthenticatedChannel, HandshakeProofFrame, bool);
+
+/// What the helper needs to answer a handshake.
+#[derive(Clone)]
+struct HelperSide {
+    endpoint_id: [u8; 32],
+    session_id: String,
+    session_key: Zeroizing<[u8; 32]>,
+    identity: [u8; 32],
+    x25519: [u8; 32],
+}
+
+impl HelperSide {
+    async fn authenticate(&self, incoming: Incoming) -> Result<Authenticated, TransportError> {
+        let conn = incoming
+            .await
+            .map_err(|e| TransportError::Accept(e.to_string()))?;
+        let (mut send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| TransportError::StreamIo(e.to_string()))?;
+
+        let peer_frame: HandshakeProofFrame =
+            read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
+        if peer_frame.version != 1 || peer_frame.session_id != self.session_id {
+            conn.close(1u32.into(), b"session mismatch");
+            return Err(TransportError::OtherSession);
+        }
+        // QUIC has proven who is at the other end; the frame only claims it.
+        if peer_frame.sender_endpoint != *conn.remote_id().as_bytes() {
+            conn.close(1u32.into(), b"endpoint mismatch");
+            return Err(TransportError::AuthFailed("endpoint mismatch".into()));
+        }
+        if verify_session_proof(
+            &self.session_key,
+            PeerRole::Sharer,
+            &self.endpoint_id,
+            &peer_frame.proof,
+        )
+        .is_err()
+        {
+            conn.close(1u32.into(), b"invalid session proof");
+            return Err(TransportError::AuthFailed(
+                "sharer failed session_key proof".into(),
+            ));
+        }
+
+        let reply = HandshakeProofFrame {
+            version: 1,
+            session_id: self.session_id.clone(),
+            sender_endpoint: self.endpoint_id,
+            sender_identity: self.identity,
+            sender_x25519: self.x25519,
+            proof: compute_session_proof(
+                &self.session_key,
+                PeerRole::Helper,
+                &peer_frame.sender_endpoint,
+            ),
+        };
+        write_cbor_framed(&mut send, &reply, MAX_CONTROL_FRAME_BYTES).await?;
+
+        let relay_used = connection_uses_relay(&conn);
+        Ok((
+            AuthenticatedChannel::new(conn, send, recv),
+            peer_frame,
+            relay_used,
+        ))
+    }
 }
 
 /// Active iroh transport endpoint bound with a fresh per-session secret key.
@@ -133,7 +214,7 @@ impl SessionEndpoint {
         own_identity: [u8; 32],
         own_x25519: [u8; 32],
         expected_helper_endpoint: [u8; 32],
-    ) -> Result<(AuthenticatedChannel, HandshakeProofFrame, bool), TransportError> {
+    ) -> Result<Authenticated, TransportError> {
         let conn = self
             .endpoint
             .connect(helper_addr, TUNA_REMOTE_ALPN)
@@ -161,6 +242,7 @@ impl SessionEndpoint {
             read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
         if peer_frame.session_id != session_id
             || peer_frame.sender_endpoint != expected_helper_endpoint
+            || *conn.remote_id().as_bytes() != expected_helper_endpoint
         {
             conn.close(1u32.into(), b"session mismatch");
             return Err(TransportError::AuthFailed(
@@ -190,8 +272,8 @@ impl SessionEndpoint {
         ))
     }
 
-    /// Helper side: accept incoming QUIC connection and verify peer's `session_key` proof
-    /// before allowing any media or control stream.
+    /// Helper side: accept one QUIC connection and verify the peer's `session_key` proof
+    /// before allowing any media or control stream. `timeout` covers all of it.
     pub async fn accept_and_authenticate(
         &self,
         session_id: &str,
@@ -199,60 +281,84 @@ impl SessionEndpoint {
         own_identity: [u8; 32],
         own_x25519: [u8; 32],
         timeout: Duration,
-    ) -> Result<(AuthenticatedChannel, HandshakeProofFrame, bool), TransportError> {
-        let incoming = tokio::time::timeout(timeout, self.endpoint.accept())
-            .await
-            .map_err(|_| TransportError::Accept("timed out waiting for peer".into()))?
-            .ok_or_else(|| TransportError::Accept("endpoint closed".into()))?;
+    ) -> Result<Authenticated, TransportError> {
+        let me = self.helper_side(session_id, session_key, own_identity, own_x25519);
+        tokio::time::timeout(timeout, async {
+            let incoming = self
+                .endpoint
+                .accept()
+                .await
+                .ok_or_else(|| TransportError::Accept("endpoint closed".into()))?;
+            me.authenticate(incoming).await
+        })
+        .await
+        .map_err(|_| TransportError::Accept("timed out waiting for peer".into()))?
+    }
 
-        let conn = incoming
-            .await
-            .map_err(|e| TransportError::Accept(e.to_string()))?;
-
-        let (mut send, mut recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|e| TransportError::StreamIo(e.to_string()))?;
-
-        let peer_frame: HandshakeProofFrame =
-            read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
-        if peer_frame.version != 1 || peer_frame.session_id != session_id {
-            conn.close(1u32.into(), b"session mismatch");
-            return Err(TransportError::AuthFailed("session mismatch".into()));
+    /// Helper side: wait up to `timeout` for the sharer, whatever else connects meanwhile.
+    ///
+    /// The endpoint ID is no secret, so anybody may connect. Handshakes run side by side and
+    /// each has its own time limit: a stranger who connects and stays silent does not keep
+    /// the sharer out. Gives up after [`MAX_FAILED_ATTEMPTS_PER_TOPIC`] wrong proofs. Only
+    /// a peer that names this session counts: the session ID comes from the invitation.
+    pub async fn accept_sharer(
+        &self,
+        session_id: &str,
+        session_key: &[u8; 32],
+        own_identity: [u8; 32],
+        own_x25519: [u8; 32],
+        timeout: Duration,
+    ) -> Result<Authenticated, TransportError> {
+        let me = self.helper_side(session_id, session_key, own_identity, own_x25519);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut handshakes = tokio::task::JoinSet::new();
+        let mut wrong_proofs = 0;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(TransportError::Accept("timed out waiting for peer".into()));
+                }
+                incoming = self.endpoint.accept(), if handshakes.len() < MAX_PENDING_HANDSHAKES => {
+                    let incoming = incoming
+                        .ok_or_else(|| TransportError::Accept("endpoint closed".into()))?;
+                    let me = me.clone();
+                    handshakes.spawn(async move {
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, me.authenticate(incoming)).await
+                    });
+                }
+                Some(done) = handshakes.join_next() => match done {
+                    Ok(Ok(Ok(peer))) => return Ok(peer),
+                    Ok(Ok(Err(e @ TransportError::AuthFailed(_)))) => {
+                        wrong_proofs += 1;
+                        tracing::warn!(session_id, wrong_proofs, "rejected a connection: {e}");
+                        if wrong_proofs >= MAX_FAILED_ATTEMPTS_PER_TOPIC {
+                            return Err(TransportError::AuthFailed(
+                                "too many failed attempts".into(),
+                            ));
+                        }
+                    }
+                    // Silent, broken, gone or for another session. That proves nothing
+                    // about the code.
+                    _ => {}
+                },
+            }
         }
+    }
 
-        if verify_session_proof(
-            session_key,
-            PeerRole::Sharer,
-            &self.endpoint_id(),
-            &peer_frame.proof,
-        )
-        .is_err()
-        {
-            conn.close(1u32.into(), b"invalid session proof");
-            return Err(TransportError::AuthFailed(
-                "sharer failed session_key proof".into(),
-            ));
-        }
-
-        let own_proof =
-            compute_session_proof(session_key, PeerRole::Helper, &peer_frame.sender_endpoint);
-        let reply = HandshakeProofFrame {
-            version: 1,
+    fn helper_side(
+        &self,
+        session_id: &str,
+        session_key: &[u8; 32],
+        identity: [u8; 32],
+        x25519: [u8; 32],
+    ) -> HelperSide {
+        HelperSide {
+            endpoint_id: self.endpoint_id(),
             session_id: session_id.to_owned(),
-            sender_endpoint: self.endpoint_id(),
-            sender_identity: own_identity,
-            sender_x25519: own_x25519,
-            proof: own_proof,
-        };
-        write_cbor_framed(&mut send, &reply, MAX_CONTROL_FRAME_BYTES).await?;
-
-        let relay_used = connection_uses_relay(&conn);
-        Ok((
-            AuthenticatedChannel::new(conn, send, recv),
-            peer_frame,
-            relay_used,
-        ))
+            session_key: Zeroizing::new(*session_key),
+            identity,
+            x25519,
+        }
     }
 
     pub fn close_and_zeroize(mut self) {
@@ -727,12 +833,12 @@ mod tests {
             }
             sharer
         });
-        // Hold every frame until no more arrive.
-        let mut held = Vec::new();
+        // Hold every frame until no more arrive. The first one may take long on a busy machine.
+        let first = tokio::time::timeout(Duration::from_secs(20), rx.recv());
+        let mut held = vec![first.await.expect("video arrives").unwrap()];
         while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
             held.push(f);
         }
-        assert!(!held.is_empty());
         assert!(
             held.len() * FRAME <= VIDEO_RECEIVE_BUDGET_KIB as usize * 1024,
             "holds {} MiB",
@@ -822,6 +928,121 @@ mod tests {
         assert!(e.contains("stopped reading"), "{e}");
     }
 
+    const KEY: [u8; 32] = [0x5A; 32];
+    const TEN: Duration = Duration::from_secs(10);
+
+    async fn connect(
+        from: &SessionEndpoint,
+        to: &SessionEndpoint,
+        key: &[u8; 32],
+    ) -> Result<Authenticated, TransportError> {
+        from.connect_and_authenticate(to.addr(), "sr-T", key, [3; 32], [4; 32], to.endpoint_id())
+            .await
+    }
+
+    #[tokio::test]
+    async fn strangers_who_connect_first_do_not_keep_the_sharer_out() {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let stranger = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let sharer = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let accept = helper.accept_sharer("sr-T", &KEY, [1; 32], [2; 32], TEN);
+        let others = async {
+            // One stays silent, one sends a wrong proof, then the sharer arrives.
+            let silent = stranger
+                .inner()
+                .connect(helper.addr(), TUNA_REMOTE_ALPN)
+                .await
+                .unwrap();
+            assert!(connect(&stranger, &helper, &[0x99; 32]).await.is_err());
+            let peer =
+                tokio::time::timeout(Duration::from_secs(3), connect(&sharer, &helper, &KEY))
+                    .await
+                    .expect("not held up by the silent stranger")
+                    .unwrap();
+            (silent, peer)
+        };
+        let (accepted, (_silent, _peer)) = tokio::join!(accept, others);
+        assert_eq!(accepted.unwrap().1.sender_endpoint, sharer.endpoint_id());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_sharer_stops_after_five_wrong_proofs() {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let stranger = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let accept = helper.accept_sharer("sr-T", &KEY, [1; 32], [2; 32], TEN);
+        let attempts = async {
+            for _ in 0..MAX_FAILED_ATTEMPTS_PER_TOPIC {
+                assert!(connect(&stranger, &helper, &[0x99; 32]).await.is_err());
+            }
+        };
+        let (accepted, ()) = tokio::join!(accept, attempts);
+        assert!(matches!(accepted, Err(TransportError::AuthFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn peers_that_do_not_know_the_session_do_not_use_up_the_attempts() {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let stranger = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let sharer = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let accept = helper.accept_sharer("sr-T", &KEY, [1; 32], [2; 32], TEN);
+        let others = async {
+            let (addr, id) = (helper.addr(), helper.endpoint_id());
+            for _ in 0..2 * MAX_FAILED_ATTEMPTS_PER_TOPIC {
+                let r = stranger
+                    .connect_and_authenticate(addr.clone(), "sr-X", &KEY, [3; 32], [4; 32], id)
+                    .await;
+                assert!(r.is_err());
+            }
+            connect(&sharer, &helper, &KEY).await.unwrap()
+        };
+        let (accepted, _peer) = tokio::join!(accept, others);
+        assert_eq!(accepted.unwrap().1.sender_endpoint, sharer.endpoint_id());
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_does_not_outlast_the_accept_timeout() {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let stranger = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let _silent = tokio::join!(
+            async {
+                let half = Duration::from_millis(500);
+                let r = helper.accept_and_authenticate("sr-T", &KEY, [1; 32], [2; 32], half);
+                let r = tokio::time::timeout(TEN, r).await.expect("must time out");
+                assert!(matches!(r, Err(TransportError::Accept(_))));
+            },
+            stranger.inner().connect(helper.addr(), TUNA_REMOTE_ALPN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_claim_another_endpoint_even_with_the_session_key() {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let liar = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let accept = helper.accept_and_authenticate("sr-T", &KEY, [1; 32], [2; 32], TEN);
+        let lie = async {
+            let conn = liar
+                .inner()
+                .connect(helper.addr(), TUNA_REMOTE_ALPN)
+                .await
+                .unwrap();
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            let frame = HandshakeProofFrame {
+                version: 1,
+                session_id: "sr-T".into(),
+                sender_endpoint: [0xEE; 32],
+                sender_identity: [3; 32],
+                sender_x25519: [4; 32],
+                proof: compute_session_proof(&KEY, PeerRole::Sharer, &helper.endpoint_id()),
+            };
+            write_cbor_framed(&mut send, &frame, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap();
+            (conn, send, recv)
+        };
+        let (accepted, _open) = tokio::join!(accept, lie);
+        assert!(matches!(accepted, Err(TransportError::AuthFailed(m)) if m.contains("endpoint")));
+    }
+
     /// Bind a relay-only endpoint (no IP transports, so no direct path can exist)
     /// that trusts the local test relay's self-signed certificate.
     async fn bind_relay_only(relays: &iroh::RelayMap) -> SessionEndpoint {
@@ -888,5 +1109,18 @@ mod tests {
         sharer_chan.close(b"test done");
         helper.close_and_zeroize();
         sharer.close_and_zeroize();
+    }
+
+    /// iroh moves its relays between releases. This fails when an iroh update does so.
+    #[test]
+    fn default_relays_are_the_production_relays_of_the_iroh_version_in_use() {
+        let mut ours: Vec<RelayUrl> = DEFAULT_PUBLIC_RELAYS
+            .iter()
+            .map(|r| r.parse().unwrap())
+            .collect();
+        let mut theirs: Vec<RelayUrl> = iroh::defaults::prod::default_relay_map().urls();
+        ours.sort();
+        theirs.sort();
+        assert_eq!(ours, theirs);
     }
 }
