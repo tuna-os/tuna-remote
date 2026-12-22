@@ -4,7 +4,7 @@ This runbook covers the one deferred acceptance criterion for issue #5: running 
 
 > **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). If the node or stores cannot start, the status labels show the error and the session buttons are disabled.
 
-> **Before you run this:** the live run is worth doing only once [#58](https://github.com/tuna-os/tuna-remote/issues/58) (live portal input delivery and closure check) has landed; until then the control and revoke steps cannot pass. Pairing across separate networks also needs [#18](https://github.com/tuna-os/tuna-remote/issues/18).
+> **Before you run this:** use a build of `main`, because release v0.1.0 has no `--live`. Input delivery and the closure check ([#58](https://github.com/tuna-os/tuna-remote/issues/58)) have landed, and CI runs the daemon's portal code against a headless GNOME session ([e2e-harness.md](e2e-harness.md#headless-gnome-lane)). This runbook covers what CI does not: two computers, the installed Flatpaks, the app's own windows, and pairing. Pairing needs a bootstrap node, see below; nobody has tried it between two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)).
 
 ## 1. Prerequisites
 

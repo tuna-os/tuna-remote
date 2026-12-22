@@ -1,0 +1,71 @@
+name: gnome-portal
+
+# Runs the real portal backend against a headless GNOME session. See docs/e2e-harness.md.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - .github/workflows/gnome-portal.yml
+      - scripts/gnome-portal-session.sh
+      - scripts/gnome-portal-helper.py
+      - crates/tuna-remote-daemon/examples/gnome_portal.rs
+      - crates/tuna-remote-daemon/src/portal.rs
+      - crates/tuna-remote-daemon/src/eis_input.rs
+      - crates/tuna-remote-daemon/src/media.rs
+      - crates/tuna-remote-daemon/src/session.rs
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gnome-portal:
+    name: portal backend on headless GNOME
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Install GNOME, the portal and the build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            pkg-config \
+            dbus-daemon \
+            gnome-shell \
+            xdg-desktop-portal \
+            xdg-desktop-portal-gnome \
+            pipewire \
+            pipewire-bin \
+            wireplumber \
+            gstreamer1.0-pipewire \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly \
+            libgl1-mesa-dri \
+            libglib2.0-bin \
+            at-spi2-core \
+            gir1.2-atspi-2.0 \
+            python3-gi
+      - name: Share, control, deny and kill against the real portal
+        env:
+          GNOME_PORTAL_LOGS: ${{ github.workspace }}/gnome-portal-logs
+        run: scripts/gnome-portal-session.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: gnome-portal-logs
+          path: gnome-portal-logs/
+          if-no-files-found: warn
