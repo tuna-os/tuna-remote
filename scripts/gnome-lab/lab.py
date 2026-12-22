@@ -213,6 +213,26 @@ def killing_the_app_ends_the_session():
     assert "revoke" not in log.read_text(), "the check had time to clean up"
 
 
+def killing_the_app_during_a_revoke_ends_the_session():
+    log = check("--wait-for-desktop")
+    answer(ALLOW_INTERACTION, SECOND_SCREEN, SHARE)
+    wait("the check to wait", lambda: "stop sharing" in log.read_text(), 30)
+    assert sharing() is True
+    # A portal that does not answer keeps the revoke from finishing.
+    portal = ("systemctl", "--user", "kill", "xdg-desktop-portal.service")
+    run(*portal, "--signal=STOP")
+    try:
+        run("systemctl", "--user", "kill", "--signal=INT", "lab-check")
+        wait("the revoke to start", lambda: "revoke: starting" in log.read_text(), 5)
+        time.sleep(0.3)
+        assert sharing() is True, "the revoke was over before the kill"
+        run("systemctl", "--user", "kill", "--signal=KILL", "lab-check")
+    finally:
+        run(*portal, "--signal=CONT")
+    wait("the shell to stop showing a shared screen", lambda: sharing() is False)
+    assert "after" not in log.read_text(), "the revoke had time to finish"
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     run("systemctl", "--user", "set-environment", *(f"{k}={v}" for k, v in SESSION.items()))
@@ -238,6 +258,7 @@ def main():
         cancelling_shares_nothing,
         stopping_from_the_system_menu_ends_the_session,
         killing_the_app_ends_the_session,
+        killing_the_app_during_a_revoke_ends_the_session,
     ):
         print(f"=== {scenario.__name__}", flush=True)
         try:

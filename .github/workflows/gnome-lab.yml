@@ -1,7 +1,7 @@
 name: gnome-lab
 
 # Share, control and revoke against a real headless GNOME Shell. It takes minutes, so it
-# runs only when the code that touches the desktop changes.
+# runs only when the code that touches the desktop changes, and weekly because GNOME changes too.
 on:
   pull_request:
     paths:
@@ -13,6 +13,8 @@ on:
       - scripts/gnome-lab.sh
       - scripts/gnome-lab/**
       - .github/workflows/gnome-lab.yml
+  schedule:
+    - cron: "17 5 * * 1"
   workflow_dispatch:
 
 permissions:
