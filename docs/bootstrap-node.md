@@ -1,11 +1,14 @@
 # Running a bootstrap node
 
-A helper and a sharer need one address that both know before they can find
-each other. `tuna-remote-bootstrap` is that address. It introduces them and
-is not part of their session.
+You do not need one. A helper and a sharer find each other with the pairing
+code and the public iroh relays (see [internet-pairing.md](internet-pairing.md)).
+
+`tuna-remote-bootstrap` is a second meeting point that you run yourself. It
+introduces the two computers and is not part of their session. It tells every
+app that contacts it the addresses of the others it knows, so give it only to
+people who may see each other's.
 
 The project runs no public node, and `DEFAULT_BOOTSTRAP_PEERS` is empty.
-Without a node the app says so at start and disables pairing.
 
 ## What you need
 

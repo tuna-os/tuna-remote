@@ -3,11 +3,13 @@
 //! The only test in this file: it looks at the sockets of the whole process.
 
 use std::collections::BTreeSet;
-use std::net::{TcpListener, UdpSocket};
+use std::net::UdpSocket;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tuna_remote_app::bridge::{
     HelperBridge, HelperCommand, HelperEvent, SharerBridge, SharerCommand, SharerEvent,
@@ -58,8 +60,12 @@ async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_mode_contacts_nobody_until_the_user_starts_pairing() {
-    // A relay and a bootstrap node that only count who calls.
-    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    // A relay behind a door that counts who calls, and a bootstrap node that only counts.
+    let mut config = ServerConfig::default();
+    config.relay = Some(RelayConfig::new(([127, 0, 0, 1], 0)));
+    let server = Server::spawn(config).await.unwrap();
+    let relay_addr = server.http_addr().unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node = UdpSocket::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", relay.local_addr().unwrap());
     let bootstrap = BootstrapPeer {
@@ -68,13 +74,16 @@ async fn live_mode_contacts_nobody_until_the_user_starts_pairing() {
     };
     let (relay_calls, node_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let before = internet_sockets();
-    assert_eq!(before.len(), 2);
-    std::thread::spawn({
+    assert!(before.len() >= 3);
+    tokio::spawn({
         let calls = relay_calls.clone();
-        move || {
-            while let Ok((conn, _)) = relay.accept() {
+        async move {
+            while let Ok((mut conn, _)) = relay.accept().await {
                 calls.fetch_add(1, Ordering::SeqCst);
-                drop(conn);
+                tokio::spawn(async move {
+                    let mut relay = TcpStream::connect(relay_addr).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut conn, &mut relay).await;
+                });
             }
         }
     });

@@ -30,7 +30,6 @@ pub use tuna_desktop::{
     detect_desktop_flavor, probe_desktop_capabilities, DesktopCapabilities, DesktopFlavor,
 };
 pub use tuna_remote_protocol::p2panda_boundary::live::{
-    bootstrap_from_sources, default_bootstrap, default_relays, parse_bootstrap_list,
-    require_bootstrap, BootstrapPeer, LiveNodeConfig, LiveRendezvousNode, BOOTSTRAP_ENV,
-    DEFAULT_BOOTSTRAP_PEERS,
+    bootstrap_from_sources, default_bootstrap, default_relays, parse_bootstrap_list, BootstrapPeer,
+    LiveNodeConfig, LiveRendezvousNode, BOOTSTRAP_ENV, DEFAULT_BOOTSTRAP_PEERS,
 };

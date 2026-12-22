@@ -4,7 +4,7 @@ This runbook covers the one deferred acceptance criterion for issue #5: running 
 
 > **Not ready for a live VM run yet:** do not start one until [#58](https://github.com/tuna-os/tuna-remote/issues/58) (sharer-side input delivery) and [#18](https://github.com/tuna-os/tuna-remote/issues/18) (rendezvous relay and bootstrap program) are merged. Before then, step 6 (pointer and keyboard input) and pairing across separate networks cannot pass.
 
-> **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). No node runs until a code is issued or entered. If there is no bootstrap peer or the stores cannot be opened, the status labels show the error and the session buttons are disabled.
+> **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). No node runs until a code is issued or entered. If the stores cannot be opened, the status labels show the error and the session buttons are disabled.
 
 > **Before you run this:** the live run is worth doing only once [#58](https://github.com/tuna-os/tuna-remote/issues/58) (live portal input delivery and closure check) has landed; until then the control and revoke steps cannot pass. Pairing across separate networks also needs [#18](https://github.com/tuna-os/tuna-remote/issues/18).
 
@@ -55,8 +55,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 ### Network, bootstrap, and iroh relay notes
 
 - **Outbound-only connections:** Both peers use `iroh` QUIC (`tuna-remote/v1` ALPN), trying direct P2P hole-punching first and falling back to the public iroh relays (`DEFAULT_PUBLIC_RELAYS` in `crates/tuna-remote-protocol/src/wire.rs`). No inbound router ports need to be opened on either helper or sharer.
-- **Bootstrap peers (`TUNA_REMOTE_BOOTSTRAP`):** `DEFAULT_BOOTSTRAP_PEERS` is currently empty, so live rendezvous (`P2pandaNetRendezvous`) needs at least one reachable bootstrap peer passed via `TUNA_REMOTE_BOOTSTRAP=<64-hex node id>@<ip:port>[,...]`. Without one, live mode shows an error and disables pairing. [bootstrap-node.md](bootstrap-node.md) explains how to run a node; [internet-pairing.md](internet-pairing.md) has the format and the standalone two-machine pairing test.
-- Passing the environment variable into the Flatpak:
+- **Bootstrap peers (`TUNA_REMOTE_BOOTSTRAP`):** optional. The code and the relays are enough for the two computers to find each other; see [internet-pairing.md](internet-pairing.md), which also has the standalone two-machine pairing test. To use a node of your own ([bootstrap-node.md](bootstrap-node.md)), pass it into the Flatpak:
 
   ```sh
   flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote --live

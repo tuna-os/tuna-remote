@@ -18,7 +18,7 @@ use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use tuna_remote_daemon::discovery::{DiscoveryService, P2pandaNetRendezvous};
 use tuna_remote_daemon::session::now_unix_ms;
 use tuna_remote_daemon::transport::{endpoint_addr_from_bytes, RelayPolicy, SessionEndpoint};
-use tuna_remote_daemon::{BootstrapPeer, LiveNodeConfig, LiveRendezvousNode};
+use tuna_remote_daemon::{BootstrapPeer, LiveNodeConfig};
 use tuna_remote_protocol::{encode_session_id, Argon2Params, InvitationPayload, PairingCode};
 
 const RELAY_PORT: u16 = 3340;
@@ -72,13 +72,15 @@ async fn main() -> Res<()> {
     }
 
     let bootstrap: BootstrapPeer = read_when_ready(&dir.join("bootstrap")).await?.parse()?;
-    let node = LiveRendezvousNode::spawn(LiveNodeConfig {
-        bootstrap: vec![bootstrap],
-        relays,
-        ..LiveNodeConfig::default()
-    })
-    .await?;
-    let rendezvous = Arc::new(P2pandaNetRendezvous::new(node, STEP));
+    // As the app does it.
+    let rendezvous = Arc::new(P2pandaNetRendezvous::on_demand(
+        LiveNodeConfig {
+            bootstrap: vec![bootstrap],
+            relays,
+            ..LiveNodeConfig::default()
+        },
+        STEP,
+    ));
     let mut discovery = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
     // The session leg always has the relay: this check is about the rendezvous.
     let ep = SessionEndpoint::bind(RelayPolicy::Custom(vec![relay_url.clone()])).await?;
@@ -97,6 +99,7 @@ async fn main() -> Res<()> {
             discovery
                 .publish_invitation(&PairingCode::parse(CODE)?, &inv)
                 .await?;
+            publish_file(&dir.join("code-issued"), "ok")?;
             let (_chan, _peer, relay_used) = ep
                 .accept_and_authenticate(&sid, &SESSION_KEY, [0x33; 32], [0x34; 32], STEP * 2)
                 .await?;
@@ -106,6 +109,8 @@ async fn main() -> Res<()> {
             std::future::pending::<()>().await;
         }
         "sharer" => {
+            // Nobody can type a code that has not been shown yet.
+            read_when_ready(&dir.join("code-issued")).await?;
             let started = std::time::Instant::now();
             let (_keys, inv) = discovery.resolve_code(CODE, now_unix_ms()).await?;
             println!("sharer: code resolved after {:?}", started.elapsed());

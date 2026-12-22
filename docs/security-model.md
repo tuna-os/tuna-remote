@@ -90,12 +90,15 @@ stops that from mattering:
   `session.opened`, `consent.view.denied`), so a guessing campaign
   leaves evidence on the target machine.
 
-**Guessing offline.** Peers in the discovery network, bootstrap nodes above
-all, see salted hashes of the topic and can test guesses without talking to
+**Guessing offline.** The relay operator sees the node ID of the helper's
+rendezvous node, which follows from the topic, and bootstrap nodes also see
+salted hashes of the topic. Both can test guesses against that without talking to
 either computer, so no attempt cap applies to them. Each guess costs one
 Argon2id run, because the topic is derived from its output (see
 `protocol-sketch.md`, section 1). Trying a useful share of 2^40 codes within
-ten minutes is out of reach at that cost.
+ten minutes is out of reach at that cost. Someone who does guess a code can also
+answer in the helper's place, which knowing the code always allowed: the
+invitation is encrypted with a key that follows from it.
 
 Resolved policy (#2): both daemons cap failed joins at **5 per code**,
 the helper for peers that connect to it and the sharer for the code that
@@ -116,16 +119,19 @@ and keyed on the connecting IP only, since the topic is hidden. A
 guesser who rotates IPs is bounded by the 10-minute code lifetime, the
 Argon2id cost, and the consent dialog, not by the rendezvous.
 
-**Bootstrap peers (decision).** The project runs no public bootstrap
-host yet, so `DEFAULT_BOOTSTRAP_PEERS` is empty until one is deployed.
-Peers find each other through bootstrap peers that operators configure via
+**Finding the helper.** The helper's rendezvous node uses a key derived from
+the pairing topic. The sharer derives the same key from the code, so it knows
+which node to call and reaches it through the relays. It contacts nobody else.
+Before this, the sharer had to try the nodes that a bootstrap peer had ever
+seen, one by one, which failed once there were more than a few.
+
+**Bootstrap peers (decision).** None is needed, the project runs none, and
+`DEFAULT_BOOTSTRAP_PEERS` is empty. Operators can add their own with
 `TUNA_REMOTE_BOOTSTRAP` (see [internet-pairing.md](internet-pairing.md)).
-The rendezvous nodes and the session endpoints both use the public iroh
-relays. A bootstrap peer sees the node IDs, IP addresses and relay URLs of the
-nodes that contact it, and passes that address information on to others.
+A bootstrap peer sees the node IDs, IP addresses and relay URLs of the
+nodes that contact it, and passes that address information on to the others.
 Its operator can deny service but cannot join a session; see
-[bootstrap-node.md](bootstrap-node.md). With no peer set, live mode refuses to
-start and says why, instead of rejecting every code.
+[bootstrap-node.md](bootstrap-node.md).
 
 ### What the relay can do
 
@@ -160,9 +166,8 @@ against that decision.
 - It does **not** see: screen content, input, chat text, the pairing
   code, the pairing topic, or the session key. All session content is
   QUIC-encrypted end to end; the relay forwards encrypted datagrams.
-- It does **not** see the discovery topic: p2panda confidential
-  discovery (PSI) hides the topic from the rendezvous node, and the relay
-  carries that exchange only as encrypted QUIC.
+- It does **not** see the discovery topic, only the node ID that follows from
+  it (see "Guessing offline" above).
 
 **The n0 address lookup sees something too.** The session endpoint uses
 iroh's `N0` preset, which publishes the endpoint ID with its relay URL to
@@ -182,7 +187,7 @@ use this service.
   out of band.
 - **What the fresh keys do not hide.** The relay operator can still link
   sessions by IP address. The rendezvous node's key is new for every issued code
-  and every lookup, unless two of them overlap. The relay
+  and every lookup, unless two lookups overlap. The relay
   can still match a rendezvous node to a session endpoint by IP and time.
 - **Denial of service.** A relay can refuse to forward. Mitigation:
   direct connection first (hole punching), relay only as fallback,

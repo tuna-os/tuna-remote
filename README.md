@@ -39,8 +39,7 @@ the security review has not happened. Checked against the code on 2026-12-22.
 | --- | --- |
 | Pairing codes, encrypted invitations, signed session log, encrypted chat, consent states | Work, with automated tests |
 | Encrypted connection between two computers (iroh) | Works, directly or through a public relay |
-| Pairing, on one network or across isolated ones | Works in `--live` mode, if you supply a bootstrap node. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
-| Bootstrap node, which pairing needs | None is running. You can [run your own](docs/bootstrap-node.md) |
+| Pairing, on one network or across isolated ones | Works in `--live` mode, through the public iroh relays. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
 | Screen capture through the GNOME portal | Works against a real, headless GNOME 50 session ([test](docs/e2e-harness.md#headless-gnome-lane)). Not tried on a physical desktop or from the Flatpak ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
 | Mouse and keyboard control | Works against the same headless GNOME session. Nobody has used it between two computers |
 | Check that the portal session closed after a revoke | Works: it asks the portal, and waits for the desktop to close the input connection. Otherwise the app reports a failed revoke |
@@ -109,7 +108,7 @@ crates/
                           # PipeWire/GStreamer media, libei input,
                           # iroh endpoint, 3-point consent/revocation
   tuna-remote-app/        # GTK4/libadwaita helper and sharer UI
-  tuna-remote-relay/      # tuna-remote-bootstrap, the node both sides know
+  tuna-remote-relay/      # tuna-remote-bootstrap, an optional meeting point
                           # (a Tuna-hosted iroh relay is deferred)
 docs/
   protocol-sketch.md
