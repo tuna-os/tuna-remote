@@ -19,6 +19,38 @@ may be cut until this gate closes.
 - **Timing:** the review runs against the feature-complete MVP defined in the
   MVP meta issue, before any tag, package or image inclusion.
 
+### Code authorship
+
+The `Hive-Lite-Agent` commit trailers show that agents from two model families
+wrote code in `crates/`: Claude (`claude-b`) and Gemini (`agy-gemini`). Both
+worked on some of the same files, for example
+`crates/tuna-remote-daemon/src/session.rs`. A reviewer for the whole MVP
+therefore has to come from a family that is neither Claude nor Gemini.
+
+The reviewer rechecks this at the reviewed commit with
+`git log --format=%b -- <path>`. Some commits, including the first MVP commit
+(`e36914f`), have no such trailer.
+
+### Status of v0.1.0
+
+The tag `v0.1.0` (commit `e36914f`, 2026-12-13) was cut before any review. It
+does not satisfy this gate and must not be submitted to Flathub or included in
+an image. The first release that can satisfy the gate is a later tag.
+
+### Before the review starts
+
+Two methods have no caller outside their own module and its tests (checked with
+`grep` over `crates/` on 2026-12-22):
+
+- `LiveRendezvousNode::setup_channel`
+  (`crates/tuna-remote-protocol/src/p2panda_boundary/live.rs`)
+- `LocalAuditStore::sync_session_record`
+  (`crates/tuna-remote-daemon/src/audit.rs`)
+
+Settle whether the MVP needs them in the live session flow before picking the
+commit to review. Wiring them in later changes code after the reviewed commit,
+which invalidates the sign-off.
+
 ## Mandatory review scope
 
 1. **Pairing derivation & attempt cap (`crates/tuna-remote-protocol/src/pairing.rs`):**
@@ -104,4 +136,67 @@ issue, before any tag, package or image inclusion.
       findings are fixed and regression-tested, others fixed or tracked with
       a target milestone
 
-**Sign-off:** agent reviewer (model, family): ________ / final approver: hanthor  date: ________  commit SHA reviewed: ________
+**Sign-off** (one value per line, read by `scripts/check-release-gate.sh`):
+
+- Agent reviewer model:
+- Agent reviewer family:
+- Commit SHA reviewed:
+- Final approver: hanthor
+- Final approval date:
+
+## Enforcement
+
+`scripts/check-release-gate.sh` reads the section above. It fails, and lists
+every reason, unless all of these hold:
+
+- the checklist has at least 9 ticked items, and every list item that starts
+  with a bracket is ticked as exactly `- [x] `;
+- the reviewer model and family are filled in, are not a placeholder such as
+  `TBD`, and do not name Claude, Gemini or their vendors;
+- the final approver is `hanthor`;
+- the approval date is a `YYYY-MM-DD` date, not in the future and not before
+  the reviewed commit was made (UTC, with one day of slack);
+- the reviewed commit is a full 40-character SHA and an ancestor of `HEAD`;
+- nothing changed between the reviewed commit and `HEAD`, except:
+  - `docs/`, `README.md`, `packaging/flatpak/flathub/README.md` and
+    `packaging/flatpak/org.tunaos.Remote.metainfo.xml`;
+  - the `tag` and `commit` values in
+    `packaging/flatpak/flathub/org.tunaos.Remote.yml`. Any other change to that
+    manifest, such as a sandbox permission, needs a new review commit.
+
+If another model family writes code here, add it to `authors` in the script and
+to "Code authorship" above.
+
+So the version bump in `Cargo.toml` and `Cargo.lock`, and a regenerated
+`packaging/flatpak/cargo-sources.json`, must land before the reviewed commit.
+Any later change to code, build files or workflows needs a new review commit.
+
+The `release-gate` job in `.github/workflows/publish-flatpak.yml` runs the
+script, and the `build` job needs it. There is no bypass input. CI runs
+`scripts/test-release-gate.sh`, which tests the script, on every pull request.
+
+### Limits
+
+GitHub runs the workflow file from the ref that triggered it. The gate
+therefore covers only `v*` tags and manual runs on refs whose
+`publish-flatpak.yml` has the `release-gate` job. These run without it:
+
+- a manual run on an older ref, including `v0.1.0`, or a re-run of an old run;
+- a new `v*` tag on a commit from before the job was added;
+- a tag or branch whose copy of the workflow or script was changed to drop the
+  check.
+
+A maintainer has to close that gap outside this repository's files:
+
+- add a tag ruleset for `v*` (Settings → Rules → Rulesets) that restricts
+  creations, updates and deletions, with only the final approver allowed to
+  bypass it;
+- tag only commits on `main` that contain the `release-gate` job;
+- start manual runs only on `main` or a tag that passed the gate, and never
+  re-run or start the workflow on `v0.1.0`. A tag ruleset does not stop manual
+  runs; anyone with write access can start one.
+
+The job also cannot stop someone from submitting to Flathub or adding the app to
+an image by hand. It cannot tell whether the sign-off values are true, or
+whether the Flathub manifest's `tag` and `commit` point at a release that passed
+the gate. The policy above still covers those.
