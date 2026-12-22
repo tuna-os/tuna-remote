@@ -9,7 +9,8 @@
 //! ```
 //!
 //! It moves your pointer, clicks in the middle of the shared screen and types `a`.
-//! With `--wait-for-desktop` it instead waits until you stop sharing from the system menu.
+//! With `--wait-for-desktop` it instead waits until you stop sharing from the system menu,
+//! or press Ctrl+C to revoke.
 //! The captured H.264 goes to the file named by `CAPTURE_FILE`, if that is set.
 
 use std::sync::Arc;
@@ -54,6 +55,7 @@ async fn main() -> Result<(), Error> {
     )
     .await;
 
+    println!("revoke: starting");
     let started = Instant::now();
     let revoked = session.revoke("desktop check").await;
     println!("revoke: {revoked:?} after {:?}", started.elapsed());
@@ -117,8 +119,13 @@ async fn share(
 
     if wait_for_desktop {
         println!("desktop: stop sharing from the system menu");
-        tokio::time::timeout(Duration::from_secs(120), portal.session_ended()).await?;
-        println!("desktop: ended the session");
+        tokio::select! {
+            () = portal.session_ended() => println!("desktop: ended the session"),
+            pressed = tokio::signal::ctrl_c() => pressed?,
+            () = tokio::time::sleep(Duration::from_secs(120)) => {
+                return Err("the session did not end".into());
+            }
+        }
         return Ok(());
     }
 

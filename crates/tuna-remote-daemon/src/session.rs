@@ -79,6 +79,7 @@ impl<P: PortalBackend> DaemonSession<P> {
         audit_store: Arc<LocalAuditStore>,
         ttl_ms: u64,
     ) -> Result<(Self, PairingCode), SessionError> {
+        audit_store.prune_now()?;
         let code = PairingCode::generate();
         let session_id = generate_session_id();
         let mut session_key = [0u8; 32];
@@ -127,6 +128,7 @@ impl<P: PortalBackend> DaemonSession<P> {
         portal: Arc<P>,
         audit_store: Arc<LocalAuditStore>,
     ) -> Result<Self, SessionError> {
+        audit_store.prune_now()?;
         let identity = SessionIdentityKey::generate();
         let mut log_builder = SessionLogBuilder::new(session_id.clone(), identity);
         let chat_cipher = ChatGroupCipher::generate()?;
@@ -662,6 +664,35 @@ pub fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::portal::MockPortalBackend;
+
+    #[test]
+    fn every_new_session_deletes_logs_past_the_retention_period() {
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let portal = Arc::new(MockPortalBackend::new());
+        let old_log = |sid: &str| {
+            let expires_at = 0;
+            let mut log = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+            let session_id = sid.to_owned();
+            let payload = SessionEventPayload::CodeIssued {
+                session_id,
+                expires_at,
+            };
+            store
+                .append_event(&log.append(0, payload).unwrap())
+                .unwrap();
+        };
+        let stored = |sid: &str| !store.load_verified(sid).unwrap().is_empty();
+
+        old_log("sr-OLD1");
+        assert!(stored("sr-OLD1"));
+        DaemonSession::new_helper(portal.clone(), store.clone(), 1_000).unwrap();
+        assert!(!stored("sr-OLD1"));
+
+        old_log("sr-OLD2");
+        DaemonSession::new_sharer("sr-NEW".into(), [1; 32], false, portal, store.clone()).unwrap();
+        assert!(!stored("sr-OLD2"));
+        assert!(stored("sr-NEW"));
+    }
 
     #[tokio::test]
     async fn three_point_consent_blocks_input_whenever_any_point_disagrees() {
