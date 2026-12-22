@@ -16,7 +16,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Fails until docs/security-review-gate.md is signed off for this code.
+  release-gate:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: scripts/check-release-gate.sh
+
   build:
+    needs: release-gate
     permissions:
       contents: write
       packages: write
