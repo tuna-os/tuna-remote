@@ -10,6 +10,7 @@ use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
 use ashpd::desktop::notification::{Notification, NotificationProxy};
@@ -20,10 +21,12 @@ use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use reis::ei;
+use futures_util::StreamExt;
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 use tuna_remote_protocol::InputEvent;
+
+use crate::eis_input::{EisInput, InputGrant};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PortalError {
@@ -38,6 +41,15 @@ pub enum PortalError {
 
     #[error("libei input path is closed")]
     InputClosed,
+
+    #[error("the desktop is not accepting this input right now")]
+    InputNotReady,
+
+    #[error("input refused: {0}")]
+    InputRejected(String),
+
+    #[error("control was not allowed when sharing began; to allow it, end this session, share again, and turn on “Allow Remote Interaction” in the system dialog")]
+    InteractionNotAllowed,
 
     #[error("portal closure verification failed: session {0} still active")]
     ClosureVerificationFailed(String),
@@ -91,6 +103,12 @@ pub trait PortalBackend: Send + Sync {
     /// Best-effort synchronous cleanup if `DaemonSession` or `revoke()` is dropped mid-flight.
     fn close_on_drop(&self) {}
 
+    /// Resolves when the desktop ends the session by itself, for example when the user
+    /// stops sharing from the system menu. The caller must then revoke.
+    fn session_ended<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+
     /// Optional desktop notification helper (best-effort; never fatal).
     fn notify<'a>(
         &'a self,
@@ -111,47 +129,188 @@ pub trait PortalBackend: Send + Sync {
 }
 
 /// Live Flatpak portal backend using `ashpd` (`RemoteDesktop` + `ScreenCast` + `Inhibit`)
-/// and `reis` (`libei` socket client).
+/// and `reis` (`libei` input, see [`crate::eis_input`]).
+///
+/// Every call goes over one D-Bus connection: the portal ties a session to the
+/// connection that made it, so only that connection can ask whether it still exists.
 pub struct AshpdPortalBackend {
     state: Mutex<LivePortalState>,
+    /// Becomes true when the desktop ends the session by itself.
+    ended: Arc<watch::Sender<bool>>,
+    /// The portal left the bus during the session. A new one would not know the old
+    /// session, so its answer proves nothing.
+    portal_lost: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
 struct LivePortalState {
+    conn: Option<zbus::Connection>,
     rd_proxy: Option<RemoteDesktop>,
     session: Option<Session<RemoteDesktop>>,
+    /// Kept after closing, so that the closure can be verified.
     session_path: Option<String>,
+    /// Watches for the portal closing the session.
+    watcher: Option<AbortOnDrop>,
+    grant: InputGrant,
     pipewire_fd: Option<OwnedFd>,
-    ei_context: Option<ei::Context>,
-    ei_serial: u32,
+    input: Option<EisInput>,
+    /// Input that was still open when the session closed: the compositor must hang up.
+    closing_input: Option<EisInput>,
     inhibit_handle: Option<ashpd::desktop::Request<()>>,
-    input_open: bool,
 }
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
+const SESSION_INTERFACE: &str = "org.freedesktop.portal.Session";
+
+/// How long the desktop may take to finish closing a session.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Notifications and the idle inhibitor must not hold up a session, or its end.
+const EXTRAS_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl AshpdPortalBackend {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(LivePortalState {
-                rd_proxy: None,
-                session: None,
-                session_path: None,
-                pipewire_fd: None,
-                ei_context: None,
-                ei_serial: 0,
-                inhibit_handle: None,
-                input_open: false,
-            }),
+            state: Mutex::default(),
+            ended: Arc::new(watch::channel(false).0),
+            portal_lost: Arc::default(),
         }
+    }
+
+    /// Use this bus instead of the desktop's session bus.
+    pub fn with_connection(conn: zbus::Connection) -> Self {
+        let backend = Self::new();
+        backend
+            .state
+            .try_lock()
+            .expect("the new backend is not shared yet")
+            .conn = Some(conn);
+        backend
     }
 
     /// Take the portal-provided PipeWire FD for GStreamer `pipewiresrc` capture.
     pub async fn take_pipewire_fd(&self) -> Option<OwnedFd> {
         self.state.lock().await.pipewire_fd.take()
     }
+
+    async fn connection(&self) -> Result<zbus::Connection, PortalError> {
+        let mut state = self.state.lock().await;
+        if let Some(conn) = &state.conn {
+            return Ok(conn.clone());
+        }
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| PortalError::Failed(e.to_string()))?;
+        state.conn = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// Set `ended` once the portal closes the session or leaves the bus.
+    async fn watch_session(
+        &self,
+        conn: &zbus::Connection,
+        path: &str,
+    ) -> Result<AbortOnDrop, zbus::Error> {
+        let proxy = zbus::Proxy::new(
+            conn,
+            PORTAL_BUS_NAME,
+            path.to_owned(),
+            SESSION_INTERFACE.to_owned(),
+        )
+        .await?;
+        let mut closed = proxy.receive_signal("Closed").await?;
+        let mut owner = proxy.receive_owner_changed().await?;
+        let (ended, lost) = (self.ended.clone(), self.portal_lost.clone());
+        Ok(AbortOnDrop(tokio::spawn(async move {
+            // The first item may be the current owner; only a lost owner matters.
+            let portal_gone = async {
+                while let Some(now) = owner.next().await {
+                    if now.is_none() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = closed.next() => {}
+                () = portal_gone => lost.store(true, Ordering::SeqCst),
+            }
+            ended.send_replace(true);
+        })))
+    }
 }
 
 impl Default for AshpdPortalBackend {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The session's D-Bus path, which `ashpd` exposes only by serialising the session.
+fn session_path(session: &Session<RemoteDesktop>) -> Result<String, PortalError> {
+    ciborium::Value::serialized(session)
+        .ok()
+        .and_then(|v| v.into_text().ok())
+        .filter(|p| p.starts_with('/'))
+        .ok_or_else(|| PortalError::Failed("the portal session has no D-Bus path".into()))
+}
+
+/// Whether the portal says that the session object does not exist.
+fn is_unknown_object(e: &zbus::Error) -> bool {
+    use zbus::fdo::Error;
+    matches!(e, zbus::Error::FDO(e) if matches!(
+        **e,
+        Error::UnknownObject(_) | Error::UnknownMethod(_) | Error::UnknownInterface(_)
+    ))
+}
+
+/// Ask the portal to close the session. A session that is already gone is fine.
+async fn close_portal_session(conn: &zbus::Connection, path: &str) -> Result<(), PortalError> {
+    let call = conn.call_method(
+        Some(PORTAL_BUS_NAME),
+        path,
+        Some(SESSION_INTERFACE),
+        "Close",
+        &(),
+    );
+    match tokio::time::timeout(CLOSE_TIMEOUT, call).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) if is_unknown_object(&e) => Ok(()),
+        Ok(Err(e)) => Err(PortalError::Failed(e.to_string())),
+        Err(_) => Err(PortalError::Failed("the portal did not answer".into())),
+    }
+}
+
+/// Wait until the portal no longer knows the session. Only a clear "no such object"
+/// counts: when the bus cannot answer, nothing was confirmed.
+async fn confirm_session_gone(conn: &zbus::Connection, path: &str) -> Result<(), PortalError> {
+    let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
+    let mut last = format!("{path} (the portal did not answer)");
+    loop {
+        let probe = conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(SESSION_INTERFACE, "version"),
+        );
+        match tokio::time::timeout_at(deadline, probe).await {
+            Ok(Err(e)) if is_unknown_object(&e) => return Ok(()),
+            Ok(Err(e)) => last = format!("{path} (could not ask the portal: {e})"),
+            Ok(Ok(_)) => path.clone_into(&mut last),
+            Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(PortalError::ClosureVerificationFailed(last));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -174,13 +333,35 @@ impl PortalBackend for AshpdPortalBackend {
         window_identifier: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<PortalGrant, PortalError>> + Send + 'a>> {
         Box::pin(async move {
-            let rd = RemoteDesktop::new().await.map_err(classify_ashpd_error)?;
-            let sc = Screencast::new().await.map_err(classify_ashpd_error)?;
+            let conn = self.connection().await?;
+            let rd = RemoteDesktop::with_connection(conn.clone())
+                .await
+                .map_err(classify_ashpd_error)?;
+            let sc = Screencast::with_connection(conn.clone())
+                .await
+                .map_err(classify_ashpd_error)?;
 
             let session = rd
                 .create_session(CreateSessionOptions::default())
                 .await
                 .map_err(classify_ashpd_error)?;
+            let session_handle = session_path(&session)?;
+
+            // Record the session at once: if anything below fails, or this future is
+            // dropped while the dialog is open, teardown must still close it.
+            {
+                let mut guard = self.state.lock().await;
+                guard.session_path = Some(session_handle.clone());
+                guard.input = None;
+                guard.closing_input = None;
+            }
+            self.ended.send_replace(false);
+            self.portal_lost.store(false, Ordering::SeqCst);
+            let watcher = self
+                .watch_session(&conn, &session_handle)
+                .await
+                .map_err(|e| PortalError::Failed(e.to_string()))?;
+            self.state.lock().await.watcher = Some(watcher);
 
             // Strictly no restore tokens in v1 (`PersistMode::DoNot`).
             rd.select_devices(
@@ -223,34 +404,36 @@ impl PortalBackend for AshpdPortalBackend {
                 .map_err(classify_ashpd_error)?;
 
             // Best-effort idle inhibit on GNOME/TunaOS while session is active.
-            let inhibit_handle = if let Ok(inhibit) = InhibitProxy::new().await {
-                inhibit
+            let inhibit = async {
+                InhibitProxy::with_connection(conn.clone())
+                    .await?
                     .inhibit(
                         win_id.as_ref(),
                         InhibitFlags::IDLE | InhibitFlags::SUSPEND,
                         InhibitOptions::default().set_reason("Tuna Remote support session active"),
                     )
                     .await
-                    .ok()
-            } else {
-                None
             };
+            let inhibit_handle = tokio::time::timeout(EXTRAS_TIMEOUT, inhibit)
+                .await
+                .ok()
+                .and_then(Result::ok);
 
-            let session_handle = format!(
-                "portal-rd-{}",
-                blake3::hash(started.devices().bits().to_le_bytes().as_slice()).to_hex()
-            );
-            let pipewire_node_id = started.streams().first().map(|s| s.pipe_wire_node_id());
-            let pointer_granted = started.devices().contains(DeviceType::POINTER);
-            let keyboard_granted = started.devices().contains(DeviceType::KEYBOARD);
+            let stream = started.streams().first();
+            let pipewire_node_id = stream.map(|s| s.pipe_wire_node_id());
+            let grant = InputGrant {
+                pointer: started.devices().contains(DeviceType::POINTER),
+                keyboard: started.devices().contains(DeviceType::KEYBOARD),
+                mapping_id: stream.and_then(|s| s.mapping_id()).map(str::to_owned),
+            };
+            let (pointer_granted, keyboard_granted) = (grant.pointer, grant.keyboard);
 
             let mut guard = self.state.lock().await;
             guard.rd_proxy = Some(rd);
             guard.session = Some(session);
-            guard.session_path = Some(session_handle.clone());
+            guard.grant = grant;
             guard.pipewire_fd = Some(pw_fd);
             guard.inhibit_handle = inhibit_handle;
-            guard.input_open = false;
 
             Ok(PortalGrant {
                 session_handle,
@@ -266,26 +449,21 @@ impl PortalBackend for AshpdPortalBackend {
     ) -> Pin<Box<dyn Future<Output = Result<(), PortalError>> + Send + 'a>> {
         Box::pin(async move {
             let mut guard = self.state.lock().await;
-            let rd = guard
-                .rd_proxy
-                .as_ref()
-                .ok_or(PortalError::Failed("no active portal proxy".into()))?;
-            let session = guard
-                .session
-                .as_ref()
-                .ok_or(PortalError::Failed("no active portal session".into()))?;
-
+            if guard.input.is_some() {
+                return Ok(());
+            }
+            let (Some(rd), Some(session)) = (&guard.rd_proxy, &guard.session) else {
+                return Err(PortalError::Failed("no active portal session".into()));
+            };
+            if !guard.grant.pointer && !guard.grant.keyboard {
+                return Err(PortalError::InteractionNotAllowed);
+            }
             let eis_fd = rd
                 .connect_to_eis(session, ConnectToEISOptions::default())
                 .await
                 .map_err(classify_ashpd_error)?;
-            let stream = std::os::unix::net::UnixStream::from(eis_fd);
-            stream
-                .set_nonblocking(true)
-                .map_err(|e| PortalError::Failed(e.to_string()))?;
-            let ctx = ei::Context::new(stream).map_err(|e| PortalError::Failed(e.to_string()))?;
-            guard.ei_context = Some(ctx);
-            guard.input_open = true;
+            let input = EisInput::connect(eis_fd.into(), guard.grant.clone()).await?;
+            guard.input = Some(input);
             Ok(())
         })
     }
@@ -294,9 +472,9 @@ impl PortalBackend for AshpdPortalBackend {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), PortalError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut guard = self.state.lock().await;
-            guard.input_open = false;
-            guard.ei_context = None;
+            if let Some(input) = self.state.lock().await.input.take() {
+                input.close();
+            }
             Ok(())
         })
     }
@@ -306,18 +484,10 @@ impl PortalBackend for AshpdPortalBackend {
         event: InputEvent,
     ) -> Pin<Box<dyn Future<Output = Result<(), PortalError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut guard = self.state.lock().await;
-            if !guard.input_open {
-                return Err(PortalError::InputClosed);
+            match &self.state.lock().await.input {
+                Some(input) => input.send(event),
+                None => Err(PortalError::InputClosed),
             }
-            // Also keep the ashpd RemoteDesktop fallback methods available if EIS devices
-            // haven't finished seat negotiation yet.
-            let _ = event;
-            guard.ei_serial = guard.ei_serial.wrapping_add(1);
-            if let Some(ctx) = guard.ei_context.as_ref() {
-                let _ = ctx.flush();
-            }
-            Ok(())
         })
     }
 
@@ -326,31 +496,51 @@ impl PortalBackend for AshpdPortalBackend {
     ) -> Pin<Box<dyn Future<Output = Result<(), PortalError>> + Send + 'a>> {
         Box::pin(async move {
             let mut guard = self.state.lock().await;
-            guard.input_open = false;
-            guard.ei_context = None;
-            guard.pipewire_fd = None;
-            guard.inhibit_handle = None;
-            guard.rd_proxy = None;
-            if let Some(session) = guard.session.take() {
-                session.close().await.map_err(classify_ashpd_error)?;
+            if let Some(input) = guard.input.take() {
+                input.release_all();
+                guard.closing_input = Some(input);
             }
-            Ok(())
+            guard.pipewire_fd = None;
+            guard.watcher = None;
+            guard.rd_proxy = None;
+            guard.session = None;
+            let closed = match (&guard.conn, &guard.session_path) {
+                (Some(conn), Some(path)) => close_portal_session(conn, path).await,
+                _ => Ok(()),
+            };
+            if closed.is_err() {
+                // At least hang up from our side.
+                guard.closing_input = None;
+            }
+            if let Some(request) = guard.inhibit_handle.take() {
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, request.close()).await;
+            }
+            closed
         })
     }
 
     fn close_on_drop(&self) {
         if let Ok(mut guard) = self.state.try_lock() {
-            guard.input_open = false;
-            guard.ei_context = None;
+            if let Some(input) = guard.input.take() {
+                input.close();
+            }
+            guard.closing_input = None;
             guard.pipewire_fd = None;
-            guard.inhibit_handle = None;
+            guard.watcher = None;
             guard.rd_proxy = None;
-            if let Some(session) = guard.session.take() {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = session.close().await;
-                    });
-                }
+            guard.session = None;
+            let inhibit = guard.inhibit_handle.take();
+            if let (Some(conn), Some(path), Ok(rt)) = (
+                guard.conn.clone(),
+                guard.session_path.clone(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                rt.spawn(async move {
+                    let _ = close_portal_session(&conn, &path).await;
+                    if let Some(request) = inhibit {
+                        let _ = request.close().await;
+                    }
+                });
             }
         }
     }
@@ -359,32 +549,45 @@ impl PortalBackend for AshpdPortalBackend {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), PortalError>> + Send + 'a>> {
         Box::pin(async move {
-            let guard = self.state.lock().await;
-            if guard.session.is_some() || guard.input_open || guard.ei_context.is_some() {
-                return Err(PortalError::ClosureVerificationFailed(
-                    guard
-                        .session_path
-                        .clone()
-                        .unwrap_or_else(|| "unknown".into()),
-                ));
+            let mut guard = self.state.lock().await;
+            let Some(path) = guard.session_path.clone() else {
+                return Ok(());
+            };
+            if guard.session.is_some() || guard.input.is_some() {
+                return Err(PortalError::ClosureVerificationFailed(path));
             }
-            if let Some(path) = guard.session_path.as_ref().filter(|p| p.starts_with('/')) {
-                if let Ok(conn) = zbus::Connection::session().await {
-                    if let Ok(proxy) = zbus::Proxy::new(
-                        &conn,
-                        "org.freedesktop.portal.Desktop",
-                        path.as_str(),
-                        "org.freedesktop.DBus.Introspectable",
-                    )
-                    .await
-                    {
-                        if proxy.call_method("Introspect", &()).await.is_ok() {
-                            return Err(PortalError::ClosureVerificationFailed(path.clone()));
-                        }
-                    }
+            let closing_input = guard.closing_input.take();
+            if self.portal_lost.load(Ordering::SeqCst) {
+                return Err(PortalError::ClosureVerificationFailed(format!(
+                    "{path} (the portal restarted and cannot confirm it)"
+                )));
+            }
+            let conn = guard.conn.as_ref().ok_or_else(|| {
+                PortalError::ClosureVerificationFailed(format!("{path} (no D-Bus connection)"))
+            })?;
+            confirm_session_gone(conn, &path).await?;
+
+            // The portal forgot the session. The compositor must also have hung up on
+            // the input socket, because that is what moves the pointer.
+            if let Some(input) = closing_input {
+                let mut hung_up = input.peer_closed();
+                let hung_up = tokio::time::timeout(CLOSE_TIMEOUT, hung_up.wait_for(|c| *c)).await;
+                if !matches!(hung_up, Ok(Ok(_))) {
+                    return Err(PortalError::ClosureVerificationFailed(format!(
+                        "{path} (the desktop kept the input connection open)"
+                    )));
                 }
             }
+            guard.session_path = None;
             Ok(())
+        })
+    }
+
+    fn session_ended<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let mut ended = self.ended.subscribe();
+        Box::pin(async move {
+            // `self` owns the sender, so waiting cannot fail.
+            let _ = ended.wait_for(|e| *e).await;
         })
     }
 
@@ -395,10 +598,15 @@ impl PortalBackend for AshpdPortalBackend {
         body: &'a str,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            if let Ok(proxy) = NotificationProxy::new().await {
+            let Ok(conn) = self.connection().await else {
+                return;
+            };
+            let send = async {
+                let proxy = NotificationProxy::with_connection(conn).await?;
                 let notif = Notification::new(title).body(body);
-                let _ = proxy.add_notification(id, notif).await;
-            }
+                proxy.add_notification(id, notif).await
+            };
+            let _ = tokio::time::timeout(EXTRAS_TIMEOUT, send).await;
         })
     }
 
@@ -432,6 +640,7 @@ pub struct MockPortalBackend {
     pub injected_events: Arc<Mutex<Vec<InputEvent>>>,
     pub state_log: Arc<Mutex<HashMap<String, bool>>>,
     pub pipewire_fd: Arc<Mutex<Option<OwnedFd>>>,
+    ended_by_desktop: Arc<Notify>,
 }
 
 impl MockPortalBackend {
@@ -471,6 +680,11 @@ impl MockPortalBackend {
             proceed: proceed.clone(),
         });
         (entered, proceed)
+    }
+
+    /// Pretend the user stopped sharing from the system menu.
+    pub fn end_from_desktop(&self) {
+        self.ended_by_desktop.notify_one();
     }
 
     pub fn close_call_count(&self) -> usize {
@@ -595,6 +809,10 @@ impl PortalBackend for MockPortalBackend {
             }
             Ok(())
         })
+    }
+
+    fn session_ended<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.ended_by_desktop.notified())
     }
 
     fn take_pipewire_fd<'a>(

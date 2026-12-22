@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod discovery;
+pub mod eis_input;
 pub mod media;
 pub mod portal;
 pub mod session;

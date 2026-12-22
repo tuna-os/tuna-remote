@@ -16,7 +16,7 @@ use tuna_remote_protocol::{
 };
 
 pub const VIEW_CONSENT_TITLE: &str = "Let this person see your screen?";
-pub const VIEW_CONSENT_BODY: &str = "They will only see your screen and chat with you. They cannot move your mouse or type unless you approve a second request.";
+pub const VIEW_CONSENT_BODY: &str = "They will only see your screen and chat with you. They cannot move your mouse or type unless you approve a second request.\n\nThe system asks next what to share. Turn on “Allow Remote Interaction” there if you may want to give control later.";
 
 pub const CONTROL_CONSENT_TITLE: &str = "Let this person control your mouse and keyboard?";
 pub const CONTROL_CONSENT_BODY: &str = "They will be able to click and type on your desktop. You can click End Session at any time to stop immediately.";

@@ -639,12 +639,7 @@ where
             c = cmds.recv() => match c {
                 Some(SharerCommand::Revoke) | None => {
                     capture.stop();
-                    let _ = chan.send_control(&ControlMessage::SessionEnd {
-                        revoked: true,
-                        reason: "sharer revoked session".into(),
-                    }).await;
-                    close_after_peer_ack(&mut chan).await;
-                    break sess.revoke("sharer revoked session").await.map_err(err);
+                    break revoke_then_tell_helper(&mut sess, &mut chan, "sharer revoked session").await;
                 }
                 Some(SharerCommand::AllowView) => match sess.grant_view_consent(None).await {
                     Ok(grant) => {
@@ -704,6 +699,11 @@ where
                 }
                 Some(SharerCommand::Connect(_)) => {}
             },
+            () = portal.session_ended(), if sess.portal_grant.is_some() => {
+                capture.stop();
+                let _ = ev.send(SharerEvent::Failed("Screen sharing was stopped by the desktop.".into()));
+                break revoke_then_tell_helper(&mut sess, &mut chan, "desktop ended screen sharing").await;
+            }
             pkt = capture.recv() => {
                 if matches!(
                     sess.state_machine.state(),
@@ -726,7 +726,9 @@ where
                 // Input is gated by the daemon itself (dropped unless CONTROLLING).
                 Ok(ControlMessage::Input(e)) => {
                     let _ = ev.send(SharerEvent::RemoteInputReceived);
-                    let _ = sess.handle_remote_input(e).await;
+                    if let Err(e) = sess.handle_remote_input(e).await {
+                        let _ = ev.send(SharerEvent::Failed(format!("Remote control failed: {e}")));
+                    }
                 }
                 Ok(ControlMessage::SessionEnd { .. }) => {
                     capture.stop();
@@ -745,6 +747,23 @@ where
     ep.close_and_zeroize_async().await;
     let _ = ev.send(SharerEvent::Ended { result });
     Ok(true)
+}
+
+/// Close everything on this desktop first; an unresponsive helper must not delay that.
+async fn revoke_then_tell_helper<P: PortalBackend>(
+    sess: &mut DaemonSession<P>,
+    chan: &mut AuthenticatedChannel,
+    reason: &str,
+) -> Result<(), String> {
+    let result = sess.revoke(reason).await.map_err(err);
+    let _ = chan
+        .send_control(&ControlMessage::SessionEnd {
+            revoked: true,
+            reason: reason.into(),
+        })
+        .await;
+    close_after_peer_ack(chan).await;
+    result
 }
 
 /// Tell the helper view was declined, then close the session cleanly.
