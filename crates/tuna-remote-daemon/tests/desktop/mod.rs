@@ -30,6 +30,16 @@ pub struct Behaviour {
     /// Portal device types the user allows: 1 keyboard, 2 pointer.
     pub allowed_devices: AtomicU32,
     pub user_cancels: AtomicBool,
+    /// Nobody answers the dialog.
+    pub leave_dialog_open: AtomicBool,
+    pub dialogs_shown: AtomicU32,
+    /// Every screen sharing session that was created, also if it is gone now.
+    pub created_sessions: Mutex<Vec<String>>,
+    /// What the Inhibit portal reports; `None` when it says nothing.
+    pub screen_locked: Mutex<Option<bool>>,
+    /// The Inhibit monitor sessions that are open now.
+    pub monitors: Mutex<Vec<OwnedObjectPath>>,
+    pub monitors_created: AtomicU32,
     /// `Close` answers, but the session stays.
     pub ignore_close: AtomicBool,
     /// `Close` works in the portal, but the compositor keeps the input socket.
@@ -59,6 +69,28 @@ impl Behaviour {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         self.seen()
+    }
+
+    /// Wait until the dialog is on the screen.
+    pub async fn wait_dialog(&self) {
+        for _ in 0..500 {
+            if self.dialogs_shown.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the dialog was never shown");
+    }
+
+    /// Wait until every Inhibit monitor is closed.
+    pub async fn wait_no_monitors(&self) {
+        for _ in 0..500 {
+            if self.monitors.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("an Inhibit monitor was left open");
     }
 }
 
@@ -118,6 +150,32 @@ impl Desktop {
             client,
             portal,
             _bus: bus,
+        }
+    }
+
+    /// Offer the Inhibit portal, which is absent until then. With `None` its monitor
+    /// never reports a state.
+    pub async fn offer_inhibit(&self, screen_locked: Option<bool>) {
+        *self.behaviour.screen_locked.lock().unwrap() = screen_locked;
+        self.portal
+            .object_server()
+            .at(
+                "/org/freedesktop/portal/desktop",
+                Inhibit(self.behaviour.clone()),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The screen locks or unlocks, and every open monitor hears of it.
+    pub async fn set_screen_locked(&self, locked: bool) {
+        *self.behaviour.screen_locked.lock().unwrap() = Some(locked);
+        let monitors: Vec<_> = {
+            let open = self.behaviour.monitors.lock().unwrap();
+            open.iter().cloned().collect()
+        };
+        for monitor in monitors {
+            send_lock_state(&self.portal, &monitor, locked).await;
         }
     }
 
@@ -182,6 +240,91 @@ async fn respond(
     request
 }
 
+async fn send_lock_state(conn: &zbus::Connection, monitor: &OwnedObjectPath, locked: bool) {
+    let state = HashMap::from([
+        ("screensaver-active", Variant::from(locked)),
+        ("session-state", Variant::from(1u32)),
+    ]);
+    conn.emit_signal(
+        None::<&str>,
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Inhibit",
+        "StateChanged",
+        &(monitor, state),
+    )
+    .await
+    .unwrap();
+}
+
+struct Inhibit(Arc<Behaviour>);
+
+#[zbus::interface(name = "org.freedesktop.portal.Inhibit")]
+impl Inhibit {
+    async fn create_monitor(
+        &self,
+        _window: String,
+        options: Options,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> OwnedObjectPath {
+        let monitor = path_for("session", &header, &options, "session_handle_token");
+        conn.object_server()
+            .at(&monitor, MonitorSession(self.0.clone()))
+            .await
+            .unwrap();
+        self.0.monitors.lock().unwrap().push(monitor.clone());
+        self.0.monitors_created.fetch_add(1, Ordering::SeqCst);
+        // Before the answer: a client that subscribes too late misses it.
+        let locked = *self.0.screen_locked.lock().unwrap();
+        if let Some(locked) = locked {
+            send_lock_state(conn, &monitor, locked).await;
+        }
+        let results = HashMap::from([("session_handle", Variant::from(monitor.as_str()))]);
+        respond(conn, &header, &options, 0, results).await
+    }
+
+    async fn inhibit(
+        &self,
+        _window: String,
+        _flags: u32,
+        options: Options,
+        #[zbus(header)] header: Header<'_>,
+    ) -> OwnedObjectPath {
+        path_for("request", &header, &options, "handle_token")
+    }
+
+    #[zbus(property, name = "version")]
+    async fn version(&self) -> u32 {
+        3
+    }
+}
+
+struct MonitorSession(Arc<Behaviour>);
+
+#[zbus::interface(name = "org.freedesktop.portal.Session")]
+impl MonitorSession {
+    async fn close(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) {
+        let path = header.path().unwrap().to_owned();
+        self.0
+            .monitors
+            .lock()
+            .unwrap()
+            .retain(|m| m.as_str() != path.as_str());
+        // Removing the object needs the lock that this call holds.
+        let conn = conn.clone();
+        tokio::spawn(async move { conn.object_server().remove::<MonitorSession, _>(path).await });
+    }
+
+    #[zbus(property, name = "version")]
+    async fn version(&self) -> u32 {
+        1
+    }
+}
+
 struct RemoteDesktop(Arc<Behaviour>);
 
 #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
@@ -197,6 +340,11 @@ impl RemoteDesktop {
             .at(&session, Session(self.0.clone()))
             .await
             .unwrap();
+        self.0
+            .created_sessions
+            .lock()
+            .unwrap()
+            .push(session.to_string());
         let results = HashMap::from([("session_handle", Variant::from(session.as_str()))]);
         respond(conn, &header, &options, 0, results).await
     }
@@ -219,6 +367,10 @@ impl RemoteDesktop {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> OwnedObjectPath {
+        self.0.dialogs_shown.fetch_add(1, Ordering::SeqCst);
+        if self.0.leave_dialog_open.load(Ordering::SeqCst) {
+            return path_for("request", &header, &options, "handle_token");
+        }
         if self.0.user_cancels.load(Ordering::SeqCst) {
             return respond(conn, &header, &options, 1, HashMap::new()).await;
         }

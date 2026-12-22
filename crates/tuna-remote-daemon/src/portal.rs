@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
+use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy, SessionState};
 use ashpd::desktop::notification::{Notification, NotificationProxy};
 use ashpd::desktop::remote_desktop::{
     ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
@@ -22,8 +22,10 @@ use ashpd::desktop::screencast::{
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
 use futures_util::StreamExt;
+use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::{watch, Mutex, Notify};
+use tracing::debug;
 use tuna_remote_protocol::InputEvent;
 
 use crate::eis_input::{EisInput, InputGrant};
@@ -176,6 +178,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Notifications and the idle inhibitor must not hold up a session, or its end.
 const EXTRAS_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long to wait for the portal to say whether the screen is locked.
+const LOCK_STATE_TIMEOUT: Duration = Duration::from_secs(1);
+
 impl AshpdPortalBackend {
     pub fn new() -> Self {
         Self {
@@ -254,12 +259,94 @@ impl Default for AshpdPortalBackend {
 }
 
 /// The session's D-Bus path, which `ashpd` exposes only by serialising the session.
-fn session_path(session: &Session<RemoteDesktop>) -> Result<String, PortalError> {
+fn session_path(session: &impl Serialize) -> Result<String, PortalError> {
     ciborium::Value::serialized(session)
         .ok()
         .and_then(|v| v.into_text().ok())
         .filter(|p| p.starts_with('/'))
         .ok_or_else(|| PortalError::Failed("the portal session has no D-Bus path".into()))
+}
+
+/// Tells whether the screen is locked, from the portal's Inhibit monitor. Best effort: when
+/// the portal has no monitor, the state stays unknown.
+///
+/// A task of its own creates and closes the monitor. So the monitor is closed whenever this
+/// is dropped, even while the portal is still creating it.
+struct ScreenLock(watch::Receiver<Option<bool>>);
+
+impl ScreenLock {
+    fn watch(conn: zbus::Connection) -> Self {
+        let (tx, rx) = watch::channel(None);
+        tokio::spawn(async move {
+            if let Err(e) = monitor_screen_lock(conn, &tx).await {
+                debug!("cannot watch for a locked screen: {e}");
+            }
+        });
+        Self(rx)
+    }
+
+    /// Whether the screen is locked now. An unknown state counts as unlocked.
+    async fn is_locked(&mut self) -> bool {
+        let first = self.0.wait_for(Option::is_some);
+        match tokio::time::timeout(LOCK_STATE_TIMEOUT, first).await {
+            Ok(Ok(state)) => *state == Some(true),
+            _ => {
+                debug!("the portal does not say whether the screen is locked");
+                false
+            }
+        }
+    }
+
+    /// Resolves when the screen is locked; never, if the portal stops telling.
+    async fn locked(&mut self) {
+        if self.0.wait_for(|s| *s == Some(true)).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Send the lock state to `state` until nobody listens any more, then close the monitor.
+async fn monitor_screen_lock(
+    conn: zbus::Connection,
+    state: &watch::Sender<Option<bool>>,
+) -> Result<(), ashpd::Error> {
+    let create = async {
+        let proxy = InhibitProxy::with_connection(conn).await?;
+        // Subscribe first: the first state can arrive before the monitor is returned.
+        let changes = proxy.receive_state_changed().await?;
+        let monitor = proxy.create_monitor(None, Default::default()).await?;
+        Ok::<_, ashpd::Error>((proxy, changes, monitor))
+    };
+    let abandoned = async {
+        state.closed().await;
+        // Let a monitor that is being created arrive, so that it can be closed.
+        tokio::time::sleep(CLOSE_TIMEOUT).await;
+    };
+    let (proxy, mut changes, monitor) = tokio::select! {
+        created = create => created?,
+        () = abandoned => return Ok(()),
+    };
+
+    if let Ok(path) = session_path(&monitor) {
+        let forward = async {
+            while let Some(change) = changes.next().await {
+                if change.session_handle().as_str() != path {
+                    continue;
+                }
+                state.send_replace(Some(change.screensaver_active()));
+                if change.session_state() == SessionState::QueryEnd {
+                    // Without this answer a monitor delays the user's logout.
+                    let _ = proxy.query_end_response(&monitor).await;
+                }
+            }
+        };
+        tokio::select! {
+            () = state.closed() => {}
+            () = forward => {}
+        }
+    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, monitor.close()).await;
+    Ok(())
 }
 
 /// Whether the portal says that the session object does not exist.
@@ -334,6 +421,11 @@ impl PortalBackend for AshpdPortalBackend {
     ) -> Pin<Box<dyn Future<Output = Result<PortalGrant, PortalError>> + Send + 'a>> {
         Box::pin(async move {
             let conn = self.connection().await?;
+            let mut screen = ScreenLock::watch(conn.clone());
+            if screen.is_locked().await {
+                return Err(PortalError::ScreenLocked);
+            }
+
             let rd = RemoteDesktop::with_connection(conn.clone())
                 .await
                 .map_err(classify_ashpd_error)?;
@@ -391,9 +483,15 @@ impl PortalBackend for AshpdPortalBackend {
                 .filter(|s| !s.is_empty())
                 .map(|s| ashpd::WindowIdentifier::from_xdg_foreign_exported(s.to_owned()));
 
-            let started = rd
-                .start(&session, win_id.as_ref(), StartOptions::default())
-                .await
+            // A person answers the dialog, so there is no time limit. But nobody can answer
+            // it on a locked screen.
+            let started = tokio::select! {
+                biased;
+                () = screen.locked() => return Err(PortalError::ScreenLocked),
+                started = rd.start(&session, win_id.as_ref(), StartOptions::default()) => started,
+            };
+            drop(screen);
+            let started = started
                 .map_err(classify_ashpd_error)?
                 .response()
                 .map_err(classify_ashpd_error)?;

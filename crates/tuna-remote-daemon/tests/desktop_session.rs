@@ -330,3 +330,106 @@ async fn cancelling_the_dialog_leaves_no_session_behind() {
     portal.close_session().await.unwrap();
     portal.verify_session_closed().await.unwrap();
 }
+
+/// End the session as the app does, then check that the portal kept nothing.
+async fn assert_nothing_left(desktop: &Desktop, portal: &AshpdPortalBackend) {
+    portal.close_session().await.unwrap();
+    portal.verify_session_closed().await.unwrap();
+    let created = desktop.behaviour.created_sessions.lock().unwrap().clone();
+    for session in created {
+        assert!(!desktop.session_exists(&session).await, "{session}");
+    }
+    desktop.behaviour.wait_no_monitors().await;
+}
+
+#[tokio::test]
+async fn a_locked_screen_is_reported_without_showing_the_dialog() {
+    let desktop = Desktop::start(KEYBOARD | POINTER).await;
+    desktop.offer_inhibit(Some(true)).await;
+    let portal = portal(&desktop);
+    assert_eq!(
+        portal.open_view_session(None).await.unwrap_err(),
+        PortalError::ScreenLocked
+    );
+    assert_eq!(desktop.behaviour.dialogs_shown.load(Ordering::SeqCst), 0);
+    assert_nothing_left(&desktop, &portal).await;
+}
+
+#[tokio::test]
+async fn locking_the_screen_while_the_dialog_is_open_stops_the_wait() {
+    let desktop = Desktop::start(KEYBOARD | POINTER).await;
+    desktop.offer_inhibit(Some(false)).await;
+    desktop
+        .behaviour
+        .leave_dialog_open
+        .store(true, Ordering::SeqCst);
+    let portal = portal(&desktop);
+    let mut session = session(portal.clone());
+    let lock = async {
+        desktop.behaviour.wait_dialog().await;
+        desktop.set_screen_locked(true).await;
+    };
+    let consent = tokio::time::timeout(Duration::from_secs(5), session.grant_view_consent(None));
+    let (result, ()) = tokio::join!(consent, lock);
+    let result = result.expect("the wait ends when the screen locks");
+    assert!(
+        matches!(result, Err(SessionError::Portal(PortalError::ScreenLocked))),
+        "{result:?}"
+    );
+    // Not asked again.
+    assert_eq!(desktop.behaviour.dialogs_shown.load(Ordering::SeqCst), 1);
+    session.revoke("screen locked").await.unwrap();
+    assert_nothing_left(&desktop, &portal).await;
+}
+
+#[tokio::test]
+async fn an_unlocked_screen_can_be_shared_and_the_monitor_is_closed() {
+    let desktop = Desktop::start(KEYBOARD | POINTER).await;
+    desktop.offer_inhibit(Some(false)).await;
+    let portal = portal(&desktop);
+    let grant = portal.open_view_session(None).await.unwrap();
+    assert_eq!(desktop.behaviour.monitors_created.load(Ordering::SeqCst), 1);
+    desktop.behaviour.wait_no_monitors().await;
+    assert!(desktop.session_exists(&grant.session_handle).await);
+    assert_nothing_left(&desktop, &portal).await;
+}
+
+#[tokio::test]
+async fn consent_works_without_an_inhibit_monitor() {
+    let desktop = Desktop::start(KEYBOARD | POINTER).await;
+    let portal = portal(&desktop);
+    portal.open_view_session(None).await.unwrap();
+    assert_eq!(desktop.behaviour.monitors_created.load(Ordering::SeqCst), 0);
+    assert_nothing_left(&desktop, &portal).await;
+}
+
+#[tokio::test]
+async fn consent_works_when_the_inhibit_monitor_reports_nothing() {
+    let desktop = Desktop::start(KEYBOARD | POINTER).await;
+    desktop.offer_inhibit(None).await;
+    let portal = portal(&desktop);
+    tokio::time::timeout(Duration::from_secs(5), portal.open_view_session(None))
+        .await
+        .expect("the missing state does not hold up the dialog")
+        .unwrap();
+    assert_eq!(desktop.behaviour.monitors_created.load(Ordering::SeqCst), 1);
+    assert_nothing_left(&desktop, &portal).await;
+}
+
+#[tokio::test]
+async fn giving_up_while_the_dialog_is_open_leaves_nothing_behind() {
+    let desktop = Desktop::start(KEYBOARD | POINTER).await;
+    desktop.offer_inhibit(Some(false)).await;
+    desktop
+        .behaviour
+        .leave_dialog_open
+        .store(true, Ordering::SeqCst);
+    let portal = portal(&desktop);
+    tokio::select! {
+        result = portal.open_view_session(None) => panic!("nobody answered: {result:?}"),
+        () = desktop.behaviour.wait_dialog() => {}
+    }
+    assert_eq!(desktop.behaviour.monitors_created.load(Ordering::SeqCst), 1);
+    desktop.behaviour.wait_no_monitors().await;
+    assert_nothing_left(&desktop, &portal).await;
+}
