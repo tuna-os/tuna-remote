@@ -123,6 +123,10 @@ discovery) and the encrypted blob cross the network.
    `BLAKE3("tuna-remote/v1/session-proof" || session_key || own_role || peer_endpoint_id)`
    and checks the peer's value. A peer that only guessed the topic but
    never decrypted the invitation cannot complete this step.
+   Each side also checks that the endpoint ID in the peer's message is the
+   one QUIC authenticated, and the sharer checks that the helper's identity
+   is the one in the invitation. The helper keeps listening while strangers
+   connect: each handshake has 10 seconds, and up to 16 run side by side.
 3. On success, both sides open a p2panda group (a two-member session
    group via `p2panda-auth`) and append `session.opened` to the session
    record (section 2). The sharer's portal consent dialog is still to
@@ -131,6 +135,9 @@ discovery) and the encrypted blob cross the network.
 If the code has expired, the invitation is gone, or the session key
 proof fails, the connection is dropped and the attempt is counted
 against the cap.
+
+The helper withdraws the invitation as soon as the sharer is connected, the
+helper cancels, the code expires, or the cap is reached.
 
 ## 2. Session record schema
 

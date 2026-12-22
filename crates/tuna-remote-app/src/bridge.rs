@@ -18,7 +18,7 @@ use tuna_remote_daemon::portal::{PortalBackend, PortalError};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession, SessionError};
 use tuna_remote_daemon::transport::{
     endpoint_addr_from_bytes, AuthenticatedChannel, EndpointAddr, ReceivedVideoFrame, RelayPolicy,
-    SessionEndpoint,
+    SessionEndpoint, TransportError,
 };
 use tuna_remote_protocol::{
     Argon2Params, ControlMessage, InvitationPayload, PairingCode, SessionEndReason, SessionState,
@@ -312,10 +312,12 @@ where
         *sess.session_key(),
         now_unix_ms(),
     );
-    DiscoveryService::new(deps.rendezvous, deps.kdf)
+    let disc = DiscoveryService::new(deps.rendezvous, deps.kdf);
+    let topic = disc
         .publish_invitation(&code, &inv)
         .await
-        .map_err(err)?;
+        .map_err(err)?
+        .topic;
     if let Some(h) = &deps.addr_hint {
         *h.lock().expect("addr hint poisoned") = Some(ep.addr());
     }
@@ -328,13 +330,7 @@ where
     let key = *sess.session_key();
     let x = sess.chat_cipher.own_public_bytes();
     let accepted = {
-        let accept = ep.accept_and_authenticate(
-            &sid,
-            &key,
-            own_id,
-            x,
-            Duration::from_millis(PAIRING_TTL_MS),
-        );
+        let accept = ep.accept_sharer(&sid, &key, own_id, x, Duration::from_millis(PAIRING_TTL_MS));
         tokio::pin!(accept);
         loop {
             tokio::select! {
@@ -346,8 +342,27 @@ where
             }
         }
     };
-    let Some(accepted) = accepted else {
-        let res = sess.end_cleanly(SessionEndReason::HelperEnded).await;
+    // The code is used up, whatever came of it.
+    disc.withdraw_invitation(topic).await;
+    let (accepted, reason) = match accepted {
+        Some(Ok(peer)) => (Some(peer), SessionEndReason::HelperEnded),
+        Some(Err(e)) => {
+            let _ = ev.send(HelperEvent::Failed(match e {
+                TransportError::Accept(_) => {
+                    "Nobody connected in time. Start a new session to get a new code.".into()
+                }
+                TransportError::AuthFailed(_) => {
+                    "Too many failed attempts to connect. Start a new session to get a new code."
+                        .into()
+                }
+                e => err(e),
+            }));
+            (None, SessionEndReason::Error)
+        }
+        None => (None, SessionEndReason::HelperEnded),
+    };
+    let Some((chan, proof, _)) = accepted else {
+        let res = sess.end_cleanly(reason).await;
         ep.close_and_zeroize_async().await;
         let _ = ev.send(HelperEvent::Ended {
             revoked: false,
@@ -355,7 +370,6 @@ where
         });
         return Ok(true);
     };
-    let (chan, proof, _) = accepted.map_err(err)?;
     sess.open_authenticated_group(
         &proof.sender_identity,
         &own_id,
@@ -665,6 +679,10 @@ where
         .await
         .map_err(|_| USER_FACING_CODE_ERROR.to_owned())?
         .map_err(err)?;
+    if proof.sender_identity != resolved.helper_identity {
+        chan.close(b"identity mismatch");
+        return Err("The other computer is not the one that issued the code.".into());
+    }
     sess.open_authenticated_group(
         &own_id,
         &proof.sender_identity,
