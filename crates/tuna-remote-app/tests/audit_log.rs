@@ -46,10 +46,14 @@ async fn run_session(sharer_ends: bool) {
     let (sharer, mut sev) = SharerBridge::spawn(&rt, deps(&sstore));
 
     helper.send(HelperCommand::NewSession);
-    let HelperEvent::CodeIssued { code, session_id } = next(&mut hev).await else {
+    let HelperEvent::CodeIssued {
+        code, session_id, ..
+    } = next(&mut hev).await
+    else {
         panic!("expected a code")
     };
     sharer.send(SharerCommand::Connect(code.formatted()));
+    while !matches!(next(&mut sev).await, SharerEvent::PeerConnected { .. }) {}
     sharer.send(SharerCommand::AllowView);
     while !matches!(next(&mut hev).await, HelperEvent::ViewGranted) {}
     helper.send(HelperCommand::SendChat("from helper".into()));

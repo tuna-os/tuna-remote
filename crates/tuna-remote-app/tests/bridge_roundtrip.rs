@@ -63,7 +63,7 @@ async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
     apply_sharer_event(&mut sm, &ev);
     assert_eq!(sm.code_error.as_deref(), Some(USER_FACING_CODE_ERROR));
 
-    // New Support Session
+    // Create Code
     helper.send(HelperCommand::NewSession);
     let ev = next(&mut hev).await;
     let HelperEvent::CodeIssued { code, .. } = &ev else {
@@ -79,7 +79,7 @@ async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
     assert!(matches!(ev, SharerEvent::PeerConnected { .. }), "{ev:?}");
     apply_sharer_event(&mut sm, &ev);
     assert!(sm.pending_view_prompt);
-    assert!(sm.identity_line.is_some());
+    assert!(sm.identity.is_some());
     let ev = next(&mut hev).await;
     assert!(matches!(ev, HelperEvent::PeerConnected));
     apply_helper_event(&mut hm, &ev);
@@ -96,7 +96,7 @@ async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
     assert!(hm.can_request_control());
     assert!(!hm.can_send_input());
 
-    // Request Mouse & Keyboard Control -> second consent -> granted
+    // Request Control -> second consent -> granted
     hm.on_control_requested();
     helper.send(HelperCommand::RequestControl);
     let ev = next(&mut sev).await;
@@ -125,7 +125,7 @@ async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
     apply_helper_event(&mut hm, &ev);
     assert_eq!(hm.chat.back().unwrap().text, "hello from sharer");
 
-    // End & Revoke Session on the sharer reaches both sides and disables input.
+    // End Session on the sharer reaches both sides and disables input.
     sharer.send(SharerCommand::Revoke);
     let ev = next(&mut sev).await;
     assert!(
@@ -144,7 +144,7 @@ async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
     assert!(!hm.can_request_control());
 
     // Delete local copy removes only this device's log.
-    let sid = hm.session_id.clone().unwrap();
+    let sid = hm.identity.clone().unwrap().session_id;
     assert!(!hstore.load_verified(&sid).unwrap().is_empty());
     assert!(delete_local_copy(&hstore, &sid).unwrap());
     assert!(hstore.load_verified(&sid).unwrap().is_empty());
@@ -474,4 +474,30 @@ async fn stopping_from_the_desktop_revokes_and_tells_both_sides() {
         .unwrap()
         .iter()
         .any(|e| e.event_type == SessionEventType::SessionRevoked));
+}
+
+#[tokio::test]
+async fn an_approval_given_before_the_helper_is_connected_does_not_count() {
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let hint = AddrHint::default();
+    let store = || Arc::new(LocalAuditStore::open_in_memory().unwrap());
+    let rt = tokio::runtime::Handle::current();
+    let (helper, mut hev) = HelperBridge::spawn(&rt, deps(&rv, &store(), &hint));
+    let (sharer, mut sev) = SharerBridge::spawn(&rt, deps(&rv, &store(), &hint));
+
+    helper.send(HelperCommand::NewSession);
+    let HelperEvent::CodeIssued { code, .. } = next(&mut hev).await else {
+        panic!("expected code")
+    };
+    sharer.send(SharerCommand::Connect(code.formatted()));
+    sharer.send(SharerCommand::AllowView);
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::PeerConnected { .. }
+    ));
+    let early = tokio::time::timeout(Duration::from_millis(500), sev.recv()).await;
+    assert!(early.is_err(), "nothing may be shared yet: {early:?}");
+
+    sharer.send(SharerCommand::AllowView);
+    assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
 }

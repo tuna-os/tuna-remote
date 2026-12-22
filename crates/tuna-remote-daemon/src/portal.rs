@@ -513,7 +513,7 @@ impl PortalBackend for AshpdPortalBackend {
                     .inhibit(
                         win_id.as_ref(),
                         InhibitFlags::IDLE | InhibitFlags::SUSPEND,
-                        InhibitOptions::default().set_reason("Tuna Remote support session active"),
+                        InhibitOptions::default().set_reason("Remote support session active"),
                     )
                     .await
             };

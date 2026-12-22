@@ -3,21 +3,20 @@
   <id>org.tunaos.Remote</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0 OR MIT</project_license>
-  <name>Tuna Remote</name>
-  <summary>Quick Assist style remote support for GNOME and TunaOS</summary>
+  <name>Remote</name>
+  <summary>Help someone with their computer</summary>
   <description>
     <p>
-      Tuna Remote lets one person help another with their computer over the
-      internet using a short, single-use 8-character pairing code—no accounts,
-      no port forwarding, and no silent background access.
+      Remote lets one person help another with their computer over the internet.
+      The helper reads out a short code, the other person types it in and
+      decides what to share. There are no accounts and nothing to set up on the
+      router.
     </p>
-    <p>Key privacy and safety guarantees:</p>
     <ul>
-      <li>Confidential pairing via p2panda discovery without revealing topics to relays</li>
-      <li>End-to-end encrypted iroh QUIC transport with public relay fallback</li>
-      <li>View-only first: mouse and keyboard control requires a second, separate approval</li>
-      <li>Three independent consent gates including the compositor portal dialog</li>
-      <li>One-click End/Revoke with verification and a local tamper-evident audit log</li>
+      <li>Watching comes first: using the mouse and keyboard needs a second approval</li>
+      <li>Either person can end the session at any time</li>
+      <li>Screen, input and chat are encrypted from one computer to the other</li>
+      <li>Both people keep a signed log of the session</li>
     </ul>
   </description>
   <url type="homepage">https://github.com/tuna-os/tuna-remote</url>
@@ -30,31 +29,31 @@
   <screenshots>
     <screenshot type="default">
       <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/01-sharer-home.png</image>
-      <caption>Sharer home screen</caption>
+      <caption>Get help with a code</caption>
     </screenshot>
     <screenshot>
       <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/02-helper-code.png</image>
-      <caption>Helper enters the pairing code</caption>
+      <caption>Give help: read out the code</caption>
     </screenshot>
     <screenshot>
       <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/03-sharer-identity-consent.png</image>
-      <caption>Sharer verifies the helper's identity and consents</caption>
+      <caption>Decide whether to share the screen</caption>
     </screenshot>
     <screenshot>
       <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/04-helper-viewing.png</image>
-      <caption>Helper viewing the shared screen</caption>
+      <caption>Watch the shared screen and chat</caption>
     </screenshot>
     <screenshot>
       <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/05-sharer-control-prompt.png</image>
-      <caption>Sharer approves a control request</caption>
+      <caption>Decide whether to allow control</caption>
     </screenshot>
     <screenshot>
       <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/06-helper-controlling.png</image>
-      <caption>Helper controlling the remote desktop</caption>
+      <caption>Use the other computer</caption>
     </screenshot>
     <screenshot>
       <image type="source">https://raw.githubusercontent.com/tuna-os/tuna-remote/screenshots/07-audit-log.png</image>
-      <caption>Local audit log</caption>
+      <caption>Look up past sessions</caption>
     </screenshot>
   </screenshots>
   <provides>

@@ -1,6 +1,6 @@
-# Bootstrap node for Tuna Remote. See docs/bootstrap-node.md.
+# Bootstrap node for Remote. See docs/bootstrap-node.md.
 [Unit]
-Description=Tuna Remote bootstrap node
+Description=Remote bootstrap node
 Wants=network-online.target
 After=network-online.target
 

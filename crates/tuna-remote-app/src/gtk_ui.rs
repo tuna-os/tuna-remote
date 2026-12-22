@@ -1,14 +1,16 @@
-//! Native GNOME / libadwaita GTK4 UI for Tuna Remote (`org.tunaos.Remote`).
+//! Native GNOME / libadwaita GTK4 UI for Remote (`org.tunaos.Remote`).
 //!
-//! Built on `adw::Application`, `adw::ViewStack`, `adw::Banner`,
-//! `adw::PreferencesGroup`, `adw::AlertDialog`, and `gtk4::Picture` to
-//! integrate natively with GNOME 50/51 and `tuna-desktop`.
+//! The window follows the GNOME Human Interface Guidelines. Its widgets are in [`pages`]
+//! and [`history`]; this file connects them to the session bridges.
 //!
 //! Supports `--smoke-dir <DIR>` (using `GSK_RENDERER=cairo` under Xvfb/Wayland)
 //! to execute a real two-daemon interactive walkthrough and capture PNG
 //! screenshots of every state.
 
-use std::cell::RefCell;
+mod history;
+mod pages;
+
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use tuna_remote_daemon::audit::{LocalAuditStore, DEFAULT_RETENTION_DAYS};
+use tuna_remote_daemon::audit::LocalAuditStore;
 use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous, RendezvousBackend};
 use tuna_remote_daemon::portal::{MockPortalBackend, PortalBackend};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
@@ -28,22 +30,27 @@ use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
 use tuna_remote_daemon::{default_bootstrap, default_relays};
 use tuna_remote_protocol::{
     compare_peer_logs, Argon2Params, InputEvent, InvitationPayload, LogComparison, SessionState,
-    VideoFramePacket, RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
+    VideoFramePacket, RELAY_CONSENT_NOTICE, V1_LIMITS_NOTICE,
 };
 
 use tuna_remote_daemon::media::{gst_pipeline, DecodedFrame};
 
 use crate::bridge::{
-    apply_helper_event, apply_sharer_event, delete_local_copy, AddrHint, BridgeDeps, HelperBridge,
-    HelperCommand, HelperEvent, SharerBridge, SharerCommand, SharerEvent,
+    apply_helper_event, apply_sharer_event, AddrHint, BridgeDeps, HelperBridge, HelperCommand,
+    HelperEvent, SharerBridge, SharerCommand, SharerEvent,
 };
 use crate::controller::{
-    capability_rows, format_countdown, gdk_button_to_evdev, scroll_to_axis, viewer_point_to_norm,
-    HeldInput, HelperUiModel, ScrollDeltaUnit, SharerUiModel, CONTROL_CONSENT_BODY,
-    CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
+    capability_rows, gdk_button_to_evdev, scroll_to_axis, viewer_point_to_norm, HeldInput,
+    HelperPage, HelperUiModel, PeerIdentity, ScrollDeltaUnit, SharerPage, SharerUiModel,
+    CONTROL_CONSENT_BODY, CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
 use crate::held_keys::HeldKeys;
 use crate::live::live_deps;
+use history::HistoryPage;
+use pages::{HelperPages, IdentityRows, SharerPages};
+
+const APP_ID: &str = "org.tunaos.Remote";
+const APP_NAME: &str = "Remote";
 
 pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live: bool) -> i32 {
     if smoke_dir.is_some() && std::env::var_os("GSK_RENDERER").is_none() {
@@ -53,20 +60,15 @@ pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live:
         std::env::set_var("GSK_RENDERER", "cairo");
     }
 
-    let app = adw::Application::builder()
-        .application_id("org.tunaos.Remote")
-        .build();
-
-    let quit_action = gtk4::gio::SimpleAction::new("quit", None);
-    let app_for_quit = app.clone();
-    quit_action.connect_activate(move |_, _| {
-        app_for_quit.quit();
-    });
-    app.add_action(&quit_action);
-    app.set_accels_for_action("app.quit", &["<primary>q"]);
+    let app = adw::Application::builder().application_id(APP_ID).build();
 
     let smoke_cell = Rc::new(RefCell::new(smoke_dir));
     app.connect_activate(move |app| {
+        // Launching it again, or a click on a notification, shows the window that is there.
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
         let smoke = smoke_cell.borrow_mut().take();
         build_main_window(app, rt.clone(), smoke, live);
     });
@@ -74,29 +76,68 @@ pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live:
     i32::from(app.run_with_args::<&str>(&[]))
 }
 
-struct AuditRowEntry {
-    row: adw::ActionRow,
-    delete_btn: gtk4::Button,
+/// Shortcuts of the app, with their names in the shortcuts dialog.
+const SHORTCUTS: [(&str, &str, &str); 4] = [
+    ("Fullscreen", "win.fullscreen", "F11"),
+    ("Keyboard Shortcuts", "app.shortcuts", "<primary>question"),
+    ("Close Window", "window.close", "<primary>w"),
+    ("Quit", "app.quit", "<primary>q"),
+];
+
+/// While the helper controls the other computer, its keys belong there and not to this app.
+fn set_shortcuts_enabled(app: &adw::Application, menu: &gtk4::MenuButton, enabled: bool) {
+    // F10 opens the primary menu.
+    menu.set_primary(enabled);
+    for (_, action, accel) in SHORTCUTS {
+        let accels = [accel];
+        app.set_accels_for_action(action, if enabled { &accels } else { &[] });
+    }
 }
 
 struct AppWidgets {
+    app: adw::Application,
     window: adw::ApplicationWindow,
+    menu: gtk4::MenuButton,
     stack: adw::ViewStack,
-    sharer_code_entry: adw::EntryRow,
-    sharer_status_label: gtk4::Label,
-    sharer_identity_label: gtk4::Label,
-    sharer_revoke_btn: gtk4::Button,
-    sharer_chat_label: gtk4::Label,
-    helper_code_label: gtk4::Label,
-    helper_countdown_label: gtk4::Label,
-    helper_sid_label: gtk4::Label,
-    helper_status_label: gtk4::Label,
-    helper_viewer: gtk4::Picture,
-    helper_request_ctrl_btn: gtk4::Button,
-    helper_end_btn: gtk4::Button,
-    helper_chat_label: gtk4::Label,
-    audit_group: adw::PreferencesGroup,
-    audit_rows: Rc<RefCell<Vec<AuditRowEntry>>>,
+    toasts: adw::ToastOverlay,
+    sharer: SharerPages,
+    helper: HelperPages,
+    history: Rc<HistoryPage>,
+    /// The consent question that is on screen.
+    question: RefCell<Option<adw::AlertDialog>>,
+    /// The user closed the window during a session, which is being ended first.
+    closing: Cell<bool>,
+}
+
+const NOTIFICATION_ID: &str = "session";
+
+impl AppWidgets {
+    fn toast(&self, title: &str) {
+        self.toasts.add_toast(adw::Toast::new(title));
+    }
+
+    fn ask(&self, dialog: adw::AlertDialog) {
+        dialog.present(Some(&self.window));
+        self.question.replace(Some(dialog));
+    }
+
+    /// The session is over: nothing is left to answer.
+    fn withdraw_question(&self) {
+        if let Some(dialog) = self.question.take() {
+            dialog.force_close();
+        }
+        self.app.withdraw_notification(NOTIFICATION_ID);
+    }
+
+    /// Tell a user who is looking at another window.
+    fn notify(&self, title: &str, body: &str) {
+        if !self.window.is_active() {
+            let notification = gtk4::gio::Notification::new(title);
+            notification.set_body(Some(body));
+            self.app
+                .send_notification(Some(NOTIFICATION_ID), &notification);
+        }
+    }
 }
 
 fn build_main_window(
@@ -108,197 +149,296 @@ fn build_main_window(
     let helper_model = Rc::new(RefCell::new(HelperUiModel::default()));
     let sharer_model = Rc::new(RefCell::new(SharerUiModel::default()));
 
-    let caps_group = adw::PreferencesGroup::builder()
-        .title("System Capabilities")
-        .description("Checking desktop capabilities…")
-        .build();
-
-    let header = adw::HeaderBar::new();
+    let sharer = SharerPages::new();
+    let helper = HelperPages::new();
+    let history = HistoryPage::new();
     let stack = adw::ViewStack::new();
+    for (page, name, title, icon) in [
+        (
+            sharer.root.upcast_ref::<gtk4::Widget>(),
+            "sharer",
+            "_Get Help",
+            "screen-shared-symbolic",
+        ),
+        (
+            helper.root.upcast_ref(),
+            "helper",
+            "Gi_ve Help",
+            "system-help-symbolic",
+        ),
+        (
+            history.root.upcast_ref(),
+            "history",
+            "_History",
+            "document-open-recent-symbolic",
+        ),
+    ] {
+        stack
+            .add_titled_with_icon(page, Some(name), title, icon)
+            .set_use_underline(true);
+    }
+
     let switcher = adw::ViewSwitcher::builder()
         .stack(&stack)
         .policy(adw::ViewSwitcherPolicy::Wide)
         .build();
-    header.set_title_widget(Some(&switcher));
-
-    let toolbar_view = adw::ToolbarView::new();
-    toolbar_view.add_top_bar(&header);
-
-    // Concise one-line plain-language relay notice (`docs/security-model.md` §3) with full Details dialog.
-    let relay_banner = adw::Banner::builder()
-        .title("Traffic is E2E encrypted. Direct P2P is tried first; relays see only session metadata.")
-        .button_label("Details")
-        .revealed(true)
+    let header = adw::HeaderBar::builder().title_widget(&switcher).build();
+    let menu = gtk4::gio::Menu::new();
+    menu.append(Some("_Privacy and Limits"), Some("win.privacy"));
+    menu.append(Some("_Keyboard Shortcuts"), Some("app.shortcuts"));
+    menu.append(Some("_About Remote"), Some("app.about"));
+    let menu = gtk4::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Main Menu")
+        .menu_model(&menu)
         .build();
-    toolbar_view.add_top_bar(&relay_banner);
+    header.pack_end(&menu);
+    let switcher_bar = adw::ViewSwitcherBar::builder().stack(&stack).build();
 
-    let (helper_chat_row, helper_chat_entry) = build_chat_row();
-    let (sharer_chat_row, sharer_chat_entry) = build_chat_row();
-
-    // --- Tab 1: Get Help (Sharer Flow, #8) ---
-    let (
-        sharer_page,
-        sharer_code_entry,
-        sharer_status_label,
-        sharer_identity_label,
-        sharer_connect_btn,
-        sharer_revoke_btn,
-        sharer_chat_label,
-    ) = build_sharer_page(&caps_group, &sharer_chat_row);
-    stack.add_titled_with_icon(
-        &sharer_page,
-        Some("sharer"),
-        "Get Help",
-        "computer-symbolic",
-    );
-
-    // --- Tab 2: Give Help (Helper Flow, #7) ---
-    let (
-        helper_page,
-        helper_new_btn,
-        helper_code_label,
-        helper_countdown_label,
-        helper_sid_label,
-        helper_status_label,
-        helper_viewer,
-        helper_request_ctrl_btn,
-        helper_end_btn,
-        helper_chat_label,
-    ) = build_helper_page(&helper_chat_row);
-    stack.add_titled_with_icon(
-        &helper_page,
-        Some("helper"),
-        "Give Help",
-        "system-help-symbolic",
-    );
-
-    // --- Tab 3: Audit Log (Local Session History, #9) ---
-    let (audit_page, audit_group, audit_rows) = build_audit_page();
-    stack.add_titled_with_icon(
-        &audit_page,
-        Some("audit"),
-        "Session Log",
-        "document-open-recent-symbolic",
-    );
-
-    toolbar_view.set_content(Some(&stack));
+    let toolbar = adw::ToolbarView::builder().content(&stack).build();
+    toolbar.add_top_bar(&header);
+    toolbar.add_bottom_bar(&switcher_bar);
+    if !live && smoke_dir.is_none() {
+        toolbar.add_top_bar(
+            &adw::Banner::builder()
+                .title("Demo: this window cannot reach another computer")
+                .revealed(true)
+                .build(),
+        );
+    }
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&toolbar));
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Tuna Remote")
+        .title(APP_NAME)
         .width_request(360)
-        .default_width(820)
-        .default_height(720)
-        .content(&toolbar_view)
+        .height_request(294)
+        .default_width(860)
+        .default_height(640)
+        .content(&toasts)
         .build();
+    let narrow = adw::Breakpoint::new(
+        adw::BreakpointCondition::parse("max-width: 550sp").expect("valid condition"),
+    );
+    narrow.add_setter(&switcher_bar, "reveal", Some(&true.to_value()));
+    narrow.add_setter(
+        &header,
+        "title-widget",
+        Some(&adw::WindowTitle::new(APP_NAME, "").to_value()),
+    );
+    helper.add_narrow_setters(&narrow);
+    window.add_breakpoint(narrow);
 
-    // Probe TunaOS / GNOME portal capabilities asynchronously on startup.
-    let (caps_tx, caps_rx) = tokio::sync::oneshot::channel();
-    drop(rt.spawn(async move {
-        let _ = caps_tx.send(probe_desktop_capabilities().await);
-    }));
-    let caps_group_c = caps_group.clone();
-    gtk4::glib::spawn_future_local(async move {
-        if let Ok(caps) = caps_rx.await {
-            caps_group_c.set_description(Some(""));
-            for (title, subtitle) in capability_rows(&caps) {
-                let row = adw::ActionRow::builder()
-                    .title(title)
-                    .subtitle(subtitle)
-                    .build();
-                caps_group_c.add(&row);
+    window.connect_fullscreened_notify({
+        let button = helper.fullscreen.clone();
+        move |window| {
+            let full = window.is_fullscreen();
+            toolbar.set_reveal_top_bars(!full);
+            toolbar.set_reveal_bottom_bars(!full);
+            let (icon, tooltip) = if full {
+                ("view-restore-symbolic", "Leave Fullscreen")
+            } else {
+                ("view-fullscreen-symbolic", "Fullscreen")
+            };
+            button.set_icon_name(icon);
+            button.set_tooltip_text(Some(tooltip));
+        }
+    });
+    add_actions(app, &window, &rt);
+    set_shortcuts_enabled(app, &menu, true);
+    window.present();
+
+    let widgets = Rc::new(AppWidgets {
+        app: app.clone(),
+        window,
+        menu,
+        stack,
+        toasts,
+        sharer,
+        helper,
+        history,
+        question: RefCell::new(None),
+        closing: Cell::new(false),
+    });
+    widgets.helper.render(&helper_model.borrow());
+    widgets.sharer.render(&sharer_model.borrow());
+
+    if let Some(out_dir) = smoke_dir {
+        gtk4::glib::idle_add_local_once(move || {
+            run_smoke_walkthrough(&rt, &widgets, &helper_model, &sharer_model, &out_dir);
+        });
+    } else {
+        wire_live_session(&rt, &widgets, &helper_model, &sharer_model, live);
+    }
+}
+
+fn add_actions(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    rt: &tokio::runtime::Handle,
+) {
+    // What the desktop supports goes into the troubleshooting page of the about dialog.
+    let debug_info = Rc::new(RefCell::new(format!(
+        "{APP_NAME} {}\n",
+        env!("CARGO_PKG_VERSION")
+    )));
+    let probe = rt.spawn(probe_desktop_capabilities());
+    gtk4::glib::spawn_future_local({
+        let debug_info = debug_info.clone();
+        async move {
+            if let Ok(caps) = probe.await {
+                for (title, value) in capability_rows(&caps) {
+                    *debug_info.borrow_mut() += &format!("{title}: {value}\n");
+                }
             }
-        } else {
-            caps_group_c.set_description(Some("Capabilities unavailable."));
         }
     });
 
-    window.present();
-
-    let win_for_banner = window.clone();
-    relay_banner.connect_button_clicked(move |_| {
-        let dialog =
-            adw::AlertDialog::new(Some("Relay & Privacy Notice"), Some(RELAY_CONSENT_NOTICE));
-        dialog.add_response("ok", "Close");
-        dialog.set_default_response(Some("ok"));
-        dialog.present(Some(&win_for_banner));
-    });
-
-    let widgets = Rc::new(AppWidgets {
-        window: window.clone(),
-        stack,
-        sharer_code_entry,
-        sharer_status_label,
-        sharer_identity_label,
-        sharer_revoke_btn,
-        sharer_chat_label,
-        helper_code_label,
-        helper_countdown_label,
-        helper_sid_label,
-        helper_status_label,
-        helper_viewer,
-        helper_request_ctrl_btn,
-        helper_end_btn,
-        helper_chat_label,
-        audit_group,
-        audit_rows,
-    });
-
-    if smoke_dir.is_none() {
-        wire_live_session(
-            &rt,
-            &widgets,
-            &helper_model,
-            &sharer_model,
-            live,
-            LiveControls {
-                helper_new_btn,
-                sharer_connect_btn,
-                helper_chat_entry,
-                sharer_chat_entry,
-            },
-        );
-    }
-
-    if let Some(out_dir) = smoke_dir {
-        let app_clone = app.clone();
-        gtk4::glib::idle_add_local_once(move || {
-            run_smoke_walkthrough(
-                &app_clone,
-                &rt,
-                &widgets,
-                &helper_model,
-                &sharer_model,
-                &out_dir,
-            );
-        });
+    let on_window = |f: fn(&adw::ApplicationWindow)| {
+        let window = window.downgrade();
+        move || {
+            if let Some(window) = window.upgrade() {
+                f(&window);
+            }
+        }
+    };
+    let show_about = {
+        let window = window.downgrade();
+        move || {
+            let about = adw::AboutDialog::builder()
+                .application_name(APP_NAME)
+                .application_icon(APP_ID)
+                .developer_name("TunaOS Contributors")
+                .version(env!("CARGO_PKG_VERSION"))
+                .website("https://github.com/tuna-os/tuna-remote")
+                .issue_url("https://github.com/tuna-os/tuna-remote/issues")
+                .license("Apache License 2.0 or MIT License, at your option.")
+                .debug_info(&*debug_info.borrow())
+                .debug_info_filename("remote-debug-info.txt")
+                .build();
+            about.present(window.upgrade().as_ref());
+        }
+    };
+    type Run = Box<dyn Fn()>;
+    let actions: [(&str, Run); 5] = [
+        ("app.quit", Box::new(on_window(|w| w.close()))),
+        ("app.shortcuts", Box::new(on_window(show_shortcuts))),
+        ("app.about", Box::new(show_about)),
+        ("win.privacy", Box::new(on_window(show_privacy))),
+        (
+            "win.fullscreen",
+            Box::new(on_window(|w| w.set_fullscreened(!w.is_fullscreen()))),
+        ),
+    ];
+    for (name, run) in actions {
+        let (scope, name) = name.split_once('.').expect("scoped action name");
+        let action = gtk4::gio::SimpleAction::new(name, None);
+        action.connect_activate(move |_, _| run());
+        if scope == "app" {
+            app.add_action(&action);
+        } else {
+            window.add_action(&action);
+        }
     }
 }
 
-struct LiveControls {
-    helper_new_btn: gtk4::Button,
-    sharer_connect_btn: gtk4::Button,
-    helper_chat_entry: gtk4::Entry,
-    sharer_chat_entry: gtk4::Entry,
+fn show_shortcuts(window: &adw::ApplicationWindow) {
+    let section = adw::ShortcutsSection::new(None);
+    for (title, _, accel) in SHORTCUTS {
+        section.add(adw::ShortcutsItem::new(title, accel));
+    }
+    section.add(adw::ShortcutsItem::new("Main Menu", "F10"));
+    let dialog = adw::ShortcutsDialog::new();
+    dialog.add(section);
+    dialog.present(Some(window));
+}
+
+fn show_privacy(window: &adw::ApplicationWindow) {
+    let content = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(12)
+        .margin_bottom(24)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+    for (heading, text) in [
+        ("Privacy", RELAY_CONSENT_NOTICE),
+        ("Limits", V1_LIMITS_NOTICE),
+    ] {
+        for (text, class) in [(heading, "heading"), (text, "body")] {
+            content.append(
+                &gtk4::Label::builder()
+                    .label(text)
+                    .wrap(true)
+                    .xalign(0.0)
+                    .css_classes([class])
+                    .build(),
+            );
+        }
+    }
+    let view = adw::ToolbarView::builder()
+        .content(
+            &gtk4::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk4::PolicyType::Never)
+                .propagate_natural_height(true)
+                .child(&content)
+                .build(),
+        )
+        .build();
+    view.add_top_bar(&adw::HeaderBar::new());
+    adw::Dialog::builder()
+        .title("Privacy and Limits")
+        .content_width(460)
+        .child(&view)
+        .build()
+        .present(Some(window));
 }
 
 fn consent_dialog(
-    window: &adw::ApplicationWindow,
     title: &str,
     body: &str,
-    deny: (&str, &str),
-    allow: (&str, &str),
+    deny: &str,
+    allow: &str,
     on_response: impl Fn(bool) + 'static,
-) {
-    let d = adw::AlertDialog::new(Some(title), Some(body));
-    d.add_response(deny.0, deny.1);
-    d.add_response(allow.0, allow.1);
-    d.set_response_appearance(allow.0, adw::ResponseAppearance::Suggested);
-    d.set_default_response(Some(deny.0));
-    d.set_close_response(deny.0);
-    let allow_id = allow.0.to_owned();
-    d.connect_response(None, move |_, id| on_response(id == allow_id));
-    d.present(Some(window));
+) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::new(Some(title), Some(body));
+    dialog.add_responses(&[("deny", deny), ("allow", allow)]);
+    dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("deny"));
+    dialog.set_close_response("deny");
+    dialog.connect_response(None, move |_, id| on_response(id == "allow"));
+    dialog
+}
+
+fn view_question(
+    identity: Option<&PeerIdentity>,
+    answer: impl Fn(bool) + 'static,
+) -> adw::AlertDialog {
+    let dialog = consent_dialog(
+        VIEW_CONSENT_TITLE,
+        VIEW_CONSENT_BODY,
+        "_Decline",
+        "_Share Screen",
+        answer,
+    );
+    if let Some(identity) = identity {
+        let rows = IdentityRows::new();
+        rows.show(identity);
+        dialog.set_extra_child(Some(&rows.group));
+    }
+    dialog
+}
+
+fn control_question(answer: impl Fn(bool) + 'static) -> adw::AlertDialog {
+    consent_dialog(
+        CONTROL_CONSENT_TITLE,
+        CONTROL_CONSENT_BODY,
+        "_Keep View Only",
+        "_Allow Control",
+        answer,
+    )
 }
 
 /// Feeds untrusted H.264 access units (already bounds-checked by the bridge) into a
@@ -440,7 +580,6 @@ fn wire_live_session(
     helper_model: &Rc<RefCell<HelperUiModel>>,
     sharer_model: &Rc<RefCell<SharerUiModel>>,
     live: bool,
-    c: LiveControls,
 ) {
     if !live {
         let rv = Arc::new(InMemoryRendezvous::new());
@@ -453,21 +592,10 @@ fn wire_live_session(
             relay: RelayPolicy::Disabled,
             addr_hint: Some(hint.clone()),
         };
-        let hstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
-        let sstore = Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
-        let hdeps = mk(hstore.clone());
-        let sdeps = mk(sstore.clone());
-        wire_bridges(
-            rt,
-            w,
-            helper_model,
-            sharer_model,
-            c,
-            hdeps,
-            sdeps,
-            hstore,
-            sstore,
-        );
+        let store = || Arc::new(LocalAuditStore::open_in_memory().expect("in-memory audit store"));
+        let hdeps = mk(store());
+        let sdeps = mk(store());
+        wire_bridges(rt, w, helper_model, sharer_model, hdeps, sdeps);
         return;
     }
 
@@ -479,32 +607,17 @@ fn wire_live_session(
         });
     match live {
         Ok((hdeps, sdeps)) => {
-            let (hstore, sstore) = (hdeps.store.clone(), sdeps.store.clone());
-            populate_audit_group(
-                &w.audit_group,
-                &w.audit_rows,
-                &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
-            );
-            wire_bridges(
-                rt,
-                w,
-                helper_model,
-                sharer_model,
-                c,
-                hdeps,
-                sdeps,
-                hstore,
-                sstore,
-            );
+            wire_bridges(rt, w, helper_model, sharer_model, hdeps, sdeps);
         }
         Err(msg) => {
             tracing::error!("live mode unavailable: {msg}");
-            let text = format!("Live mode unavailable: {msg}");
-            w.helper_status_label.set_text(&text);
-            w.sharer_status_label.set_text(&text);
-            w.sharer_status_label.set_visible(true);
-            c.helper_new_btn.set_sensitive(false);
-            c.sharer_connect_btn.set_sensitive(false);
+            let text = format!("Remote cannot start sessions: {msg}");
+            helper_model.borrow_mut().notice = Some(text.clone());
+            sharer_model.borrow_mut().failure_notice = Some(text);
+            w.helper.render(&helper_model.borrow());
+            w.sharer.render(&sharer_model.borrow());
+            w.helper.create.set_sensitive(false);
+            w.sharer.code_entry.set_sensitive(false);
         }
     }
 }
@@ -667,707 +780,378 @@ fn wire_viewer_input(
     viewer.add_controller(focus);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wire_bridges<P, B>(
     rt: &tokio::runtime::Handle,
     w: &Rc<AppWidgets>,
     helper_model: &Rc<RefCell<HelperUiModel>>,
     sharer_model: &Rc<RefCell<SharerUiModel>>,
-    c: LiveControls,
     hdeps: BridgeDeps<P, B>,
     sdeps: BridgeDeps<P, B>,
-    hstore: Arc<LocalAuditStore>,
-    sstore: Arc<LocalAuditStore>,
 ) where
     P: PortalBackend + 'static,
     B: RendezvousBackend + 'static,
 {
+    w.history.set_stores(vec![
+        ("You got help", sdeps.store.clone()),
+        ("You gave help", hdeps.store.clone()),
+    ]);
     let (helper, mut hev) = HelperBridge::spawn(rt, hdeps);
     let (sharer, mut sev) = SharerBridge::spawn(rt, sdeps);
     let helper = Rc::new(helper);
     let sharer = Rc::new(sharer);
 
     // --- Helper buttons ---
-    c.helper_new_btn.connect_clicked({
-        let helper = helper.clone();
-        let w = w.clone();
+    w.helper.create.connect_clicked({
+        let (helper, hm, w) = (helper.clone(), helper_model.clone(), w.clone());
         move |_| {
-            w.helper_status_label.set_text("Creating session…");
+            let mut m = hm.borrow_mut();
+            m.creating = true;
+            m.notice = None;
+            w.helper.render(&m);
             helper.send(HelperCommand::NewSession);
         }
     });
-    w.helper_request_ctrl_btn.connect_clicked({
-        let helper = helper.clone();
-        let hm = helper_model.clone();
-        move |btn| {
+    w.helper.copy.connect_clicked({
+        let (hm, w) = (helper_model.clone(), w.clone());
+        move |_| {
+            if let Some(code) = &hm.borrow().pairing_code_display {
+                w.window.clipboard().set_text(code);
+                w.toast("Code Copied");
+            }
+        }
+    });
+    w.helper.request_control.connect_clicked({
+        let (helper, hm, w) = (helper.clone(), helper_model.clone(), w.clone());
+        move |_| {
             let mut m = hm.borrow_mut();
             if m.can_request_control() {
                 m.on_control_requested();
-                btn.set_sensitive(false);
+                w.helper.render(&m);
                 helper.send(HelperCommand::RequestControl);
             }
         }
     });
-    w.helper_end_btn.connect_clicked({
-        let helper = helper.clone();
-        move |btn| {
-            btn.set_sensitive(false);
-            helper.send(HelperCommand::End);
+    for end in &w.helper.end {
+        end.connect_clicked({
+            let helper = helper.clone();
+            move |btn| {
+                btn.set_sensitive(false);
+                helper.send(HelperCommand::End);
+            }
+        });
+    }
+    w.helper.banner.connect_button_clicked({
+        let (hm, w) = (helper_model.clone(), w.clone());
+        move |_| {
+            hm.borrow_mut().notice = None;
+            w.helper.render(&hm.borrow());
         }
     });
-    c.helper_chat_entry.connect_activate({
-        let helper = helper.clone();
-        let hm = helper_model.clone();
-        let w = w.clone();
+    w.helper.chat.entry.connect_activate({
+        let (helper, hm, w) = (helper.clone(), helper_model.clone(), w.clone());
         move |e| {
             let text = e.text().to_string();
-            if text.trim().is_empty()
-                || !matches!(
-                    hm.borrow().state,
-                    SessionState::Viewing | SessionState::Controlling
-                )
-            {
+            let mut m = hm.borrow_mut();
+            if text.trim().is_empty() || m.page() != HelperPage::Viewer {
                 return;
             }
             e.set_text("");
-            hm.borrow_mut()
-                .push_untrusted_chat("You", &text, now_unix_ms());
-            render_chat(&w.helper_chat_label, &hm.borrow().chat);
+            m.push_untrusted_chat("You", &text, now_unix_ms());
+            w.helper.chat.render(&m.chat);
             helper.send(HelperCommand::SendChat(text));
         }
     });
 
     // --- Viewer input controllers: forward only while CONTROLLING ---
     let held = Rc::new(RefCell::new(HeldInput::default()));
-    wire_viewer_input(&w.helper_viewer, helper_model, &held, {
+    wire_viewer_input(&w.helper.viewer, helper_model, &held, {
         let helper = helper.clone();
         move |ev| helper.send(HelperCommand::Input(ev))
     });
+    w.helper.viewer.connect_has_focus_notify({
+        let (hm, w) = (helper_model.clone(), w.clone());
+        move |viewer| {
+            // Focus can move while the model is being changed; that code does this too.
+            if let Ok(m) = hm.try_borrow() {
+                set_shortcuts_enabled(&w.app, &w.menu, !(viewer.has_focus() && m.can_send_input()));
+            }
+        }
+    });
 
     // --- Sharer buttons ---
-    c.sharer_connect_btn.connect_clicked({
-        let sharer = sharer.clone();
-        let sm = sharer_model.clone();
-        let w = w.clone();
+    w.sharer.connect.connect_clicked({
+        let (sharer, sm, w) = (sharer.clone(), sharer_model.clone(), w.clone());
         move |_| {
-            let raw = w.sharer_code_entry.text();
+            let raw = w.sharer.code_entry.text();
             let mut m = sm.borrow_mut();
             if m.validate_code_input(&raw).is_some() {
-                w.sharer_status_label.set_text("Connecting…");
+                m.on_connecting();
                 sharer.send(SharerCommand::Connect(raw.to_string()));
-            } else {
-                w.sharer_status_label
-                    .set_text(m.code_error.as_deref().unwrap_or(USER_FACING_CODE_ERROR));
             }
-            w.sharer_status_label.set_visible(true);
+            w.sharer.render(&m);
         }
     });
-    w.sharer_revoke_btn.connect_clicked({
-        let sharer = sharer.clone();
-        move |btn| {
-            btn.set_sensitive(false);
-            sharer.send(SharerCommand::Revoke);
+    for end in w.sharer.end.iter().chain([&w.sharer.cancel]) {
+        end.connect_clicked({
+            let sharer = sharer.clone();
+            move |btn| {
+                btn.set_sensitive(false);
+                sharer.send(SharerCommand::Revoke);
+            }
+        });
+    }
+    w.sharer.banner.connect_button_clicked({
+        let (sm, w) = (sharer_model.clone(), w.clone());
+        move |_| {
+            sm.borrow_mut().dismiss_notice();
+            w.sharer.render(&sm.borrow());
         }
     });
-    c.sharer_chat_entry.connect_activate({
-        let sharer = sharer.clone();
-        let sm = sharer_model.clone();
-        let w = w.clone();
+    w.sharer.chat.entry.connect_activate({
+        let (sharer, sm, w) = (sharer.clone(), sharer_model.clone(), w.clone());
         move |e| {
             let text = e.text().to_string();
-            if text.trim().is_empty()
-                || !matches!(
-                    sm.borrow().state,
-                    SessionState::Viewing | SessionState::Controlling
-                )
-            {
+            let mut m = sm.borrow_mut();
+            if text.trim().is_empty() || m.page() != SharerPage::Sharing {
                 return;
             }
             e.set_text("");
-            sm.borrow_mut()
-                .push_untrusted_chat("You", &text, now_unix_ms());
-            render_chat(&w.sharer_chat_label, &sm.borrow().chat);
+            m.push_untrusted_chat("You", &text, now_unix_ms());
+            w.sharer.chat.render(&m.chat);
             sharer.send(SharerCommand::SendChat(text));
         }
     });
 
+    wire_close(w, helper_model, sharer_model, &helper, &sharer);
+
     // --- Bridge events -> main thread ---
-    let decoder: Rc<RefCell<Option<FrameDecoder>>> = Rc::new(RefCell::new(None));
-    let decode_failed = Rc::new(RefCell::new(false));
     gtk4::glib::spawn_future_local({
-        let hm = helper_model.clone();
-        let decoder = decoder.clone();
-        let decode_failed = decode_failed.clone();
-        let w = w.clone();
-        let hstore = hstore.clone();
-        let sstore = sstore.clone();
+        let (hm, w) = (helper_model.clone(), w.clone());
         async move {
+            let mut decoder: Option<FrameDecoder> = None;
+            let mut decode_failed = false;
             while let Some(ev) = hev.recv().await {
                 let mut m = hm.borrow_mut();
                 apply_helper_event(&mut m, &ev);
                 if !m.can_send_input() {
                     held.borrow_mut().clear();
                 }
-                match ev {
-                    HelperEvent::CodeIssued { session_id, code } => {
-                        *decode_failed.borrow_mut() = false;
-                        w.helper_code_label.set_text(&code.formatted());
-                        w.helper_countdown_label
-                            .set_text(&format!("Expires in {}", format_countdown(m.remaining_ms)));
-                        w.helper_sid_label
-                            .set_text(&format!("Session ID (verify out of band): {session_id}"));
-                        w.helper_end_btn.set_sensitive(true);
-                    }
-                    HelperEvent::Chat { .. } => render_chat(&w.helper_chat_label, &m.chat),
-                    HelperEvent::Video(pkt) => {
-                        if decoder.borrow().is_none() && !*decode_failed.borrow() {
-                            match FrameDecoder::new() {
-                                Ok((d, mut frames)) => {
-                                    *decoder.borrow_mut() = Some(d);
-                                    let viewer = w.helper_viewer.clone();
-                                    gtk4::glib::spawn_future_local(async move {
-                                        while let Some(f) = frames.recv().await {
-                                            paint_frame(&viewer, &f);
-                                        }
-                                    });
-                                }
-                                Err(e) => {
-                                    *decode_failed.borrow_mut() = true;
-                                    m.status_banner = Some(format!("Video unavailable: {e}"));
-                                }
+                if let HelperEvent::Video(pkt) = ev {
+                    if decoder.is_none() && !decode_failed {
+                        match FrameDecoder::new() {
+                            Ok((d, mut frames)) => {
+                                decoder = Some(d);
+                                let viewer = w.helper.viewer.clone();
+                                gtk4::glib::spawn_future_local(async move {
+                                    while let Some(f) = frames.recv().await {
+                                        paint_frame(&viewer, &f);
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                decode_failed = true;
+                                m.notice = Some(format!("Video unavailable: {e}"));
+                                w.helper.render(&m);
                             }
                         }
-                        if let Some(d) = decoder.borrow().as_ref() {
-                            d.push(pkt);
-                        }
                     }
-                    HelperEvent::LogComplete => {
-                        populate_audit_group(
-                            &w.audit_group,
-                            &w.audit_rows,
-                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
-                        );
+                    if let Some(d) = &decoder {
+                        d.push(pkt);
+                    }
+                    continue;
+                }
+                if matches!(ev, HelperEvent::Ended { .. }) {
+                    decoder = None;
+                    decode_failed = false;
+                }
+                w.helper.render(&m);
+                let viewer = &w.helper.viewer;
+                set_shortcuts_enabled(&w.app, &w.menu, !(viewer.has_focus() && m.can_send_input()));
+                let ended_quietly = m.notice.is_none();
+                // What follows can move the focus, which looks at the model.
+                drop(m);
+                match ev {
+                    HelperEvent::PeerConnected => {
+                        w.notify("Connected", "The other person entered your code.");
+                    }
+                    HelperEvent::ControlResponse(true) => {
+                        viewer.grab_focus();
+                    }
+                    HelperEvent::ControlResponse(false) => w.toast("Control Declined"),
+                    HelperEvent::Chat { .. } if !w.helper.split.shows_sidebar() => {
+                        w.helper.split.set_show_sidebar(true);
                     }
                     HelperEvent::Ended { .. } => {
-                        *decoder.borrow_mut() = None;
-                        *decode_failed.borrow_mut() = false;
-                        w.helper_viewer.set_paintable(gtk4::gdk::Paintable::NONE);
-                        w.helper_end_btn.set_sensitive(false);
-                        w.helper_request_ctrl_btn.set_sensitive(false);
-                        populate_audit_group(
-                            &w.audit_group,
-                            &w.audit_rows,
-                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
-                        );
+                        w.window.unfullscreen();
+                        w.app.withdraw_notification(NOTIFICATION_ID);
+                        if ended_quietly {
+                            w.toast("Session Ended");
+                        }
+                        w.history.refresh();
                     }
+                    HelperEvent::LogComplete => w.history.refresh(),
                     _ => {}
                 }
-                w.helper_status_label
-                    .set_text(m.status_banner.as_deref().unwrap_or_default());
-                // Escalation is only offered while view-only and not already pending.
-                w.helper_request_ctrl_btn
-                    .set_sensitive(m.can_request_control());
-                if let Some(n) = &m.control_denied_notice {
-                    w.helper_status_label.set_text(n);
-                }
-                if m.can_send_input() {
-                    w.helper_status_label.set_text(
-                        "Controlling — pointer & keyboard active (click End Session to stop)",
-                    );
-                }
+                finish_closing(&w, &ev);
             }
         }
     });
     gtk4::glib::spawn_future_local({
-        let sm = sharer_model.clone();
-        let w = w.clone();
-        let sharer = sharer.clone();
+        let (sm, w) = (sharer_model.clone(), w.clone());
         async move {
             while let Some(ev) = sev.recv().await {
-                let mut model = sm.borrow_mut();
-                apply_sharer_event(&mut model, &ev);
+                let mut m = sm.borrow_mut();
+                apply_sharer_event(&mut m, &ev);
+                w.sharer.render(&m);
+                let identity = m.identity.clone();
+                let ended_quietly = m.notice().is_none();
+                drop(m);
                 match &ev {
                     SharerEvent::PeerConnected { .. } => {
-                        w.sharer_identity_label
-                            .set_text(model.identity_line.as_deref().unwrap_or_default());
-                        w.sharer_identity_label.set_visible(true);
-                        w.sharer_revoke_btn.set_sensitive(true);
-                        w.sharer_revoke_btn.set_visible(true);
-                        w.sharer_status_label.set_text(
-                            "Connected — verify session ID with your helper before sharing.",
-                        );
-                        let s = sharer.clone();
-                        consent_dialog(
-                            &w.window,
-                            VIEW_CONSENT_TITLE,
-                            VIEW_CONSENT_BODY,
-                            ("deny", "Deny"),
-                            ("allow", "Allow View-Only"),
-                            move |ok| {
-                                s.send(if ok {
-                                    SharerCommand::AllowView
-                                } else {
-                                    SharerCommand::DenyView
-                                })
-                            },
-                        );
+                        w.sharer.code_entry.set_text("");
+                        w.sharer.cancel.set_sensitive(true);
+                        let sharer = sharer.clone();
+                        w.ask(view_question(identity.as_ref(), move |ok| {
+                            sharer.send(if ok {
+                                SharerCommand::AllowView
+                            } else {
+                                SharerCommand::DenyView
+                            });
+                        }));
+                        w.notify("Share Your Screen?", "Your helper is connected.");
+                    }
+                    SharerEvent::CodeRejected(_) | SharerEvent::Cancelled => {
+                        w.sharer.cancel.set_sensitive(true);
                     }
                     SharerEvent::ControlRequested => {
-                        let s = sharer.clone();
-                        consent_dialog(
-                            &w.window,
-                            CONTROL_CONSENT_TITLE,
-                            CONTROL_CONSENT_BODY,
-                            ("deny", "Keep View-Only"),
-                            ("grant", "Allow Control"),
-                            move |ok| {
-                                s.send(if ok {
-                                    SharerCommand::GrantControl
-                                } else {
-                                    SharerCommand::DenyControl
-                                })
-                            },
+                        let sharer = sharer.clone();
+                        w.ask(control_question(move |ok| {
+                            sharer.send(if ok {
+                                SharerCommand::GrantControl
+                            } else {
+                                SharerCommand::DenyControl
+                            });
+                        }));
+                        w.notify(
+                            "Allow Control?",
+                            "Your helper asks to use your mouse and keyboard.",
                         );
                     }
-                    SharerEvent::Chat { .. } => render_chat(&w.sharer_chat_label, &model.chat),
-                    SharerEvent::ViewGranted => w
-                        .sharer_status_label
-                        .set_text("Sharing your screen (view-only)."),
-                    SharerEvent::LogComplete => {
-                        populate_audit_group(
-                            &w.audit_group,
-                            &w.audit_rows,
-                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
-                        );
+                    SharerEvent::Chat { .. } => {
+                        w.notify("New Message", "Your helper sent you a message.");
                     }
                     SharerEvent::Ended { .. } => {
-                        w.sharer_revoke_btn.set_visible(false);
-                        w.sharer_status_label
-                            .set_text("Session ended and portal access revoked.");
-                        populate_audit_group(
-                            &w.audit_group,
-                            &w.audit_rows,
-                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
-                        );
+                        w.withdraw_question();
+                        w.sharer.cancel.set_sensitive(true);
+                        if ended_quietly {
+                            w.toast("Session Ended");
+                        }
+                        w.history.refresh();
                     }
+                    SharerEvent::LogComplete => w.history.refresh(),
                     _ => {}
                 }
-                let notice = model
-                    .revoke_error_loud
-                    .as_ref()
-                    .or(model.failure_notice.as_ref())
-                    .or(model.code_error.as_ref());
-                if let Some(n) = notice {
-                    w.sharer_status_label.set_text(n);
-                }
-                w.sharer_status_label.set_visible(true);
+                finish_closing(&w, &ev);
             }
         }
     });
 
     // Code expiry countdown.
     gtk4::glib::timeout_add_seconds_local(1, {
-        let hm = helper_model.clone();
-        let w = w.clone();
+        let (hm, w) = (helper_model.clone(), w.clone());
         move || {
             let mut m = hm.borrow_mut();
-            if m.state == SessionState::WaitingForSharer && !m.expired && m.session_id.is_some() {
+            if m.page() == HelperPage::Code && !m.expired {
                 m.tick_ms(1000);
-                w.helper_countdown_label
-                    .set_text(&format!("Expires in {}", format_countdown(m.remaining_ms)));
-                if m.expired {
-                    w.helper_status_label
-                        .set_text(m.status_banner.as_deref().unwrap_or_default());
-                }
+                w.helper.show_remaining(&m);
             }
             gtk4::glib::ControlFlow::Continue
         }
     });
 }
 
-fn render_chat(
-    label: &gtk4::Label,
-    chat: &std::collections::VecDeque<crate::controller::UiChatMessage>,
+/// Closing the window ends a running session properly, after asking.
+fn wire_close(
+    w: &Rc<AppWidgets>,
+    helper_model: &Rc<RefCell<HelperUiModel>>,
+    sharer_model: &Rc<RefCell<SharerUiModel>>,
+    helper: &Rc<HelperBridge>,
+    sharer: &Rc<SharerBridge>,
 ) {
-    let text: Vec<String> = chat
-        .iter()
-        .map(|m| format!("{}: {}", m.sender_label, m.text))
-        .collect();
-    label.set_text(&text.join("\n"));
-    label.set_visible(!text.is_empty());
+    w.window.connect_close_request({
+        let (hm, sm) = (helper_model.clone(), sharer_model.clone());
+        let (helper, sharer) = (helper.clone(), sharer.clone());
+        let w = w.clone();
+        move |window| {
+            let running = matches!(
+                hm.borrow().page(),
+                HelperPage::Connected | HelperPage::Viewer
+            ) || matches!(
+                sm.borrow().page(),
+                SharerPage::Connected | SharerPage::Sharing
+            );
+            if !running {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            if w.closing.get() {
+                return gtk4::glib::Propagation::Stop;
+            }
+            let dialog = adw::AlertDialog::new(
+                Some("End Session?"),
+                Some("Closing the window ends the session with the other person."),
+            );
+            dialog.add_responses(&[("cancel", "_Cancel"), ("end", "_End Session")]);
+            dialog.set_response_appearance("end", adw::ResponseAppearance::Destructive);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            dialog.connect_response(Some("end"), {
+                let (helper, sharer, w) = (helper.clone(), sharer.clone(), w.clone());
+                move |_, _| {
+                    w.closing.set(true);
+                    helper.send(HelperCommand::End);
+                    sharer.send(SharerCommand::Revoke);
+                }
+            });
+            dialog.present(Some(window));
+            gtk4::glib::Propagation::Stop
+        }
+    });
 }
 
-fn build_chat_row() -> (gtk4::Box, gtk4::Entry) {
-    let row = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(6)
-        .build();
-    let entry = gtk4::Entry::builder()
-        .hexpand(true)
-        .placeholder_text("Type an encrypted chat message…")
-        .max_length(tuna_remote_protocol::MAX_CHAT_TEXT_BYTES as i32)
-        .build();
-    row.append(&entry);
-    (row, entry)
+/// Events after which a closed window may go.
+trait SessionOver {
+    fn ended(&self) -> bool;
+    fn log_complete(&self) -> bool;
 }
 
-fn build_sharer_page(
-    caps_group: &adw::PreferencesGroup,
-    chat_row: &gtk4::Box,
-) -> (
-    gtk4::Widget,
-    adw::EntryRow,
-    gtk4::Label,
-    gtk4::Label,
-    gtk4::Button,
-    gtk4::Button,
-    gtk4::Label,
-) {
-    let scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vexpand(true)
-        .build();
-    let clamp = adw::Clamp::builder().maximum_size(560).build();
-    let vbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(18)
-        .margin_bottom(24)
-        .margin_start(18)
-        .margin_end(18)
-        .build();
-
-    let intro = adw::StatusPage::builder()
-        .icon_name("preferences-desktop-remote-desktop-symbolic")
-        .title("Share Your Screen")
-        .description("Enter the 8-character code your helper gives you. Nothing is shared until you approve in the system dialog.")
-        .css_classes(["compact"])
-        .vexpand(false)
-        .build();
-    vbox.append(&intro);
-
-    let code_group = adw::PreferencesGroup::builder()
-        .title("Pairing Code")
-        .build();
-    let code_entry = adw::EntryRow::builder()
-        .title("Code (e.g. 7K3Q-9F2M)")
-        .build();
-    code_group.add(&code_entry);
-    vbox.append(&code_group);
-
-    let status_label = gtk4::Label::builder()
-        .wrap(true)
-        .halign(gtk4::Align::Start)
-        .css_classes(["heading"])
-        .visible(false)
-        .build();
-    vbox.append(&status_label);
-
-    let identity_label = gtk4::Label::builder()
-        .wrap(true)
-        .selectable(true)
-        .halign(gtk4::Align::Start)
-        .css_classes(["monospace", "caption"])
-        .visible(false)
-        .build();
-    vbox.append(&identity_label);
-
-    let chat_label = gtk4::Label::builder()
-        .wrap(true)
-        .halign(gtk4::Align::Start)
-        .css_classes(["caption"])
-        .visible(false)
-        .build();
-    vbox.append(&chat_label);
-
-    let btn_row = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(12)
-        .halign(gtk4::Align::Center)
-        .build();
-
-    let connect_btn = gtk4::Button::builder()
-        .label("Connect")
-        .css_classes(["suggested-action", "pill"])
-        .build();
-
-    let revoke_btn = gtk4::Button::builder()
-        .label("End & Revoke Session")
-        .css_classes(["destructive-action", "pill"])
-        .visible(false)
-        .build();
-
-    btn_row.append(&connect_btn);
-    btn_row.append(&revoke_btn);
-    vbox.append(&btn_row);
-
-    let limits_label = gtk4::Label::builder()
-        .label(V1_LIMITS_NOTICE)
-        .wrap(true)
-        .css_classes(["dim-label", "caption"])
-        .build();
-    vbox.append(&limits_label);
-    vbox.append(caps_group);
-
-    vbox.append(chat_row);
-
-    clamp.set_child(Some(&vbox));
-    scroll.set_child(Some(&clamp));
-    (
-        scroll.upcast(),
-        code_entry,
-        status_label,
-        identity_label,
-        connect_btn,
-        revoke_btn,
-        chat_label,
-    )
+impl SessionOver for HelperEvent {
+    fn ended(&self) -> bool {
+        matches!(self, Self::Ended { .. })
+    }
+    fn log_complete(&self) -> bool {
+        matches!(self, Self::LogComplete)
+    }
 }
 
-fn build_helper_page(
-    chat_row: &gtk4::Box,
-) -> (
-    gtk4::Widget,
-    gtk4::Button,
-    gtk4::Label,
-    gtk4::Label,
-    gtk4::Label,
-    gtk4::Label,
-    gtk4::Picture,
-    gtk4::Button,
-    gtk4::Button,
-    gtk4::Label,
-) {
-    let scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vexpand(true)
-        .build();
-    let clamp = adw::Clamp::builder().maximum_size(680).build();
-    let vbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(18)
-        .margin_bottom(24)
-        .margin_start(18)
-        .margin_end(18)
-        .build();
-
-    let code_label = gtk4::Label::builder()
-        .label("---- ----")
-        .selectable(true)
-        .css_classes(["title-1", "monospace"])
-        .build();
-    let countdown_label = gtk4::Label::builder()
-        .label("Expires in 10:00")
-        .css_classes(["dim-label"])
-        .build();
-    let sid_label = gtk4::Label::builder()
-        .selectable(true)
-        .css_classes(["caption", "monospace"])
-        .build();
-    let status_label = gtk4::Label::builder()
-        .wrap(true)
-        .label("Click New Support Session to generate an 8-character pairing code.")
-        .css_classes(["heading"])
-        .build();
-
-    let new_btn = gtk4::Button::builder()
-        .label("New Support Session")
-        .css_classes(["suggested-action", "pill"])
-        .halign(gtk4::Align::Center)
-        .build();
-
-    let viewer = gtk4::Picture::builder()
-        .can_shrink(true)
-        .width_request(560)
-        .height_request(315)
-        .halign(gtk4::Align::Center)
-        .overflow(gtk4::Overflow::Hidden)
-        .tooltip_text("Remote screen viewer")
-        .css_classes(["card"])
-        .build();
-
-    let chat_label = gtk4::Label::builder()
-        .wrap(true)
-        .halign(gtk4::Align::Start)
-        .css_classes(["caption"])
-        .visible(false)
-        .build();
-
-    let action_row = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(12)
-        .halign(gtk4::Align::Center)
-        .build();
-
-    let request_ctrl_btn = gtk4::Button::builder()
-        .label("Request Mouse & Keyboard Control")
-        .sensitive(false)
-        .build();
-
-    let end_btn = gtk4::Button::builder()
-        .label("End Session")
-        .css_classes(["destructive-action"])
-        .sensitive(false)
-        .build();
-
-    action_row.append(&request_ctrl_btn);
-    action_row.append(&end_btn);
-
-    vbox.append(&new_btn);
-    vbox.append(&code_label);
-    vbox.append(&countdown_label);
-    vbox.append(&sid_label);
-    vbox.append(&status_label);
-    vbox.append(&viewer);
-    vbox.append(&chat_label);
-    vbox.append(&action_row);
-    vbox.append(chat_row);
-
-    clamp.set_child(Some(&vbox));
-    scroll.set_child(Some(&clamp));
-    (
-        scroll.upcast(),
-        new_btn,
-        code_label,
-        countdown_label,
-        sid_label,
-        status_label,
-        viewer,
-        request_ctrl_btn,
-        end_btn,
-        chat_label,
-    )
+impl SessionOver for SharerEvent {
+    fn ended(&self) -> bool {
+        matches!(self, Self::Ended { .. })
+    }
+    fn log_complete(&self) -> bool {
+        matches!(self, Self::LogComplete)
+    }
 }
 
-fn build_audit_page() -> (
-    gtk4::Widget,
-    adw::PreferencesGroup,
-    Rc<RefCell<Vec<AuditRowEntry>>>,
-) {
-    let scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vexpand(true)
-        .build();
-    let clamp = adw::Clamp::builder().maximum_size(640).build();
-    let vbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(24)
-        .margin_bottom(24)
-        .margin_start(18)
-        .margin_end(18)
-        .build();
-
-    let retention = gtk4::Label::builder()
-        .label(format!(
-            "Local audit logs auto-prune after {DEFAULT_RETENTION_DAYS} days. Deleting a local copy never touches the peer's copy."
-        ))
-        .wrap(true)
-        .css_classes(["dim-label"])
-        .build();
-    vbox.append(&retention);
-
-    let list_group = adw::PreferencesGroup::builder()
-        .title("Recorded Sessions")
-        .build();
-    let tracked = Rc::new(RefCell::new(Vec::new()));
-    populate_audit_group(&list_group, &tracked, &[]);
-
-    vbox.append(&list_group);
-    clamp.set_child(Some(&vbox));
-    scroll.set_child(Some(&clamp));
-    (scroll.upcast(), list_group, tracked)
-}
-
-fn add_audit_store_rows(
-    list_group: &adw::PreferencesGroup,
-    tracked: &Rc<RefCell<Vec<AuditRowEntry>>>,
-    store: &Arc<LocalAuditStore>,
-    role_prefix: &str,
-) {
-    let Ok(sessions) = store.list_sessions() else {
+/// Go once both sides have the whole log, which takes the other side two seconds at most.
+fn finish_closing(w: &Rc<AppWidgets>, ev: &impl SessionOver) {
+    if !w.closing.get() {
         return;
-    };
-    let prefix = if role_prefix.is_empty() {
-        String::new()
-    } else {
-        format!("{role_prefix} • ")
-    };
-    for s in sessions {
-        let row = adw::ActionRow::builder()
-            .title(&s.session_id)
-            .subtitle(format!(
-                "{prefix}{} signed events • {}",
-                s.event_count,
-                if s.verified {
-                    "Verified Ed25519 + BLAKE3 chain"
-                } else {
-                    "Tamper check failed"
-                }
-            ))
-            .build();
-        let del_btn = gtk4::Button::builder()
-            .label("Delete Local Copy")
-            .valign(gtk4::Align::Center)
-            .css_classes(["flat", "destructive-action"])
-            .build();
-        let store_c = store.clone();
-        let sid = s.session_id.clone();
-        let group_c = list_group.clone();
-        let row_c = row.clone();
-        let tracked_c = tracked.clone();
-        del_btn.connect_clicked(move |btn| match delete_local_copy(&store_c, &sid) {
-            Ok(_) => {
-                group_c.remove(&row_c);
-                tracked_c.borrow_mut().retain(|e| e.row != row_c);
-                if tracked_c.borrow().is_empty() {
-                    group_c.set_description(Some("No recorded sessions on this device."));
-                }
-            }
-            Err(e) => {
-                btn.set_sensitive(false);
-                row_c.set_subtitle(&format!("Could not delete local copy: {e}"));
-            }
-        });
-        row.add_suffix(&del_btn);
-        list_group.add(&row);
-        tracked.borrow_mut().push(AuditRowEntry {
-            row,
-            delete_btn: del_btn,
-        });
     }
-}
-
-fn populate_audit_group(
-    list_group: &adw::PreferencesGroup,
-    tracked: &Rc<RefCell<Vec<AuditRowEntry>>>,
-    extra_stores: &[(&str, Arc<LocalAuditStore>)],
-) {
-    for entry in tracked.borrow_mut().drain(..) {
-        list_group.remove(&entry.row);
-    }
-    if extra_stores.is_empty() {
-        if let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        {
-            let db_path = data_dir.join("tuna-remote/audit.sqlite3");
-            if db_path.exists() {
-                if let Ok(store) = LocalAuditStore::open_path(&db_path) {
-                    add_audit_store_rows(list_group, tracked, &Arc::new(store), "");
-                }
-            }
-        }
-    } else {
-        for (role, store) in extra_stores {
-            add_audit_store_rows(list_group, tracked, store, role);
-        }
-    }
-    if tracked.borrow().is_empty() {
-        list_group.set_description(Some("No recorded sessions on this device."));
-    } else {
-        list_group.set_description(None);
+    if ev.log_complete() {
+        w.window.destroy();
+    } else if ev.ended() {
+        let window = w.window.clone();
+        gtk4::glib::timeout_add_local_once(Duration::from_secs(3), move || window.destroy());
     }
 }
 
@@ -1445,9 +1229,8 @@ fn capture_window_png(window: &adw::ApplicationWindow, path: &Path) {
 
 /// Automated GUI + real two-daemon walkthrough invoked by `--smoke-dir <DIR>`.
 fn run_smoke_walkthrough(
-    app: &adw::Application,
     rt: &tokio::runtime::Handle,
-    w: &AppWidgets,
+    w: &Rc<AppWidgets>,
     helper_model: &Rc<RefCell<HelperUiModel>>,
     sharer_model: &Rc<RefCell<SharerUiModel>>,
     out_dir: &Path,
@@ -1456,7 +1239,7 @@ fn run_smoke_walkthrough(
 
     // 1. Sharer initial screen
     w.stack.set_visible_child_name("sharer");
-    pump_gtk_events(120);
+    pump_gtk_events(500);
     capture_window_png(&w.window, &out_dir.join("01-sharer-home.png"));
 
     // Spin up real two-daemon pairing + iroh QUIC + p2panda-auth + HPKE + SQLite audit session
@@ -1491,17 +1274,13 @@ fn run_smoke_walkthrough(
     w.stack.set_visible_child_name("helper");
     {
         let mut hm = helper_model.borrow_mut();
-        hm.on_code_issued(helper_sess.session_id.clone(), &code);
-        w.helper_code_label.set_text(&code.formatted());
-        w.helper_countdown_label
-            .set_text(&format!("Expires in {}", format_countdown(hm.remaining_ms)));
-        w.helper_sid_label
-            .set_text(&format!("Session ID: {}", helper_sess.session_id));
-        w.helper_status_label
-            .set_text("Waiting for sharer to enter code…");
-        w.helper_end_btn.set_sensitive(true);
+        hm.on_code_issued(
+            PeerIdentity::new(&helper_sess.session_id, &helper_ep.endpoint_id()),
+            &code,
+        );
+        w.helper.render(&hm);
     }
-    pump_gtk_events(120);
+    pump_gtk_events(500);
     capture_window_png(&w.window, &out_dir.join("02-helper-code.png"));
 
     // Sharer resolves PSI discovery and completes iroh mutual session-key handshake
@@ -1575,31 +1354,16 @@ fn run_smoke_walkthrough(
 
     // 3. Sharer tab: identity line + View Consent AlertDialog
     w.stack.set_visible_child_name("sharer");
-    w.sharer_code_entry.set_text(&code.formatted());
-    {
+    let identity = {
         let mut sm = sharer_model.borrow_mut();
-        sm.on_peer_connected(
-            &sharer_sess.session_id,
-            &helper_proof.sender_endpoint,
-            Some(&helper_sess.session_id),
-        );
-        w.sharer_identity_label
-            .set_text(sm.identity_line.as_deref().unwrap_or_default());
-        w.sharer_identity_label.set_visible(true);
-        w.sharer_status_label
-            .set_text("Connected — verify session ID with your helper before sharing.");
-        w.sharer_status_label.set_visible(true);
-        w.sharer_revoke_btn.set_visible(true);
-    }
-    let view_dialog = adw::AlertDialog::new(Some(VIEW_CONSENT_TITLE), Some(VIEW_CONSENT_BODY));
-    view_dialog.add_response("deny", "Deny");
-    view_dialog.add_response("allow", "Allow View-Only");
-    view_dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
-    view_dialog.set_default_response(Some("allow"));
-    view_dialog.present(Some(&w.window));
-    pump_gtk_events(160);
+        sm.on_peer_connected(&sharer_sess.session_id, &helper_proof.sender_endpoint);
+        w.sharer.render(&sm);
+        sm.identity.clone()
+    };
+    w.ask(view_question(identity.as_ref(), |_| ()));
+    pump_gtk_events(500);
     capture_window_png(&w.window, &out_dir.join("03-sharer-identity-consent.png"));
-    view_dialog.force_close();
+    w.withdraw_question();
 
     // Grant view consent + transmit video frame packet over QUIC
     rt.block_on(sharer_sess.grant_view_consent(None)).unwrap();
@@ -1656,35 +1420,34 @@ fn run_smoke_walkthrough(
         &gtk4::glib::Bytes::from_owned(view_rgba),
         640 * 4,
     );
-    w.helper_viewer.set_paintable(Some(&tex_view));
+    w.helper.viewer.set_paintable(Some(&tex_view));
     {
         let mut hm = helper_model.borrow_mut();
         hm.state = SessionState::Viewing;
-        hm.push_untrusted_chat("Helper (HPKE)", &decrypted, now_unix_ms());
-        w.helper_status_label
-            .set_text("Connected — View-Only (remote mouse & keyboard locked)");
-        w.helper_request_ctrl_btn.set_sensitive(true);
-        w.helper_chat_label
-            .set_text(&format!("Encrypted Chat: {decrypted}"));
-        w.helper_chat_label.set_visible(true);
+        hm.push_untrusted_chat("You", &decrypted, now_unix_ms());
+        w.helper.render(&hm);
+        w.helper.split.set_show_sidebar(true);
     }
-    pump_gtk_events(160);
+    pump_gtk_events(500);
     capture_window_png(&w.window, &out_dir.join("04-helper-viewing.png"));
+    let (min_width, ..) = w.toasts.measure(gtk4::Orientation::Horizontal, -1);
+    assert!(
+        min_width <= 360,
+        "needs {min_width} px, more than a phone has"
+    );
 
     // 5. Sharer tab: second distinct Control Escalation prompt
     w.stack.set_visible_child_name("sharer");
-    w.sharer_chat_label
-        .set_text(&format!("Encrypted Chat (Helper): {decrypted}"));
-    w.sharer_chat_label.set_visible(true);
-    let ctrl_dialog =
-        adw::AlertDialog::new(Some(CONTROL_CONSENT_TITLE), Some(CONTROL_CONSENT_BODY));
-    ctrl_dialog.add_response("deny", "Keep View-Only");
-    ctrl_dialog.add_response("grant", "Allow Control");
-    ctrl_dialog.set_response_appearance("grant", adw::ResponseAppearance::Destructive);
-    ctrl_dialog.present(Some(&w.window));
-    pump_gtk_events(160);
+    {
+        let mut sm = sharer_model.borrow_mut();
+        sm.state = SessionState::Viewing;
+        sm.push_untrusted_chat("Helper", &decrypted, now_unix_ms());
+        w.sharer.render(&sm);
+    }
+    w.ask(control_question(|_| ()));
+    pump_gtk_events(500);
     capture_window_png(&w.window, &out_dir.join("05-sharer-control-prompt.png"));
-    ctrl_dialog.force_close();
+    w.withdraw_question();
 
     // Escalate control + inject test pointer event through 3-point consent triad
     rt.block_on(sharer_sess.grant_control_consent()).unwrap();
@@ -1706,15 +1469,14 @@ fn run_smoke_walkthrough(
         &gtk4::glib::Bytes::from_owned(ctrl_rgba),
         640 * 4,
     );
-    w.helper_viewer.set_paintable(Some(&tex_ctrl));
+    w.helper.viewer.set_paintable(Some(&tex_ctrl));
     {
         let mut hm = helper_model.borrow_mut();
         hm.on_control_response(true);
-        w.helper_status_label
-            .set_text("Controlling — pointer & keyboard active (click End Session to stop)");
-        w.helper_request_ctrl_btn.set_sensitive(false);
+        w.helper.render(&hm);
+        w.helper.split.set_show_sidebar(false);
     }
-    pump_gtk_events(160);
+    pump_gtk_events(500);
     capture_window_png(&w.window, &out_dir.join("06-helper-controlling.png"));
 
     // Revoke & sync audit logs
@@ -1736,18 +1498,31 @@ fn run_smoke_walkthrough(
     ));
 
     // 7. Audit log tab showing verified signed session entry
-    populate_audit_group(&w.audit_group, &w.audit_rows, &[("", sharer_store.clone())]);
-    w.stack.set_visible_child_name("audit");
-    pump_gtk_events(160);
+    w.history
+        .set_stores(vec![("You got help", sharer_store.clone())]);
+    w.stack.set_visible_child_name("history");
+    pump_gtk_events(500);
     capture_window_png(&w.window, &out_dir.join("07-audit-log.png"));
 
-    // Exercise the live "Delete Local Copy" button after screenshot capture and
-    // verify it removes only the local store entry without touching the peer's.
-    assert_eq!(w.audit_rows.borrow().len(), 1);
-    let del_btn = w.audit_rows.borrow()[0].delete_btn.clone();
-    del_btn.emit_clicked();
-    pump_gtk_events(50);
-    assert!(w.audit_rows.borrow().is_empty());
+    // Delete the log through the button and its question, and verify that this removes
+    // only the local copy.
+    assert_eq!(w.history.rows.borrow().len(), 1);
+    let delete = w.history.rows.borrow()[0].1.clone();
+    delete.emit_clicked();
+    pump_gtk_events(300);
+    let question = w
+        .window
+        .visible_dialog()
+        .and_downcast::<adw::AlertDialog>()
+        .expect("asks before deleting");
+    question.emit_by_name_with_details::<()>(
+        "response",
+        gtk4::glib::Quark::from_str("delete"),
+        &[&"delete"],
+    );
+    question.force_close();
+    pump_gtk_events(300);
+    assert!(w.history.rows.borrow().is_empty());
     assert!(sharer_store.list_sessions().unwrap().is_empty());
     assert!(!helper_store
         .load_verified(&helper_sess.session_id)
@@ -1758,7 +1533,7 @@ fn run_smoke_walkthrough(
         sharer_ep.close_and_zeroize_async().await;
         helper_ep.close_and_zeroize_async().await;
     });
-    app.quit();
+    w.app.quit();
 }
 
 #[cfg(test)]

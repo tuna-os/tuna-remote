@@ -162,6 +162,10 @@ async fn the_sharer_refuses_a_helper_with_another_identity_than_the_invitation()
         assert!(
             matches!(next(&mut sev).await, SharerEvent::Failed(m) if m.contains("not the one that issued"))
         );
+        assert!(matches!(
+            next(&mut sev).await,
+            SharerEvent::Ended { result: Ok(()) }
+        ));
     }
     sharer.send(SharerCommand::Connect(CODE.into()));
     assert!(matches!(next(&mut sev).await, SharerEvent::CodeRejected(_)));

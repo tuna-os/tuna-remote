@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Session record schema, pairing derivation, control-channel messages, audit events, and p2panda boundary for Tuna Remote"
+description = "Session record schema, pairing derivation, control-channel messages, audit events, and p2panda boundary for Remote"
 
 [features]
 default = ["p2panda"]

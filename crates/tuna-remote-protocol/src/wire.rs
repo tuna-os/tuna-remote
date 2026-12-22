@@ -12,7 +12,7 @@ pub const MAX_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Hard upper bound for a UTF-8 chat message in bytes.
 pub const MAX_CHAT_TEXT_BYTES: usize = 4096;
 
-/// ALPN identifier for Tuna Remote's iroh QUIC transport.
+/// ALPN identifier for Remote's iroh QUIC transport.
 pub const TUNA_REMOTE_ALPN: &[u8] = b"tuna-remote/v1";
 
 /// Default public iroh relays used in v1 (Q7: `>= 2` public relays for no single SPOF).
@@ -24,11 +24,10 @@ pub const DEFAULT_PUBLIC_RELAYS: &[&str] = &[
 ];
 
 /// Plain-language consent notice shown on both helper and sharer surfaces (`docs/security-model.md` §3).
-pub const RELAY_CONSENT_NOTICE: &str =
-    "Tuna Remote tries to connect your computers directly first. \
+pub const RELAY_CONSENT_NOTICE: &str = "Remote tries to connect your computers directly first. \
 If your home router blocks a direct connection, encrypted traffic passes through a public relay \
 server run by n0 (iroh). Nothing is sent until you start helping or sharing. From then until the \
-session ends, Tuna Remote stays in contact with a relay, so that the other computer can find \
+session ends, Remote stays in contact with a relay, so that the other computer can find \
 yours. The relay can see your internet address, that these temporary IDs \
 connected, when, and how much data moved—it can never see your screen, mouse, keyboard, chat \
 messages, or pairing code.";

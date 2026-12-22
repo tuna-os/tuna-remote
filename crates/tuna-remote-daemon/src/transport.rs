@@ -402,7 +402,7 @@ const _: () = assert!(VIDEO_RECEIVE_BUDGET_KIB as usize * 1024 > MAX_VIDEO_FRAME
 /// Authenticated QUIC channel carrying bounded CBOR control messages and H.264 media streams.
 ///
 /// Sending never waits for the peer: a peer that stops reading must not be able to hold up
-/// the session loop, which also handles "End & Revoke Session".
+/// the session loop, which also handles "End Session".
 pub struct AuthenticatedChannel {
     conn: Connection,
     control_send: mpsc::Sender<Vec<u8>>,

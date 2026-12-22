@@ -1,4 +1,4 @@
-//! Tuna Remote in-sandbox daemon: confidential discovery, iroh transport,
+//! Remote in-sandbox daemon: confidential discovery, iroh transport,
 //! Wayland portal sessions, PipeWire/GStreamer media, libei input, 3-point
 //! consent/revocation, and local SQLite audit log + encrypted chat.
 

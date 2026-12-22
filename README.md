@@ -1,4 +1,4 @@
-# Tuna Remote
+# Remote
 
 Remote desktop and remote support for TunaOS: the Quick Assist shape,
 built on open protocols, owned by the user.
@@ -10,15 +10,15 @@ built on open protocols, owned by the user.
 
 This is the design. [Status](#status) says which parts work.
 
-Tuna Remote lets one person help another person with their computer, over
+Remote lets one person help another person with their computer, over
 the internet, with consent at every step. It is the Windows Quick Assist
 flow, rebuilt for Linux and GNOME:
 
-1. The person helping (the helper) opens Tuna Remote and gets a short code.
+1. The person helping (the helper) opens Remote and gets a short code.
 2. They read the code to the person being helped (the sharer), over the
    phone or in person.
-3. The sharer types the code into Tuna Remote and sees a consent dialog:
-   "Let this person see your screen?" They can say no, and nothing happens.
+3. The sharer types the code into Remote and sees a consent dialog:
+   "Share Your Screen?" They can say no, and nothing happens.
 4. The helper sees the sharer's screen, read-only. They can talk in a
    built-in chat.
 5. If the helper needs to click or type, they ask. The sharer approves,
@@ -60,15 +60,15 @@ simulated portal and a generated desktop picture. It saves the screenshots and
 a recording to the [`screenshots` branch](https://github.com/tuna-os/tuna-remote/tree/screenshots#readme)
 via [`.github/workflows/screenshots.yml`](.github/workflows/screenshots.yml):
 
-![Tuna Remote demo walkthrough](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.gif)
+![Remote demo walkthrough](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.gif)
 
 [Download full MP4 recording](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.mp4)
 
-| Sharer: Code & Identity Verification | Helper: View-Only & Encrypted Chat |
+| Sharer: Consent to Share | Helper: View Only, With Chat |
 |---|---|
 | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/03-sharer-identity-consent.png" width="380" alt="Sharer identity verification and view consent"> | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/04-helper-viewing.png" width="380" alt="Helper view-only screen and encrypted chat"> |
-| **Sharer: Control Escalation Prompt** | **Verified Audit Log** |
-| <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/05-sharer-control-prompt.png" width="380" alt="Sharer control escalation prompt"> | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/07-audit-log.png" width="380" alt="Verified audit log"> |
+| **Sharer: Request for Control** | **History** |
+| <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/05-sharer-control-prompt.png" width="380" alt="Sharer control escalation prompt"> | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/07-audit-log.png" width="380" alt="History of sessions"> |
 
 ## How it is designed to work
 
@@ -82,7 +82,7 @@ via [`.github/workflows/screenshots.yml`](.github/workflows/screenshots.yml):
   relays forward ciphertext only.
 - **Screen and input:** the sanctioned Wayland path — xdg-desktop-portal
   `RemoteDesktop` and `ScreenCast`, PipeWire capture, libei input — the
-  same stack gnome-remote-desktop uses. Tuna Remote does not replace
+  same stack gnome-remote-desktop uses. Remote does not replace
   GNOME's remote desktop; it adds the pairing, rendezvous, helper UI,
   and audit trail GNOME does not have.
 
@@ -118,7 +118,7 @@ packaging/
   flatpak/                # Flathub manifest, desktop entry, AppStream
 ```
 
-Tuna Remote is planned as a **Flatpak on Flathub** (not submitted yet), focused on the GNOME /
+Remote is planned as a **Flatpak on Flathub** (not submitted yet), focused on the GNOME /
 libadwaita experience with deeper optional integration for `tuna-desktop`
 (portal capability detection, GNOME session inhibit, desktop notifications)
 while remaining usable on standard Wayland desktops with

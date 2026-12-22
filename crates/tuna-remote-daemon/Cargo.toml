@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Tuna Remote in-sandbox daemon: portal sessions, PipeWire/GStreamer capture, libei input, iroh endpoint, 3-point consent/revocation"
+description = "Remote in-sandbox daemon: portal sessions, PipeWire/GStreamer capture, libei input, iroh endpoint, 3-point consent/revocation"
 
 [features]
 default = []
