@@ -8,6 +8,7 @@ pub mod audit;
 pub mod discovery;
 pub mod eis_input;
 pub mod media;
+pub mod pacing;
 pub mod portal;
 pub mod session;
 pub mod transport;

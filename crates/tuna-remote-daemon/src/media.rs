@@ -80,13 +80,31 @@ pub mod gst_pipeline {
     use gstreamer_app::{AppSink, AppSrc};
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use tuna_remote_protocol::{VideoFramePacket, MAX_VIDEO_FRAME_BYTES};
+
+    use crate::pacing::FramePacer;
 
     use super::{
         select_h264_decoder, select_h264_encoder_description, validate_untrusted_video_packet,
         DecodedFrame, MediaError,
     };
+
+    /// Holds the newest picture while the capture waits for the connection.
+    pub(super) const PACED_QUEUE: &str =
+        "queue name=pace leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0";
+
+    /// Let a picture leave the queue only when the connection has room for it.
+    fn pace(pipeline: &gst::Pipeline, pacer: Arc<FramePacer>) {
+        let pad = pipeline.by_name("pace").and_then(|q| q.static_pad("src"));
+        if let Some(pad) = pad {
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                pacer.wait_for_room();
+                gst::PadProbeReturn::Ok
+            });
+        }
+    }
 
     fn installed(element: &str) -> bool {
         gst::ElementFactory::find(element).is_some()
@@ -105,7 +123,7 @@ pub mod gst_pipeline {
         let enc = select_h264_encoder_description(installed)
             .ok_or_else(|| MediaError::Pipeline("no H.264 encoder is installed".into()))?;
         let desc = format!(
-            "pipewiresrc fd={} path={} do-timestamp=true ! video/x-raw,max-framerate=60/1 ! {} ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false max-buffers=2 drop=true",
+            "pipewiresrc fd={} path={} do-timestamp=true ! video/x-raw,max-framerate=60/1 ! {PACED_QUEUE} ! {} ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false max-buffers=2 drop=true",
             pipewire_fd.as_raw_fd(),
             node_id,
             enc
@@ -211,6 +229,7 @@ pub mod gst_pipeline {
     /// tear down immediately when a session ends or is revoked.
     pub struct VideoCapturePipeline {
         pipeline: gst::Pipeline,
+        pacer: Arc<FramePacer>,
     }
 
     impl VideoCapturePipeline {
@@ -218,7 +237,9 @@ pub mod gst_pipeline {
         pub fn start_from_pipeline(
             pipeline: gst::Pipeline,
             sink: &AppSink,
+            pacer: Arc<FramePacer>,
         ) -> Result<(Self, UnboundedReceiver<VideoFramePacket>), MediaError> {
+            pace(&pipeline, pacer.clone());
             let (tx, rx) = unbounded_channel();
             let seq = AtomicU64::new(0);
             sink.set_callbacks(
@@ -239,21 +260,24 @@ pub mod gst_pipeline {
                 let _ = pipeline.set_state(gst::State::Null);
                 return Err(MediaError::Pipeline(e.to_string()));
             }
-            Ok((Self { pipeline }, rx))
+            Ok((Self { pipeline, pacer }, rx))
         }
 
         /// Capture H.264 access units from a portal-supplied PipeWire FD.
         pub fn start_pipewire(
             pipewire_fd: &std::os::fd::OwnedFd,
             node_id: u32,
+            pacer: Arc<FramePacer>,
         ) -> Result<(Self, UnboundedReceiver<VideoFramePacket>), MediaError> {
             let (pipeline, sink) = build_pipewire_capture_pipeline(pipewire_fd, node_id)?;
-            Self::start_from_pipeline(pipeline, &sink)
+            Self::start_from_pipeline(pipeline, &sink, pacer)
         }
     }
 
     impl Drop for VideoCapturePipeline {
         fn drop(&mut self) {
+            // The pipeline stops only when none of its threads waits.
+            self.pacer.stop();
             let _ = self.pipeline.set_state(gst::State::Null);
         }
     }
@@ -423,9 +447,12 @@ mod tests {
             .build();
         src.set_caps(Some(&caps));
 
-        let (capture, mut rx) =
-            gst_pipeline::VideoCapturePipeline::start_from_pipeline(pipeline.clone(), &sink)
-                .unwrap();
+        let (capture, mut rx) = gst_pipeline::VideoCapturePipeline::start_from_pipeline(
+            pipeline.clone(),
+            &sink,
+            Default::default(),
+        )
+        .unwrap();
 
         let mut key_buf = gstreamer::Buffer::from_slice(vec![0, 0, 0, 1, 0x65, 0x88]);
         key_buf
@@ -464,6 +491,65 @@ mod tests {
         drop(capture);
         let (_, cur, _) = pipeline.state(gstreamer::ClockTime::from_mseconds(500));
         assert_eq!(cur, gstreamer::State::Null);
+    }
+
+    #[cfg(feature = "media-gst")]
+    #[tokio::test]
+    async fn a_waiting_capture_skips_to_the_newest_picture_and_can_be_stopped() {
+        use gst_pipeline::{init_gstreamer, VideoCapturePipeline, PACED_QUEUE};
+        use gstreamer::prelude::*;
+        use std::{sync::Arc, time::Duration};
+        init_gstreamer().unwrap();
+        for e in ["appsrc", "appsink", "queue"] {
+            if gstreamer::ElementFactory::find(e).is_none() {
+                eprintln!("skipping: GStreamer element {e} unavailable");
+                return;
+            }
+        }
+        let pipeline = gstreamer::parse::launch(&format!(
+            "appsrc name=src is-live=true format=time ! video/x-h264,width=64,height=64 \
+             ! {PACED_QUEUE} ! appsink name=sink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+        let get = |name| pipeline.by_name(name).unwrap();
+        let sink = get("sink").downcast::<gstreamer_app::AppSink>().unwrap();
+        let src = get("src").downcast::<gstreamer_app::AppSrc>().unwrap();
+        let pacer = Arc::<crate::pacing::FramePacer>::default();
+        let (capture, mut rx) =
+            VideoCapturePipeline::start_from_pipeline(pipeline.clone(), &sink, pacer.clone())
+                .unwrap();
+        let push = |n: u8| {
+            src.push_buffer(gstreamer::Buffer::from_slice([n])).unwrap();
+        };
+        let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+        let late = pacer.frame_sent();
+        pause().await;
+        for n in 1..=9 {
+            push(n);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rx.try_recv().is_err(), "the connection has no room");
+        drop(late);
+        pause().await;
+        let mut got = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            got.push(pkt.h264_au[0]);
+        }
+        // The picture that was already waiting, then the newest.
+        assert_eq!(got, [1, 9]);
+
+        let _late = pacer.frame_sent();
+        pause().await;
+        push(10);
+        pause().await;
+        let stopped = tokio::task::spawn_blocking(move || drop(capture));
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("a waiting capture stops at once")
+            .unwrap();
     }
 
     /// Encode a few test frames of the given size and count what the decoder returns.
