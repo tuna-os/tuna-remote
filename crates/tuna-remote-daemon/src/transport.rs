@@ -41,6 +41,9 @@ pub enum TransportError {
     #[error("session-key mutual proof failed: {0}")]
     AuthFailed(String),
 
+    #[error("a peer asked for another session")]
+    OtherSession,
+
     #[error("stream I/O error: {0}")]
     StreamIo(String),
 
@@ -92,7 +95,7 @@ impl HelperSide {
             read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
         if peer_frame.version != 1 || peer_frame.session_id != self.session_id {
             conn.close(1u32.into(), b"session mismatch");
-            return Err(TransportError::AuthFailed("session mismatch".into()));
+            return Err(TransportError::OtherSession);
         }
         // QUIC has proven who is at the other end; the frame only claims it.
         if peer_frame.sender_endpoint != *conn.remote_id().as_bytes() {
@@ -293,7 +296,8 @@ impl SessionEndpoint {
     ///
     /// The endpoint ID is no secret, so anybody may connect. Handshakes run side by side and
     /// each has its own time limit: a stranger who connects and stays silent does not keep
-    /// the sharer out. Gives up after [`MAX_FAILED_ATTEMPTS_PER_TOPIC`] wrong proofs.
+    /// the sharer out. Gives up after [`MAX_FAILED_ATTEMPTS_PER_TOPIC`] wrong proofs. Only
+    /// a peer that names this session counts: the session ID comes from the invitation.
     pub async fn accept_sharer(
         &self,
         session_id: &str,
@@ -330,7 +334,8 @@ impl SessionEndpoint {
                             ));
                         }
                     }
-                    // Silent, broken or gone. That proves nothing about the code.
+                    // Silent, broken, gone or for another session. That proves nothing
+                    // about the code.
                     _ => {}
                 },
             }
@@ -932,6 +937,26 @@ mod tests {
         };
         let (accepted, ()) = tokio::join!(accept, attempts);
         assert!(matches!(accepted, Err(TransportError::AuthFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn peers_that_do_not_know_the_session_do_not_use_up_the_attempts() {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let stranger = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let sharer = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let accept = helper.accept_sharer("sr-T", &KEY, [1; 32], [2; 32], TEN);
+        let others = async {
+            let (addr, id) = (helper.addr(), helper.endpoint_id());
+            for _ in 0..2 * MAX_FAILED_ATTEMPTS_PER_TOPIC {
+                let r = stranger
+                    .connect_and_authenticate(addr.clone(), "sr-X", &KEY, [3; 32], [4; 32], id)
+                    .await;
+                assert!(r.is_err());
+            }
+            connect(&sharer, &helper, &KEY).await.unwrap()
+        };
+        let (accepted, _peer) = tokio::join!(accept, others);
+        assert_eq!(accepted.unwrap().1.sender_endpoint, sharer.endpoint_id());
     }
 
     #[tokio::test]
