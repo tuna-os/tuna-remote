@@ -22,6 +22,9 @@ pub enum AuditError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    #[error("cannot open the audit log file: {0}")]
+    File(#[from] std::io::Error),
+
     #[error("audit verification failed: {0}")]
     Verify(#[from] RecordVerifyError),
 
@@ -53,12 +56,41 @@ pub struct LocalAuditStore {
 }
 
 impl LocalAuditStore {
+    /// Open or create the store. Only this user can read it, and sessions older than the
+    /// retention period are deleted.
     pub fn open_path(path: &Path) -> Result<Self, AuditError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+        // SQLite gives its journal files the permissions of the database.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        drop(file);
+        // It does so only when it creates them. One that an earlier run left behind is
+        // used again as it is.
+        for suffix in ["-wal", "-shm"] {
+            let mut journal = path.as_os_str().to_owned();
+            journal.push(suffix);
+            match std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        let store = Self::init(Connection::open(path)?)?;
+        store.prune_now()?;
+        Ok(store)
+    }
+
+    /// Apply the retention period (Q5). Runs when the store is opened and at the start of
+    /// every session, so that it also works for an app that stays open.
+    pub fn prune_now(&self) -> Result<usize, AuditError> {
+        self.prune_expired(crate::session::now_unix_ms(), DEFAULT_RETENTION_DAYS)
     }
 
     pub fn open_in_memory() -> Result<Self, AuditError> {
@@ -448,5 +480,83 @@ mod tests {
         let sc = LocalAuditStore::open_in_memory().unwrap();
         assert!(sc.sync_peer_events(sid, &[bad]).is_err());
         assert!(sc.load_verified(sid).unwrap().is_empty());
+    }
+
+    /// A path in a new directory, removed at the end.
+    struct TempStore(std::path::PathBuf);
+    impl TempStore {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tuna-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn db(&self) -> std::path::PathBuf {
+            self.0.join("audit.db")
+        }
+    }
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_the_user_can_read_the_store_even_if_it_existed_with_open_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempStore::new("perm");
+        let event = two_event_log("sr-PERM").remove(0);
+        {
+            // As after a crash: a copy of the files of a store that is still open.
+            let open = TempStore::new("perm-open");
+            let store = LocalAuditStore::open_path(&open.db()).unwrap();
+            store.append_event(&event).unwrap();
+            for f in std::fs::read_dir(&open.0).unwrap() {
+                let f = f.unwrap();
+                let copy = t.0.join(f.file_name());
+                std::fs::copy(f.path(), &copy).unwrap();
+                std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let store = LocalAuditStore::open_path(&t.db()).unwrap();
+        store.append_event(&event).unwrap();
+        let mut files = 0;
+        for f in std::fs::read_dir(&t.0).unwrap() {
+            let f = f.unwrap();
+            let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{:?}", f.file_name());
+            files += 1;
+        }
+        assert!(files > 1, "the journal must be covered too");
+    }
+
+    #[test]
+    fn opening_the_store_deletes_sessions_past_the_retention_period() {
+        let t = TempStore::new("prune");
+        let now = crate::session::now_unix_ms();
+        let event_at = |sid: &str, ts: u64| {
+            SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate())
+                .append(
+                    ts,
+                    SessionEventPayload::CodeIssued {
+                        session_id: sid.into(),
+                        expires_at: ts + 600_000,
+                    },
+                )
+                .unwrap()
+        };
+        let store = LocalAuditStore::open_path(&t.db()).unwrap();
+        store
+            .append_event(&event_at("sr-31DAYS", now - 31 * MS_PER_DAY))
+            .unwrap();
+        store
+            .append_event(&event_at("sr-29DAYS", now - 29 * MS_PER_DAY))
+            .unwrap();
+        drop(store);
+        let left = LocalAuditStore::open_path(&t.db())
+            .unwrap()
+            .list_sessions()
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].session_id, "sr-29DAYS");
     }
 }

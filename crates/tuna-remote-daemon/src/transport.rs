@@ -1070,4 +1070,17 @@ mod tests {
         helper.close_and_zeroize();
         sharer.close_and_zeroize();
     }
+
+    /// iroh moves its relays between releases. This fails when an iroh update does so.
+    #[test]
+    fn default_relays_are_the_production_relays_of_the_iroh_version_in_use() {
+        let mut ours: Vec<RelayUrl> = DEFAULT_PUBLIC_RELAYS
+            .iter()
+            .map(|r| r.parse().unwrap())
+            .collect();
+        let mut theirs: Vec<RelayUrl> = iroh::defaults::prod::default_relay_map().urls();
+        ours.sort();
+        theirs.sort();
+        assert_eq!(ours, theirs);
+    }
 }
