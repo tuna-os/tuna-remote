@@ -41,8 +41,8 @@ the security review has not happened. Checked against the code on 2026-12-22.
 | Encrypted connection between two computers (iroh) | Works, directly or through a public relay |
 | Pairing, on one network or across isolated ones | Works in `--live` mode, if you supply a bootstrap node. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
 | Bootstrap node, which pairing needs | None is running. You can [run your own](docs/bootstrap-node.md) |
-| Screen capture through the GNOME portal | Works in an automated test against headless GNOME, on one machine and outside the Flatpak. Nobody has used it between two computers ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
-| Mouse and keyboard control | Works in the same headless GNOME test: the pointer moves, and a key press arrives. Nobody has used it between two computers ([#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
+| Screen capture through the GNOME portal | Works in automated tests against a real, headless GNOME 50 session, on one machine ([tests](docs/e2e-harness.md#headless-gnome-lane)). Not tried on a physical desktop, from the Flatpak, or between two computers ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
+| Mouse and keyboard control | Works in the same headless GNOME tests: the pointer, clicks, scroll and keys arrive. Nobody has used it between two computers ([#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
 | Check that the portal session closed after a revoke | Works: it asks the portal, and waits for the desktop to close the input connection. Otherwise the app reports a failed revoke |
 | Security review | Not done; it blocks any public release ([#14](https://github.com/tuna-os/tuna-remote/issues/14)) |
 

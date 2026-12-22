@@ -17,10 +17,34 @@ actually covered today):
    - *Role:* Scheduled/nightly or TunaOS proof-lane VM gate (matching `tuna-desktop`'s VM proof lanes).
 2. **Fast headless two-daemon CI suite (`crates/tuna-remote-daemon/tests/full_session_e2e.rs`):**
    - *Pros:* Runs on every PR in seconds over real `iroh` QUIC, real `p2panda-*` auth/encryption/PSI, real SQLite audit store, and deterministic `MockPortalBackend` simulating portal consent, locked-screen failures, and failed-revoke verification.
-   - *Cons:* Uses a mock portal rather than a live Wayland compositor; the real portal has its own lane, see "Headless GNOME lane".
+   - *Cons:* Uses a mock portal rather than a live Wayland compositor; the real portal has its own lanes, see "Headless GNOME lane" and "Headless GNOME portal lane".
 3. **Sandboxed Flatpak lane.**
    - *What CI runs today:* the `flatpak (x86_64)` job builds `org.tunaos.Remote` with `flatpak-builder` and uploads the bundle. The `verify & capture screenshots/video` job installs that bundle and runs a **single instance** UI smoke walkthrough (`--smoke-dir`) under Xvfb with an ffmpeg screen recording. It does not pair two instances, run a portal, or use a relay.
-   - *Target lane (does not exist yet):* two sandboxed instances under a headless compositor (`weston --backend=headless` / `gnome-shell --headless`) with `xdg-desktop-portal` and a local `iroh-relay`, driven through a scripted consent dialog. The "Headless GNOME lane" below has the compositor, the portal and the scripted dialog, but no Flatpaks and no relay.
+   - *Target lane (does not exist yet):* two sandboxed instances under a headless compositor (`weston --backend=headless` / `gnome-shell --headless`) with `xdg-desktop-portal` and a local `iroh-relay`, driven through a scripted consent dialog. The headless GNOME lanes below have the compositor, the portal and the scripted dialog, but no Flatpaks and no relay.
+
+## Headless GNOME lane
+
+`scripts/gnome-lab.sh` starts a container with its own systemd, PipeWire and
+headless GNOME Shell with two virtual screens. The real
+`xdg-desktop-portal-gnome` shows its real dialog, and a virtual pointer inside
+the shell answers it. `examples/desktop_check.rs` is the sharer. It uses the
+same portal, input, capture and session code as the app.
+
+| Scenario | What must happen |
+|---|---|
+| Control of a screen | The video decodes to a picture. The pointer, click, scroll and key arrive in the window on the shared screen and nowhere else. The key that the helper still holds is released at the end |
+| Control of a window | The pointer lands in that window |
+| "Allow Remote Interaction" left off | Viewing works; granting control is an error |
+| Cancel | Nothing is shared |
+| Stop from the top bar | The session ends by itself, and the revoke is confirmed |
+| The app is killed | GNOME stops showing a shared screen |
+
+After each session the shell must stop showing its sharing indicator. The
+workflow `gnome-lab` runs this on pull requests that touch the desktop code.
+
+It does **not** cover the GTK app and its dialogs, the Flatpak sandbox, a
+helper on another computer, hardware video encoders, a locked screen, or other
+GNOME versions. For those, use [manual-attended-flow.md](manual-attended-flow.md).
 
 ## Per-step assertions
 
@@ -32,9 +56,9 @@ actually covered today):
 - Control requires all 3 enforcement points (`PortalBackend`, `p2panda-auth`, `SessionState::Controlling`); denying control preserves `VIEWING`.
 - Single-action revoke closes the portal session, drops QUIC, appends `session.revoked`, zeroizes keys, and verifies closure (loud error on verification failure; crash-mid-revoke test confirms no surviving portal handle).
 
-The per-step assertions above are exercised by the headless suite with
-`MockPortalBackend`. The portal, input and revoke steps also run against real
-GNOME, see "Headless GNOME lane".
+The headless suite exercises the assertions above with `MockPortalBackend`.
+The two headless GNOME lanes exercise consent, frames, input and revocation
+against a live portal.
 
 ## Relay choice
 
@@ -50,14 +74,18 @@ asserts `relay_used == false`. Peers connect directly over local QUIC.
 | Criterion | Status | Covered by |
 |---|---|---|
 | Harness design written down, with alternatives | Covered | This document |
-| Full two-guest session with per-step assertions (frames, input) | Partially covered | `full_attended_two_daemon_session_with_three_point_consent_and_revoke` (`cargo test --workspace`, job `fmt, clippy & test`). Two daemons in one process; portal consent, frames and input come from `MockPortalBackend`. The headless GNOME lane runs the sharer's half against the real portal, without a helper. |
-| Failure cases (denied consent, locked screen, failed revoke) | Partially covered | `portal_denied_fails_loudly_and_never_opens_session`, `locked_screen_fails_loudly_and_never_opens_session`, `fault_injected_portal_failure_during_revoke_drops_connection_keys_and_fails_loudly` (mock portal). The headless GNOME lane covers denied consent with the real dialog. |
-| Kill daemon mid-revoke, nothing survives | Covered for the portal | The headless GNOME lane kills a separate process with `SIGKILL`, in control and during a revoke. It has no peer connection; `drop_mid_revoke_leaves_no_active_portal_or_control` checks the QUIC channel, by aborting the revoke task inside the test process. |
-| Harness runs in CI | Covered | Job `fmt, clippy & test` in `.github/workflows/ci.yml`; the headless GNOME lane in `.github/workflows/gnome-portal.yml` |
+| Full two-guest session with per-step assertions (frames, input) | Partially covered | `full_attended_two_daemon_session_with_three_point_consent_and_revoke` (`cargo test --workspace`, job `fmt, clippy & test`). Two daemons in one process; portal consent, frames and input come from `MockPortalBackend`. The headless GNOME lanes cover those three against a live portal, but only on the sharer's side, without a helper. |
+| Failure cases (denied consent, locked screen, failed revoke) | Partially covered | `portal_denied_fails_loudly_and_never_opens_session`, `locked_screen_fails_loudly_and_never_opens_session`, `fault_injected_portal_failure_during_revoke_drops_connection_keys_and_fails_loudly` (mock portal). The headless GNOME lanes cover denied consent with the real dialog. |
+| Kill daemon mid-revoke, nothing survives | Covered for the portal | Both headless GNOME lanes kill a separate process with `SIGKILL` while it shares; the `gnome-portal` lane also kills it during a revoke. Neither has a peer connection; `drop_mid_revoke_leaves_no_active_portal_or_control` checks the QUIC channel, by aborting the revoke task inside the test process. |
+| Harness runs in CI | Covered | Job `fmt, clippy & test` in `.github/workflows/ci.yml`; the headless GNOME lanes in `.github/workflows/gnome-lab.yml` and `.github/workflows/gnome-portal.yml` |
 | Flatpak build, plus portal-mediated session between two sandboxed instances | Partially covered | Build and install: jobs `flatpak (x86_64)` and `verify & capture screenshots/video`, which run a single-instance Xvfb UI smoke test. The two-instance portal session is not covered. |
 | Empirical nested-VM feasibility and timing | Not covered | Tracked in #22 |
 
-## Headless GNOME lane
+## Headless GNOME portal lane
+
+A second lane covers what the one above does not: the pointer position as the
+compositor reports it, the portal and Mutter sessions left after a cancel or a
+kill, and a kill in the middle of a revoke. It needs no container.
 
 `.github/workflows/gnome-portal.yml` runs `scripts/gnome-portal-session.sh`:
 the daemon's real `AshpdPortalBackend` against a real GNOME session. This
@@ -94,7 +122,7 @@ Logs of every process are in the `gnome-portal-logs` artifact.
 ## Still open
 
 A portal session between two sandboxed Flatpaks is the next slice of issue
-#22. The headless GNOME session above removes the need for nested KVM; a VM
+#22. The headless GNOME sessions above remove the need for nested KVM; a VM
 lane (KubeVirt or corral, like `tuna-desktop`'s) is only needed to test a
 whole TunaOS image. Until the two-Flatpak lane exists, that check is
 [manual-attended-flow.md](manual-attended-flow.md).

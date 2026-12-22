@@ -45,13 +45,17 @@ pub fn validate_untrusted_video_packet(pkt: &VideoFramePacket) -> Result<(), Med
 }
 
 /// Select the preferred H.264 encoder pipeline string for GStreamer (VA-API -> NVENC -> x264).
+///
+/// The desktop delivers RGB. Without the NV12 step x264 keeps full colour resolution and
+/// makes a "High 4:4:4" stream, which hardware decoders and OpenH264 cannot play. NV12
+/// needs even sizes, and a shared window can have any size.
 pub fn select_h264_encoder_description(has_vaapi: bool, has_nvenc: bool) -> &'static str {
     if has_vaapi {
         "vapostproc ! vah264enc rate-control=cbr bitrate=6000 target-usage=7"
     } else if has_nvenc {
-        "videoconvert ! nvh264enc preset=low-latency-hq bitrate=6000 zerolatency=true"
+        "videoconvert ! video/x-raw,format=NV12 ! nvh264enc preset=low-latency-hq bitrate=6000 zerolatency=true"
     } else {
-        "videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=4500 key-int-max=60"
+        "videoconvert ! videoscale add-borders=false ! video/x-raw,format=NV12,pixel-aspect-ratio=1/1,width=[2,16384,2],height=[2,16384,2] ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=4500 key-int-max=60"
     }
 }
 
@@ -261,6 +265,7 @@ mod tests {
         assert!(select_h264_encoder_description(true, false).contains("vah264enc"));
         assert!(select_h264_encoder_description(false, true).contains("nvh264enc"));
         assert!(select_h264_encoder_description(false, false).contains("x264enc"));
+        assert!(select_h264_encoder_description(false, false).contains("format=NV12"));
     }
 
     #[cfg(feature = "media-gst")]

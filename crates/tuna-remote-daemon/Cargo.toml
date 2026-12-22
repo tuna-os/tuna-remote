@@ -42,5 +42,9 @@ iroh-relay = { workspace = true, features = ["server"] }
 tracing-subscriber.workspace = true
 
 [[example]]
+name = "desktop_check"
+required-features = ["media-gst"]
+
+[[example]]
 name = "gnome_portal"
 required-features = ["media-gst"]

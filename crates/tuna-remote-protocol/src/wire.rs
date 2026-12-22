@@ -108,8 +108,13 @@ pub enum InputEvent {
         button: u32,
         pressed: bool,
     },
-    /// Scroll distance in logical pixels; positive `dx` = right, positive `dy` = down.
-    PointerAxis { dx: f64, dy: f64 },
+    /// Scroll distance in logical pixels; one mouse wheel notch is 10.
+    PointerAxis {
+        /// Positive scrolls right.
+        dx: f64,
+        /// Positive scrolls down.
+        dy: f64,
+    },
     KeyboardKey {
         /// Linux evdev keycode.
         keycode: u32,
