@@ -206,9 +206,11 @@ impl SharerBridge {
         let (ev_tx, ev_rx) = unbounded_channel();
         drop(rt.spawn(async move {
             let mut cmd_rx = cmd_rx;
+            // Kept between sessions: it knows which codes are used up on this side.
+            let mut disc = DiscoveryService::new(deps.rendezvous.clone(), deps.kdf);
             // One session at a time; after it ends the bridge accepts the next start/connect.
             loop {
-                match sharer_run(deps.clone(), &mut cmd_rx, &ev_tx).await {
+                match sharer_run(deps.clone(), &mut disc, &mut cmd_rx, &ev_tx).await {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {
@@ -681,8 +683,79 @@ mod capture_slot {
     }
 }
 
+/// An authenticated connection to the helper, before any consent.
+struct HelperConnection<P: PortalBackend> {
+    ep: SessionEndpoint,
+    sess: DaemonSession<P>,
+    chan: AuthenticatedChannel,
+    helper_endpoint: [u8; 32],
+}
+
+/// Sharer side: connect to the helper from the invitation and open the session group.
+async fn connect_to_helper<P, B>(
+    deps: &BridgeDeps<P, B>,
+    invitation: &InvitationPayload,
+) -> Result<HelperConnection<P>, String>
+where
+    P: PortalBackend + 'static,
+    B: RendezvousBackend + 'static,
+{
+    let ep = SessionEndpoint::bind(deps.relay.clone())
+        .await
+        .map_err(err)?;
+    let mut sess = DaemonSession::new_sharer(
+        invitation.session_id.clone(),
+        invitation.session_key,
+        false,
+        deps.portal.clone(),
+        deps.store.clone(),
+    )
+    .map_err(err)?;
+    let own_id = sess.log_builder.author_public_bytes();
+    let hinted = deps
+        .addr_hint
+        .as_ref()
+        .and_then(|h| h.lock().expect("addr hint poisoned").clone());
+    let helper_addr = match hinted {
+        Some(a) => a,
+        None => endpoint_addr_from_bytes(invitation.helper_endpoint).map_err(err)?,
+    };
+    let connect = ep.connect_and_authenticate(
+        helper_addr,
+        &sess.session_id,
+        sess.session_key(),
+        own_id,
+        sess.chat_cipher.own_public_bytes(),
+        invitation.helper_endpoint,
+    );
+    let (chan, proof, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
+        .await
+        .map_err(|_| USER_FACING_CODE_ERROR.to_owned())?
+        .map_err(err)?;
+    if proof.sender_identity != invitation.helper_identity {
+        chan.close(b"identity mismatch");
+        return Err("The other computer is not the one that issued the code.".into());
+    }
+    sess.open_authenticated_group(
+        &own_id,
+        &proof.sender_identity,
+        proof.sender_endpoint,
+        ep.endpoint_id(),
+        proof.sender_x25519,
+        None,
+    )
+    .map_err(err)?;
+    Ok(HelperConnection {
+        helper_endpoint: proof.sender_endpoint,
+        ep,
+        sess,
+        chan,
+    })
+}
+
 async fn sharer_run<P, B>(
     deps: BridgeDeps<P, B>,
+    disc: &mut DiscoveryService<B>,
     cmds: &mut UnboundedReceiver<SharerCommand>,
     ev: &UnboundedSender<SharerEvent>,
 ) -> Result<bool, String>
@@ -696,11 +769,12 @@ where
     );
     #[cfg(not(feature = "media-gst"))]
     let capture = capture_slot::CaptureSlot::default_slot();
-    sharer_run_with_capture(deps, cmds, ev, capture).await
+    sharer_run_with_capture(deps, disc, cmds, ev, capture).await
 }
 
 async fn sharer_run_with_capture<P, B, C>(
     deps: BridgeDeps<P, B>,
+    disc: &mut DiscoveryService<B>,
     cmds: &mut UnboundedReceiver<SharerCommand>,
     ev: &UnboundedSender<SharerEvent>,
     mut capture: C,
@@ -710,13 +784,12 @@ where
     B: RendezvousBackend + 'static,
     C: CaptureSlotOps,
 {
-    let mut disc = DiscoveryService::new(deps.rendezvous.clone(), deps.kdf);
     // Retry on bad codes until one resolves.
-    let resolved = loop {
+    let (keys, invitation) = loop {
         match cmds.recv().await {
             Some(SharerCommand::Connect(raw)) => {
                 match disc.resolve_code(&raw, now_unix_ms()).await {
-                    Ok((_keys, inv)) => break inv,
+                    Ok(found) => break found,
                     Err(_) => {
                         let _ = ev.send(SharerEvent::CodeRejected(USER_FACING_CODE_ERROR.into()));
                     }
@@ -726,56 +799,20 @@ where
             None => return Ok(false),
         }
     };
-    let ep = SessionEndpoint::bind(deps.relay.clone())
-        .await
-        .map_err(err)?;
     let portal = deps.portal.clone();
-    let mut sess = DaemonSession::new_sharer(
-        resolved.session_id.clone(),
-        resolved.session_key,
-        false,
-        deps.portal,
-        deps.store,
-    )
-    .map_err(err)?;
-    let own_id = sess.log_builder.author_public_bytes();
-    let hinted = deps
-        .addr_hint
-        .as_ref()
-        .and_then(|h| h.lock().expect("addr hint poisoned").clone());
-    let helper_addr = match hinted {
-        Some(a) => a,
-        None => endpoint_addr_from_bytes(resolved.helper_endpoint).map_err(err)?,
-    };
-    let connect = ep.connect_and_authenticate(
-        helper_addr,
-        &sess.session_id,
-        sess.session_key(),
-        own_id,
-        sess.chat_cipher.own_public_bytes(),
-        resolved.helper_endpoint,
-    );
-    let (chan, proof, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
-        .await
-        .map_err(|_| USER_FACING_CODE_ERROR.to_owned())?
-        .map_err(err)?;
-    if proof.sender_identity != resolved.helper_identity {
-        chan.close(b"identity mismatch");
-        return Err("The other computer is not the one that issued the code.".into());
+    let connected = connect_to_helper(&deps, &invitation).await;
+    if connected.is_err() {
+        disc.connection_failed(&keys, &invitation);
     }
-    sess.open_authenticated_group(
-        &own_id,
-        &proof.sender_identity,
-        proof.sender_endpoint,
-        ep.endpoint_id(),
-        proof.sender_x25519,
-        None,
-    )
-    .map_err(err)?;
-    let mut chan = chan;
+    let HelperConnection {
+        ep,
+        mut sess,
+        mut chan,
+        helper_endpoint,
+    } = connected?;
     let _ = ev.send(SharerEvent::PeerConnected {
         session_id: sess.session_id.clone(),
-        helper_endpoint: proof.sender_endpoint,
+        helper_endpoint,
     });
 
     let mut video = chan.spawn_video_sender();
@@ -1113,7 +1150,8 @@ mod tests {
             addr_hint: Some(hint),
         };
         let sharer_task = rt.spawn(async move {
-            let _ = sharer_run_with_capture(sdeps, &mut cmd_rx, &ev_tx, capture).await;
+            let mut disc = DiscoveryService::new(sdeps.rendezvous.clone(), sdeps.kdf);
+            let _ = sharer_run_with_capture(sdeps, &mut disc, &mut cmd_rx, &ev_tx, capture).await;
         });
 
         helper.send(HelperCommand::NewSession);

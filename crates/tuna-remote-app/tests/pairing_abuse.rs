@@ -12,7 +12,7 @@ use tuna_remote_daemon::audit::LocalAuditStore;
 use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
 use tuna_remote_daemon::portal::MockPortalBackend;
 use tuna_remote_daemon::session::now_unix_ms;
-use tuna_remote_daemon::transport::{RelayPolicy, SessionEndpoint};
+use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
 use tuna_remote_protocol::{encode_session_id, Argon2Params, InvitationPayload, PairingCode};
 
 async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
@@ -116,32 +116,68 @@ async fn repeated_wrong_proofs_end_the_session_and_withdraw_the_code() {
     issue_code(&helper, &mut hev).await;
 }
 
-#[tokio::test]
-async fn the_sharer_refuses_a_helper_with_another_identity_than_the_invitation() {
+const CODE: &str = "7K3Q-9F2M";
+const KEY: [u8; 32] = [0x44; 32];
+const IDENTITY: [u8; 32] = [0x33; 32];
+
+/// A sharer, and a helper controlled by the test that never withdraws its invitation.
+async fn sharer_and_careless_helper() -> (
+    SharerBridge,
+    UnboundedReceiver<SharerEvent>,
+    SessionEndpoint,
+) {
     let (rv, hint) = (Arc::new(InMemoryRendezvous::new()), AddrHint::default());
     let ep = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
     *hint.lock().unwrap() = Some(ep.addr());
-    let (sid, key) = (encode_session_id(&[0x11; 16]), [0x44; 32]);
-    let code = PairingCode::parse("7K3Q-9F2M").unwrap();
     let inv = InvitationPayload::new(
-        sid.clone(),
+        encode_session_id(&[0x11; 16]),
         ep.endpoint_id(),
-        [0x33; 32],
-        key,
+        IDENTITY,
+        KEY,
         now_unix_ms(),
     );
     DiscoveryService::new(rv.clone(), Argon2Params::TEST_FAST)
-        .publish_invitation(&code, &inv)
+        .publish_invitation(&PairingCode::parse(CODE).unwrap(), &inv)
         .await
         .unwrap();
-    let (sharer, mut sev) =
-        SharerBridge::spawn(&tokio::runtime::Handle::current(), deps(&rv, &hint));
-    sharer.send(SharerCommand::Connect(code.formatted()));
-    let _chan = ep
-        .accept_and_authenticate(&sid, &key, [0x55; 32], [4; 32], Duration::from_secs(10))
+    let (sharer, sev) = SharerBridge::spawn(&tokio::runtime::Handle::current(), deps(&rv, &hint));
+    (sharer, sev, ep)
+}
+
+async fn accept_as(ep: &SessionEndpoint, identity: [u8; 32]) -> AuthenticatedChannel {
+    let sid = encode_session_id(&[0x11; 16]);
+    ep.accept_and_authenticate(&sid, &KEY, identity, [4; 32], Duration::from_secs(10))
         .await
-        .unwrap();
-    assert!(
-        matches!(next(&mut sev).await, SharerEvent::Failed(m) if m.contains("not the one that issued"))
-    );
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn the_sharer_refuses_a_helper_with_another_identity_than_the_invitation() {
+    let (sharer, mut sev, ep) = sharer_and_careless_helper().await;
+    // The code can be tried again after a failed connection, but not without end.
+    for _ in 0..5 {
+        sharer.send(SharerCommand::Connect(CODE.into()));
+        let _chan = accept_as(&ep, [0x55; 32]).await;
+        assert!(
+            matches!(next(&mut sev).await, SharerEvent::Failed(m) if m.contains("not the one that issued"))
+        );
+    }
+    sharer.send(SharerCommand::Connect(CODE.into()));
+    assert!(matches!(next(&mut sev).await, SharerEvent::CodeRejected(_)));
+}
+
+#[tokio::test]
+async fn the_sharer_does_not_use_a_code_twice_even_if_the_helper_leaves_it_published() {
+    let (sharer, mut sev, ep) = sharer_and_careless_helper().await;
+    sharer.send(SharerCommand::Connect(CODE.into()));
+    let chan = accept_as(&ep, IDENTITY).await;
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::PeerConnected { .. }
+    ));
+    chan.close(b"gone");
+    while !matches!(next(&mut sev).await, SharerEvent::Ended { .. }) {}
+    sharer.send(SharerCommand::Connect(CODE.into()));
+    assert!(matches!(next(&mut sev).await, SharerEvent::CodeRejected(_)));
 }

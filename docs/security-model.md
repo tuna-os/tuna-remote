@@ -77,7 +77,7 @@ The pairing code is 40 bits with a 10-minute expiry (see
 window can fetch the invitation blob and attempt the handshake. What
 stops that from mattering:
 
-- The attempt cap on the sharer's daemon, and the short expiry.
+- The attempt cap, which each side keeps for itself, and the short expiry.
 - Even a successful handshake grants **no access**: the portal consent
   dialog still stands between the attacker and the screen, and it
   shows the session identity. The sharer sees "someone wants to see
@@ -97,9 +97,9 @@ Argon2id run, because the topic is derived from its output (see
 `protocol-sketch.md`, section 1). Trying a useful share of 2^40 codes within
 ten minutes is out of reach at that cost.
 
-Resolved policy (#2): the listening daemon caps failed joins at
-**5 per topic**, paired with local join cooldown and rendezvous peer-IP
-rate limiting where available. Because p2panda-discovery PSI hides the
+Resolved policy (#2): both daemons cap failed joins at **5 per code**,
+the helper for peers that connect to it and the sharer for the code that
+was typed, paired with rendezvous peer-IP rate limiting where available. Because p2panda-discovery PSI hides the
 topic from the rendezvous, per-topic rendezvous counters are not relied
 upon; the compositor portal consent dialog remains the hard gate.
 
@@ -239,7 +239,8 @@ agree for control to happen; any one of them refusing stops it.
    (`CONNECTED`, `VIEWING`, `CONTROLLING`) and the input path
    (libei) is closed — not merely unused — until the state is
    `CONTROLLING`. A message asking for input in any other state is
-   dropped and logged, never queued.
+   dropped and counted, never queued. The log gets a line for the 1st, 2nd,
+   4th, 8th and so on, so a helper cannot fill the disk with it.
 
 The helper is untrusted even with control. The sharer's side checks every
 event: a position must be on the shared screen or window, a button must be a

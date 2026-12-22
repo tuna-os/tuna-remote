@@ -126,7 +126,7 @@ Run these steps in order with the **Helper** on the **Give Help** tab and the **
 
 3. **Input sent while `VIEWING` has no effect**
    - **Action:** In `VIEWING` (before clicking **Request Mouse & Keyboard Control**, and again after the Sharer clicks **Keep View-Only** on a control request), move the mouse, click, and press keys inside the Helper's viewer.
-   - **Expected result:** The Helper UI withholds input (`can_send_input() == false`), and on the Sharer daemon `DaemonSession::handle_remote_input` enforces the 3-point `ConsentTriad`, drops any incoming `InputEvent` immediately without queuing, increments `dropped_input_attempts`, and logs `"dropped remote input outside authorized CONTROLLING state"` at `WARN` level. Nothing moves or types on the Sharer's desktop, and nothing replays later if control is subsequently granted.
+   - **Expected result:** The Helper UI withholds input (`can_send_input() == false`), and on the Sharer daemon `DaemonSession::handle_remote_input` enforces the 3-point `ConsentTriad`, drops any incoming `InputEvent` immediately without queuing, increments `dropped_input_attempts`, and logs `"dropped remote input outside authorized CONTROLLING state"` at `WARN` level (for the 1st, 2nd, 4th, 8th… dropped event, with the total). Nothing moves or types on the Sharer's desktop, and nothing replays later if control is subsequently granted.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 4. **Touch, keysym, and clipboard controls are absent (`tuna-desktop#358`)**

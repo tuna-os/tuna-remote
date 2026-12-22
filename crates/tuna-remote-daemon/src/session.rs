@@ -431,14 +431,16 @@ impl<P: PortalBackend> DaemonSession<P> {
     pub async fn handle_remote_input(&mut self, event: InputEvent) -> Result<bool, SessionError> {
         let triad = self.consent_triad();
         if !triad.is_control_allowed() {
-            self.dropped_input_attempts += 1;
-            warn!(
-                session_id = %self.session_id,
-                state = ?triad.daemon_state,
-                portal_active = triad.portal_control_active,
-                group_control = triad.group_control_granted,
-                "dropped remote input outside authorized CONTROLLING state"
-            );
+            if self.count_dropped_input() {
+                warn!(
+                    session_id = %self.session_id,
+                    state = ?triad.daemon_state,
+                    portal_active = triad.portal_control_active,
+                    group_control = triad.group_control_granted,
+                    dropped = self.dropped_input_attempts,
+                    "dropped remote input outside authorized CONTROLLING state"
+                );
+            }
             return Ok(false);
         }
 
@@ -449,23 +451,31 @@ impl<P: PortalBackend> DaemonSession<P> {
                 | PortalError::InputNotReady
                 | PortalError::InputRejected(_)),
             ) => {
-                self.dropped_input_attempts += 1;
-                warn!(session_id = %self.session_id, reason = %e, "dropped remote input");
+                if self.count_dropped_input() {
+                    warn!(
+                        session_id = %self.session_id,
+                        reason = %e,
+                        dropped = self.dropped_input_attempts,
+                        "dropped remote input"
+                    );
+                }
                 Ok(false)
             }
             Err(e) => Err(SessionError::Portal(e)),
         }
     }
 
+    /// Count a dropped input event. Returns whether to log it: the helper decides how many
+    /// there are, so only the 1st, 2nd, 4th, 8th and so on get a line, with the total.
+    fn count_dropped_input(&mut self) -> bool {
+        self.dropped_input_attempts += 1;
+        self.dropped_input_attempts.is_power_of_two()
+    }
+
     /// Encrypt and append an in-session chat message.
     pub fn send_encrypted_chat(&mut self, plaintext: &str) -> Result<SessionEvent, SessionError> {
         let author = self.log_builder.author_public_bytes();
-        let next_seq = self
-            .audit_store
-            .load_verified(&self.session_id)?
-            .iter()
-            .filter(|e| e.author == author)
-            .count() as u64;
+        let next_seq = self.log_builder.next_seq();
         let payload = encrypt_chat_payload(
             &self.chat_cipher,
             &self.session_id,
@@ -1122,5 +1132,43 @@ mod tests {
         send(MAX_PEER_LOG_BYTES - 10_000).unwrap();
         send(1_000).unwrap();
         assert!(matches!(send(10_000), Err(SessionError::PeerLog(m)) if m.contains("too large")));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogLines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refused_input_does_not_flood_the_log() {
+        let log = LogLines::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let portal = Arc::new(MockPortalBackend::new());
+        let mut session =
+            DaemonSession::new_sharer("sr-FLOOD".into(), [1; 32], false, portal, store).unwrap();
+        let key = InputEvent::KeyboardKey {
+            keycode: 30,
+            pressed: true,
+        };
+        for _ in 0..10_000 {
+            assert!(!session.handle_remote_input(key).await.unwrap());
+        }
+        assert_eq!(session.dropped_input_attempts(), 10_000);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines = text.lines().filter(|l| l.contains("dropped remote input"));
+        // 1, 2, 4, ... 8192.
+        assert_eq!(lines.count(), 14, "{text}");
     }
 }
