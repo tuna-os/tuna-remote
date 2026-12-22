@@ -72,6 +72,16 @@ impl LocalAuditStore {
             .open(path)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         drop(file);
+        // It does so only when it creates them. One that an earlier run left behind is
+        // used again as it is.
+        for suffix in ["-wal", "-shm"] {
+            let mut journal = path.as_os_str().to_owned();
+            journal.push(suffix);
+            match std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
         let store = Self::init(Connection::open(path)?)?;
         store.prune_now()?;
         Ok(store)
@@ -494,10 +504,21 @@ mod tests {
     fn only_the_user_can_read_the_store_even_if_it_existed_with_open_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let t = TempStore::new("perm");
-        std::fs::write(t.db(), b"").unwrap();
-        std::fs::set_permissions(t.db(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let event = two_event_log("sr-PERM").remove(0);
+        {
+            // As after a crash: a copy of the files of a store that is still open.
+            let open = TempStore::new("perm-open");
+            let store = LocalAuditStore::open_path(&open.db()).unwrap();
+            store.append_event(&event).unwrap();
+            for f in std::fs::read_dir(&open.0).unwrap() {
+                let f = f.unwrap();
+                let copy = t.0.join(f.file_name());
+                std::fs::copy(f.path(), &copy).unwrap();
+                std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
         let store = LocalAuditStore::open_path(&t.db()).unwrap();
-        store.append_event(&two_event_log("sr-PERM")[0]).unwrap();
+        store.append_event(&event).unwrap();
         let mut files = 0;
         for f in std::fs::read_dir(&t.0).unwrap() {
             let f = f.unwrap();
