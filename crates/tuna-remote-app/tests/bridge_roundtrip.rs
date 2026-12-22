@@ -184,8 +184,15 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
         button: 0x110,
         pressed: true,
     };
+    let release = InputEvent::PointerButton {
+        button: 0x110,
+        pressed: false,
+    };
+    let scroll = InputEvent::PointerAxis { dx: 0.0, dy: 10.0 };
     // View-only: the helper bridge must not even forward it.
     helper.send(HelperCommand::Input(click));
+    helper.send(HelperCommand::Input(release));
+    helper.send(HelperCommand::Input(scroll));
     helper.send(HelperCommand::SendChat("sync1".into()));
     // Control messages are ordered: the next sharer event being the chat (not
     // RemoteInputReceived) proves nothing was forwarded over the wire.
@@ -205,13 +212,21 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
     ));
 
     helper.send(HelperCommand::Input(click));
+    helper.send(HelperCommand::Input(release));
+    helper.send(HelperCommand::Input(scroll));
     helper.send(HelperCommand::SendChat("sync2".into()));
-    assert!(matches!(
-        next(&mut sev).await,
-        SharerEvent::RemoteInputReceived
-    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            next(&mut sev).await,
+            SharerEvent::RemoteInputReceived
+        ));
+    }
     assert!(matches!(next(&mut sev).await, SharerEvent::Chat { .. }));
-    assert_eq!(*sharer_portal.injected_events.lock().await, vec![click]);
+    // Delivered in order, and nothing withheld while viewing was queued.
+    assert_eq!(
+        *sharer_portal.injected_events.lock().await,
+        vec![click, release, scroll]
+    );
 
     sharer.send(SharerCommand::Revoke);
 }

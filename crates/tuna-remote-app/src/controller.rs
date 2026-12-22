@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use tuna_remote_daemon::audit::StoredSessionSummary;
 use tuna_remote_daemon::tuna_desktop::DesktopCapabilities;
 use tuna_remote_protocol::{
-    PairingCode, SessionState, MAX_CHAT_TEXT_BYTES, PAIRING_TTL_MS, RELAY_CONSENT_NOTICE,
-    USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
+    InputEvent, PairingCode, SessionState, MAX_CHAT_TEXT_BYTES, PAIRING_TTL_MS,
+    RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
 };
 
 pub const VIEW_CONSENT_TITLE: &str = "Let this person see your screen?";
@@ -154,6 +154,116 @@ impl HelperUiModel {
             text: sanitize_untrusted_chat(raw_text),
             ts_ms,
         });
+    }
+}
+
+/// Map a GDK mouse button number to its Linux evdev code.
+///
+/// Buttons without a mapping are not forwarded.
+pub fn gdk_button_to_evdev(button: u32) -> Option<u32> {
+    match button {
+        1 => Some(0x110), // BTN_LEFT
+        2 => Some(0x112), // BTN_MIDDLE
+        3 => Some(0x111), // BTN_RIGHT
+        8 => Some(0x113), // BTN_SIDE
+        9 => Some(0x114), // BTN_EXTRA
+        _ => None,
+    }
+}
+
+/// Map a position in the viewer widget to `[0, 1]` coordinates in the remote picture.
+///
+/// The picture is scaled to fit and centred, so bars appear when the aspect ratios
+/// differ. Returns `None` for a position in a bar and for unusable sizes or input.
+pub fn viewer_to_normalized(
+    x: f64,
+    y: f64,
+    widget_w: f64,
+    widget_h: f64,
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<(f64, f64)> {
+    // Absorbs float rounding at the edges of the picture.
+    const EDGE: f64 = 1e-9;
+
+    let sizes = [widget_w, widget_h, frame_w, frame_h];
+    if !x.is_finite() || !y.is_finite() || sizes.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+        return None;
+    }
+    let scale = (widget_w / frame_w).min(widget_h / frame_h);
+    let normalize = |pos: f64, widget: f64, frame: f64| {
+        let shown = frame * scale;
+        let n = (pos - (widget - shown) / 2.0) / shown;
+        (-EDGE..=1.0 + EDGE).contains(&n).then(|| n.clamp(0.0, 1.0))
+    };
+    Some((
+        normalize(x, widget_w, frame_w)?,
+        normalize(y, widget_h, frame_h)?,
+    ))
+}
+
+/// Logical pixels sent for one mouse wheel notch.
+const WHEEL_NOTCH_PX: f64 = 10.0;
+
+/// Convert a GDK scroll delta to `InputEvent::PointerAxis` logical pixels.
+///
+/// `is_wheel` is true for wheel units (notches) and false for surface units (pixels).
+pub fn scroll_to_axis(dx: f64, dy: f64, is_wheel: bool) -> Option<(f64, f64)> {
+    let factor = if is_wheel { WHEEL_NOTCH_PX } else { 1.0 };
+    let (dx, dy) = (dx * factor, dy * factor);
+    (dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0)).then_some((dx, dy))
+}
+
+/// Buttons and keys the helper has sent as pressed but not yet as released.
+#[derive(Clone, Debug, Default)]
+pub struct HeldInput {
+    /// The release event owed for each held button or key, oldest first.
+    owed: Vec<InputEvent>,
+}
+
+impl HeldInput {
+    /// Record an event that is about to be sent. Returns false for a release whose
+    /// press was never sent, which must not be sent either.
+    pub fn observe(&mut self, ev: &InputEvent) -> bool {
+        let (release, pressed) = match *ev {
+            InputEvent::PointerButton { button, pressed } => (
+                InputEvent::PointerButton {
+                    button,
+                    pressed: false,
+                },
+                pressed,
+            ),
+            InputEvent::KeyboardKey { keycode, pressed } => (
+                InputEvent::KeyboardKey {
+                    keycode,
+                    pressed: false,
+                },
+                pressed,
+            ),
+            InputEvent::PointerMotionAbsolute { .. } | InputEvent::PointerAxis { .. } => {
+                return true
+            }
+        };
+        let held = self.owed.iter().position(|e| *e == release);
+        match (pressed, held) {
+            (true, None) => self.owed.push(release),
+            (true, Some(_)) => {}
+            (false, Some(i)) => {
+                self.owed.remove(i);
+            }
+            (false, None) => return false,
+        }
+        true
+    }
+
+    /// Release events still owed, most recently pressed first.
+    pub fn owed_releases(&self) -> Vec<InputEvent> {
+        self.owed.iter().rev().copied().collect()
+    }
+
+    /// Forget everything held, for when input can no longer be sent.
+    pub fn clear(&mut self) {
+        self.owed.clear();
     }
 }
 
@@ -427,5 +537,139 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("portal closure could not be verified"));
+    }
+
+    #[test]
+    fn gdk_buttons_map_to_evdev_codes() {
+        assert_eq!(gdk_button_to_evdev(1), Some(0x110));
+        assert_eq!(gdk_button_to_evdev(2), Some(0x112));
+        assert_eq!(gdk_button_to_evdev(3), Some(0x111));
+        assert_eq!(gdk_button_to_evdev(8), Some(0x113));
+        assert_eq!(gdk_button_to_evdev(9), Some(0x114));
+        for unknown in [0, 4, 5, 6, 7, 10, u32::MAX] {
+            assert_eq!(gdk_button_to_evdev(unknown), None, "button {unknown}");
+        }
+    }
+
+    fn assert_maps(pos: (f64, f64), widget: (f64, f64), frame: (f64, f64), want: (f64, f64)) {
+        let got = viewer_to_normalized(pos.0, pos.1, widget.0, widget.1, frame.0, frame.1)
+            .unwrap_or_else(|| panic!("{pos:?} in {widget:?} was not mapped"));
+        assert!(
+            (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+            "{pos:?} in {widget:?}: {got:?} != {want:?}"
+        );
+    }
+
+    #[test]
+    fn viewer_position_maps_across_the_whole_widget_at_the_same_aspect_ratio() {
+        let (w, f) = ((640.0, 360.0), (1920.0, 1080.0));
+        assert_maps((0.0, 0.0), w, f, (0.0, 0.0));
+        assert_maps((320.0, 90.0), w, f, (0.5, 0.25));
+        assert_maps((640.0, 360.0), w, f, (1.0, 1.0));
+        // Rounding must not push an edge of the picture into a bar.
+        for i in 1..500 {
+            let w = (f64::from(i) * 1.6, f64::from(i) * 0.9);
+            assert_maps((0.0, 0.0), w, f, (0.0, 0.0));
+            assert_maps(w, w, f, (1.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn viewer_position_accounts_for_bars_at_the_sides() {
+        // A 400x400 picture centred in 800x400: bars are x < 200 and x > 600.
+        let (w, f) = ((800.0, 400.0), (1000.0, 1000.0));
+        assert_maps((200.0, 0.0), w, f, (0.0, 0.0));
+        assert_maps((300.0, 100.0), w, f, (0.25, 0.25));
+        assert_maps((600.0, 400.0), w, f, (1.0, 1.0));
+        assert_eq!(
+            viewer_to_normalized(199.0, 200.0, 800.0, 400.0, 1.0, 1.0),
+            None
+        );
+        assert_eq!(
+            viewer_to_normalized(601.0, 200.0, 800.0, 400.0, 1.0, 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn viewer_position_accounts_for_bars_at_top_and_bottom() {
+        // An 800x400 picture centred in 800x600: bars are y < 100 and y > 500.
+        let (w, f) = ((800.0, 600.0), (2000.0, 1000.0));
+        assert_maps((0.0, 100.0), w, f, (0.0, 0.0));
+        assert_maps((400.0, 200.0), w, f, (0.5, 0.25));
+        assert_maps((800.0, 500.0), w, f, (1.0, 1.0));
+        assert_eq!(
+            viewer_to_normalized(400.0, 99.0, 800.0, 600.0, 2.0, 1.0),
+            None
+        );
+        assert_eq!(
+            viewer_to_normalized(400.0, 501.0, 800.0, 600.0, 2.0, 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn viewer_position_rejects_bad_sizes_and_non_finite_input() {
+        let good = [10.0, 10.0, 100.0, 100.0, 100.0, 100.0];
+        let map = |a: [f64; 6]| viewer_to_normalized(a[0], a[1], a[2], a[3], a[4], a[5]);
+        assert!(map(good).is_some());
+        for i in 0..6 {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut args = good;
+                args[i] = bad;
+                assert_eq!(map(args), None, "argument {i} = {bad}");
+            }
+        }
+        for i in 2..6 {
+            for bad in [0.0, -100.0] {
+                let mut args = good;
+                args[i] = bad;
+                assert_eq!(map(args), None, "argument {i} = {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_converts_wheel_notches_to_logical_pixels() {
+        assert_eq!(scroll_to_axis(0.0, 1.0, true), Some((0.0, 10.0)));
+        assert_eq!(scroll_to_axis(-0.5, 2.0, true), Some((-5.0, 20.0)));
+        assert_eq!(scroll_to_axis(3.5, -7.0, false), Some((3.5, -7.0)));
+        for is_wheel in [true, false] {
+            assert_eq!(scroll_to_axis(0.0, 0.0, is_wheel), None);
+            assert_eq!(scroll_to_axis(f64::NAN, 1.0, is_wheel), None);
+            assert_eq!(scroll_to_axis(1.0, f64::INFINITY, is_wheel), None);
+        }
+        assert_eq!(scroll_to_axis(f64::MAX, 0.0, true), None);
+    }
+
+    #[test]
+    fn held_input_owes_a_release_for_everything_still_pressed() {
+        let button = |button, pressed| InputEvent::PointerButton { button, pressed };
+        let key = |keycode, pressed| InputEvent::KeyboardKey { keycode, pressed };
+        let mut held = HeldInput::default();
+
+        // A release without a press that was sent is not passed on.
+        assert!(!held.observe(&button(0x110, false)));
+        assert!(!held.observe(&key(30, false)));
+
+        assert!(held.observe(&key(42, true)));
+        assert!(held.observe(&button(0x110, true)));
+        assert!(held.observe(&key(30, true)));
+        // Auto-repeat is passed on, but owes only one release.
+        assert!(held.observe(&key(30, true)));
+        // Motion and scroll are never held.
+        assert!(held.observe(&InputEvent::PointerAxis { dx: 0.0, dy: 10.0 }));
+        assert_eq!(
+            held.owed_releases(),
+            vec![key(30, false), button(0x110, false), key(42, false)]
+        );
+
+        assert!(held.observe(&button(0x110, false)));
+        assert!(!held.observe(&button(0x110, false)));
+        assert_eq!(held.owed_releases(), vec![key(30, false), key(42, false)]);
+
+        held.clear();
+        assert!(held.owed_releases().is_empty());
+        assert!(!held.observe(&key(30, false)));
     }
 }
