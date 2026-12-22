@@ -23,9 +23,9 @@ Invalid hex, a node id that is not 32 bytes, or a bad address is rejected.
 
 ## Running the check
 
-1. On a machine with a reachable address, run any daemon node and note its
-   node id (`LiveRendezvousNode::node_id`) and bound address; this is the
-   bootstrap peer. Open its UDP port.
+1. On a machine with a public address, start a bootstrap node as described
+   in [bootstrap-node.md](bootstrap-node.md). It prints the
+   `TUNA_REMOTE_BOOTSTRAP` value for the next steps.
 2. On machine A (inside the Flatpak: `flatpak run --env=... <app-id>`, or via
    `flatpak run --command=sh`), run the sharer:
 

@@ -54,6 +54,15 @@ pub enum BoundaryError {
     #[error("invalid bootstrap peer: {0}")]
     InvalidBootstrap(String),
 
+    #[error(
+        "no bootstrap node is set, so this computer cannot find the other one. \
+         Set TUNA_REMOTE_BOOTSTRAP to <node id>@<ip:port> of a bootstrap node"
+    )]
+    NoBootstrap,
+
+    #[error("port {0} is not available")]
+    PortUnavailable(u16),
+
     #[error("invalid relay URL: {0}")]
     InvalidRelay(String),
 

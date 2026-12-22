@@ -857,6 +857,14 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                 }
                 Some(SharerCommand::Connect(_)) => {}
             },
+            () = portal.session_ended(), if sess.portal_grant.is_some() => {
+                capture.stop();
+                let _ = ev.send(SharerEvent::Failed("Screen sharing was stopped by the desktop.".into()));
+                video.stop();
+                let result = sess.revoke("desktop ended screen sharing").await.map_err(err);
+                goodbye = Some(Goodbye::new(true, "desktop ended screen sharing"));
+                break result;
+            }
             pkt = capture.recv() => {
                 if matches!(
                     sess.state_machine.state(),
@@ -880,10 +888,16 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                 }
                 // Input is gated by the daemon itself (dropped unless CONTROLLING).
                 Ok(ControlMessage::Input(e)) => {
-                    if input_notices.allow(Instant::now()) {
+                    // The helper can cause both events with every message.
+                    let notify = input_notices.allow(Instant::now());
+                    if notify {
                         let _ = ev.send(SharerEvent::RemoteInputReceived);
                     }
-                    let _ = sess.handle_remote_input(e).await;
+                    if let Err(e) = sess.handle_remote_input(e).await {
+                        if notify {
+                            let _ = ev.send(SharerEvent::Failed(format!("Remote control failed: {e}")));
+                        }
+                    }
                 }
                 Ok(ControlMessage::SessionEnd { .. }) => {
                     capture.stop();

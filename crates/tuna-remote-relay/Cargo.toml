@@ -5,7 +5,19 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Tuna Remote relay: iroh relay plus discovery rendezvous (deferred — the first release uses iroh's public relays)"
+rust-version.workspace = true
+description = "Tuna Remote bootstrap node: the fixed point where a helper and a sharer find each other"
+
+[[bin]]
+name = "tuna-remote-bootstrap"
+path = "src/main.rs"
 
 [dependencies]
 tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }
+
+hex.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true

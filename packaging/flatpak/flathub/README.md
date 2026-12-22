@@ -12,7 +12,12 @@ On every release, bump `tag` and `commit` here and regenerate `cargo-sources.jso
 - Run two installed `org.tunaos.Remote` Flatpaks on a live GNOME Wayland session and
   verify the RemoteDesktop/ScreenCast portals, PipeWire H.264 capture, libei input and
   mid-revoke cleanup.
-- File the Flathub submission.
+- File the Flathub submission, but only after all of these hold:
+  - the security review gate (#14,
+    [docs/security-review-gate.md](../../../docs/security-review-gate.md)) is closed;
+  - the attended test above passes;
+  - `tag` and `commit` in the manifest point at a release that contains `--live`, which
+    v0.1.0 does not.
 
 - Follow [docs/manual-attended-flow.md](../../../docs/manual-attended-flow.md) and launch both
   Flatpaks with `--live` (or `TUNA_REMOTE_LIVE=1`); without it the app runs on mocks.

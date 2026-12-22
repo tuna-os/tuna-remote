@@ -15,8 +15,9 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
 ignore = [
     # Transitive via p2panda-core 0.8.3 / p2panda-encryption 0.8.3 (curve25519-dalek 4.1.3).
-    # Affects only the opt-in AVX-512 backend, which Tuna Remote does not enable.
-    # Tracked for upgrade when p2panda 0.9+ drops curve25519-dalek 4.x (#14).
+    # In 4.1.3 the faulty AVX-512 code is compiled in by every *nightly* build and used on
+    # CPUs that have it. Stable compilers leave it out, and CI and the Flatpak use stable.
+    # The main branch of p2panda already needs curve25519-dalek 5.1.0; a release is missing (#24).
     "RUSTSEC-2026-0620",
 ]
 

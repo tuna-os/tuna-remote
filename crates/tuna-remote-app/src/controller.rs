@@ -16,7 +16,7 @@ use tuna_remote_protocol::{
 };
 
 pub const VIEW_CONSENT_TITLE: &str = "Let this person see your screen?";
-pub const VIEW_CONSENT_BODY: &str = "They will only see your screen and chat with you. They cannot move your mouse or type unless you approve a second request.";
+pub const VIEW_CONSENT_BODY: &str = "They will only see your screen and chat with you. They cannot move your mouse or type unless you approve a second request.\n\nThe system asks next what to share. Turn on “Allow Remote Interaction” there if you may want to give control later.";
 
 pub const CONTROL_CONSENT_TITLE: &str = "Let this person control your mouse and keyboard?";
 pub const CONTROL_CONSENT_BODY: &str = "They will be able to click and type on your desktop. You can click End Session at any time to stop immediately.";
@@ -60,6 +60,76 @@ pub fn format_countdown(remaining_ms: u64) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins:02}:{secs:02}")
+}
+
+/// Map a point on the viewer widget to normalized `[0, 1]` coordinates of a video
+/// frame drawn scaled-to-fit and centred (`ContentFit::Contain`).
+///
+/// Returns `None` in the letterbox/pillarbox bars, and for non-finite input or
+/// sizes that are not positive.
+pub fn viewer_point_to_norm(
+    x: f64,
+    y: f64,
+    widget_w: f64,
+    widget_h: f64,
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<(f64, f64)> {
+    let valid_size = |v: f64| v.is_finite() && v > 0.0;
+    if !(x.is_finite() && y.is_finite())
+        || ![widget_w, widget_h, frame_w, frame_h]
+            .into_iter()
+            .all(valid_size)
+    {
+        return None;
+    }
+    let scale = (widget_w / frame_w).min(widget_h / frame_h);
+    let (image_w, image_h) = (frame_w * scale, frame_h * scale);
+    let x_norm = (x - (widget_w - image_w) / 2.0) / image_w;
+    let y_norm = (y - (widget_h - image_h) / 2.0) / image_h;
+    let on_image = |v: &f64| (0.0..=1.0).contains(v);
+    (on_image(&x_norm) && on_image(&y_norm)).then_some((x_norm, y_norm))
+}
+
+/// Translate a GDK mouse button number to its Linux evdev code (`BTN_*`).
+pub fn gdk_button_to_evdev(button: u32) -> Option<u32> {
+    match button {
+        1 => Some(0x110), // BTN_LEFT
+        2 => Some(0x112), // BTN_MIDDLE
+        3 => Some(0x111), // BTN_RIGHT
+        8 => Some(0x113), // BTN_SIDE
+        9 => Some(0x114), // BTN_EXTRA
+        _ => None,
+    }
+}
+
+/// Unit of a scroll delta; mirrors `gdk::ScrollUnit` without depending on GTK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDeltaUnit {
+    /// Mouse wheel detents.
+    Wheel,
+    /// Logical pixels (touchpads).
+    Surface,
+}
+
+/// Logical pixels sent for one wheel detent.
+const WHEEL_STEP_PX: f64 = 10.0;
+
+/// Largest scroll distance forwarded for a single event, per axis.
+pub const MAX_SCROLL_PX: f64 = 1000.0;
+
+/// Convert GDK scroll deltas to `InputEvent::PointerAxis` `(dx, dy)`: logical
+/// pixels, positive = right/down. `None` when there is nothing valid to send.
+pub fn scroll_to_axis(dx: f64, dy: f64, unit: ScrollDeltaUnit) -> Option<(f64, f64)> {
+    if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
+        return None;
+    }
+    let factor = match unit {
+        ScrollDeltaUnit::Wheel => WHEEL_STEP_PX,
+        ScrollDeltaUnit::Surface => 1.0,
+    };
+    let px = |delta: f64| (delta * factor).clamp(-MAX_SCROLL_PX, MAX_SCROLL_PX);
+    Some((px(dx), px(dy)))
 }
 
 /// Helper-side UI state machine (`#7`).
@@ -427,5 +497,86 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("portal closure could not be verified"));
+    }
+
+    #[test]
+    fn viewer_point_maps_exact_fit_and_corners() {
+        // Same aspect ratio: the image fills the widget.
+        let at = |x, y| viewer_point_to_norm(x, y, 640.0, 360.0, 1920.0, 1080.0);
+        assert_eq!(at(0.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(at(640.0, 360.0), Some((1.0, 1.0)));
+        assert_eq!(at(640.0, 0.0), Some((1.0, 0.0)));
+        assert_eq!(at(320.0, 90.0), Some((0.5, 0.25)));
+        assert_eq!(at(-1.0, 10.0), None);
+        assert_eq!(at(10.0, 361.0), None);
+    }
+
+    #[test]
+    fn viewer_point_excludes_pillarbox_and_letterbox_bars() {
+        // Square frame in a wide widget: drawn 100x100 at x = 50..150.
+        let pillar = |x, y| viewer_point_to_norm(x, y, 200.0, 100.0, 50.0, 50.0);
+        assert_eq!(pillar(50.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(pillar(150.0, 100.0), Some((1.0, 1.0)));
+        assert_eq!(pillar(75.0, 50.0), Some((0.25, 0.5)));
+        assert_eq!(pillar(49.0, 50.0), None);
+        assert_eq!(pillar(151.0, 50.0), None);
+
+        // Wide frame in a square widget: drawn 100x50 at y = 25..75.
+        let letter = |x, y| viewer_point_to_norm(x, y, 100.0, 100.0, 400.0, 200.0);
+        assert_eq!(letter(0.0, 25.0), Some((0.0, 0.0)));
+        assert_eq!(letter(100.0, 75.0), Some((1.0, 1.0)));
+        assert_eq!(letter(50.0, 50.0), Some((0.5, 0.5)));
+        assert_eq!(letter(50.0, 24.0), None);
+        assert_eq!(letter(50.0, 76.0), None);
+    }
+
+    #[test]
+    fn viewer_point_rejects_bad_sizes_and_non_finite_input() {
+        let good = [10.0, 10.0, 100.0, 100.0, 100.0, 100.0];
+        let map = |a: [f64; 6]| viewer_point_to_norm(a[0], a[1], a[2], a[3], a[4], a[5]);
+        assert!(map(good).is_some());
+        for i in 0..good.len() {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut args = good;
+                args[i] = bad;
+                assert_eq!(map(args), None, "arg {i} = {bad}");
+            }
+        }
+        for i in 2..good.len() {
+            for bad in [0.0, -100.0] {
+                let mut args = good;
+                args[i] = bad;
+                assert_eq!(map(args), None, "arg {i} = {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn gdk_buttons_map_to_evdev_codes() {
+        assert_eq!(gdk_button_to_evdev(1), Some(0x110));
+        assert_eq!(gdk_button_to_evdev(2), Some(0x112));
+        assert_eq!(gdk_button_to_evdev(3), Some(0x111));
+        assert_eq!(gdk_button_to_evdev(8), Some(0x113));
+        assert_eq!(gdk_button_to_evdev(9), Some(0x114));
+        for unknown in [0, 4, 5, 6, 7, 10, u32::MAX] {
+            assert_eq!(gdk_button_to_evdev(unknown), None);
+        }
+    }
+
+    #[test]
+    fn scroll_deltas_scale_by_unit_and_are_bounded() {
+        use ScrollDeltaUnit::{Surface, Wheel};
+        assert_eq!(scroll_to_axis(0.0, 1.0, Wheel), Some((0.0, 10.0)));
+        assert_eq!(scroll_to_axis(-0.5, 0.0, Wheel), Some((-5.0, 0.0)));
+        assert_eq!(scroll_to_axis(3.5, -7.25, Surface), Some((3.5, -7.25)));
+        for unit in [Wheel, Surface] {
+            assert_eq!(scroll_to_axis(0.0, 0.0, unit), None);
+            assert_eq!(scroll_to_axis(f64::NAN, 1.0, unit), None);
+            assert_eq!(scroll_to_axis(1.0, f64::INFINITY, unit), None);
+            assert_eq!(
+                scroll_to_axis(1e300, -1e300, unit),
+                Some((MAX_SCROLL_PX, -MAX_SCROLL_PX))
+            );
+        }
     }
 }
