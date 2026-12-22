@@ -100,6 +100,9 @@ pub mod gst_pipeline {
     }
 
     /// Build a GStreamer H.264 decoder pipeline producing RGBA frames for GTK4.
+    ///
+    /// The size limit applies to what the stream itself says, before anything is decoded:
+    /// the size in [`VideoFramePacket`] is only the sender's claim.
     pub fn build_h264_decode_pipeline() -> Result<(gst::Pipeline, AppSrc, AppSink), MediaError> {
         init_gstreamer()?;
         let decoder = if gst::ElementFactory::find("vah264dec").is_some() {
@@ -108,7 +111,7 @@ pub mod gst_pipeline {
             "avdec_h264"
         };
         let desc = format!(
-            "appsrc name=src is-live=true format=time ! h264parse ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=false max-buffers=2 drop=true",
+            "appsrc name=src is-live=true format=time ! h264parse ! video/x-h264,width=[1,7680],height=[1,4320] ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=false max-buffers=2 drop=true",
             decoder
         );
         let elem = gst::parse::launch(&desc).map_err(|e| MediaError::Pipeline(e.to_string()))?;
@@ -367,5 +370,67 @@ mod tests {
         drop(capture);
         let (_, cur, _) = pipeline.state(gstreamer::ClockTime::from_mseconds(500));
         assert_eq!(cur, gstreamer::State::Null);
+    }
+
+    /// Encode a few test frames of the given size and count what the decoder returns.
+    #[cfg(feature = "media-gst")]
+    fn decoded_frames(width: u32, height: u32) -> Option<usize> {
+        use gst_pipeline::{build_h264_decode_pipeline, init_gstreamer};
+        use gstreamer::prelude::*;
+        init_gstreamer().unwrap();
+        for e in ["videotestsrc", "x264enc", "h264parse", "avdec_h264"] {
+            if gstreamer::ElementFactory::find(e).is_none() {
+                eprintln!("skipping: GStreamer element {e} unavailable");
+                return None;
+            }
+        }
+        let wait = gstreamer::ClockTime::from_seconds(20);
+        let enc = gstreamer::parse::launch(&format!(
+            "videotestsrc num-buffers=3 ! video/x-raw,width={width},height={height} ! videoconvert \
+             ! x264enc tune=zerolatency speed-preset=ultrafast \
+             ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+        let enc_sink = enc
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        enc.set_state(gstreamer::State::Playing).unwrap();
+        let (dec, src, sink) = build_h264_decode_pipeline().unwrap();
+        sink.set_property("drop", false);
+        sink.set_property("max-buffers", 0u32);
+        dec.set_state(gstreamer::State::Playing).unwrap();
+        while let Some(sample) = enc_sink.try_pull_sample(wait) {
+            let bytes = sample.buffer().unwrap().map_readable().unwrap().to_vec();
+            let _ = src.push_buffer(gstreamer::Buffer::from_slice(bytes));
+        }
+        let _ = src.end_of_stream();
+        let mut frames = 0;
+        while sink
+            .try_pull_sample(gstreamer::ClockTime::from_seconds(3))
+            .is_some()
+        {
+            frames += 1;
+        }
+        enc.set_state(gstreamer::State::Null).unwrap();
+        dec.set_state(gstreamer::State::Null).unwrap();
+        Some(frames)
+    }
+
+    #[cfg(feature = "media-gst")]
+    #[test]
+    fn decoder_refuses_a_stream_larger_than_the_size_limit() {
+        if let Some(n) = decoded_frames(640, 360) {
+            assert_eq!(n, 3);
+        }
+        if let Some(n) = decoded_frames(8192, 256) {
+            assert_eq!(
+                n, 0,
+                "the stream's own size must be checked, not the packet's claim"
+            );
+        }
     }
 }

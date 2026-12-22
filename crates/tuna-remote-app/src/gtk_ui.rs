@@ -23,7 +23,9 @@ use tuna_remote_daemon::discovery::{
 };
 use tuna_remote_daemon::portal::{AshpdPortalBackend, MockPortalBackend, PortalBackend};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
-use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
+use tuna_remote_daemon::transport::{
+    AuthenticatedChannel, ReceivedVideoFrame, RelayPolicy, SessionEndpoint,
+};
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
 use tuna_remote_daemon::{default_bootstrap, default_relays, LiveNodeConfig, LiveRendezvousNode};
 use tuna_remote_protocol::{
@@ -306,11 +308,12 @@ struct FrameDecoder {
 }
 
 impl FrameDecoder {
-    fn new() -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<DecodedFrame>), String> {
+    fn new() -> Result<(Self, tokio::sync::mpsc::Receiver<DecodedFrame>), String> {
         use gstreamer::prelude::*;
         let (pipeline, src, sink) =
             gst_pipeline::build_h264_decode_pipeline().map_err(|e| e.to_string())?;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // Decoded frames are large. If the UI falls behind, skip some.
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
         sink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
@@ -335,12 +338,14 @@ impl FrameDecoder {
                     if map.len() < w * h * 4 {
                         return Err(gstreamer::FlowError::Error);
                     }
-                    let _ = tx.send(DecodedFrame {
-                        width: w as u32,
-                        height: h as u32,
-                        stride: w * 4,
-                        rgba: map.as_slice().to_vec(),
-                    });
+                    if let Ok(slot) = tx.try_reserve() {
+                        slot.send(DecodedFrame {
+                            width: w as u32,
+                            height: h as u32,
+                            stride: w * 4,
+                            rgba: map.as_slice().to_vec(),
+                        });
+                    }
                     Ok(gstreamer::FlowSuccess::Ok)
                 })
                 .build(),
@@ -351,10 +356,12 @@ impl FrameDecoder {
         Ok((Self { pipeline, src }, rx))
     }
 
-    fn push(&self, pkt: &VideoFramePacket) {
-        let mut buf = gstreamer::Buffer::from_slice(pkt.h264_au.clone());
+    /// The frame counts against the receive budget until the decoder releases it.
+    fn push(&self, pkt: ReceivedVideoFrame) {
+        let pts = gstreamer::ClockTime::from_useconds(pkt.pts_us);
+        let mut buf = gstreamer::Buffer::from_slice(pkt);
         if let Some(b) = buf.get_mut() {
-            b.set_pts(gstreamer::ClockTime::from_useconds(pkt.pts_us));
+            b.set_pts(pts);
         }
         let _ = self.src.push_buffer(buf);
     }
@@ -681,7 +688,7 @@ fn wire_bridges<P, B>(
             while let Some(ev) = hev.recv().await {
                 let mut m = hm.borrow_mut();
                 apply_helper_event(&mut m, &ev);
-                match &ev {
+                match ev {
                     HelperEvent::CodeIssued { session_id, code } => {
                         *decode_failed.borrow_mut() = false;
                         w.helper_code_label.set_text(&code.formatted());
