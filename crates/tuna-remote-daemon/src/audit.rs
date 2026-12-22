@@ -331,73 +331,6 @@ mod tests {
         assert!(store.list_sessions().unwrap().is_empty());
     }
 
-    /// A path in a new directory, removed at the end.
-    struct TempStore(std::path::PathBuf);
-    impl TempStore {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("tuna-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-        fn db(&self) -> std::path::PathBuf {
-            self.0.join("audit.db")
-        }
-    }
-    impl Drop for TempStore {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn only_the_user_can_read_the_store_even_if_it_existed_with_open_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let t = TempStore::new("perm");
-        std::fs::write(t.db(), b"").unwrap();
-        std::fs::set_permissions(t.db(), std::fs::Permissions::from_mode(0o644)).unwrap();
-        let store = LocalAuditStore::open_path(&t.db()).unwrap();
-        store.append_event(&two_event_log("sr-PERM")[0]).unwrap();
-        let mut files = 0;
-        for f in std::fs::read_dir(&t.0).unwrap() {
-            let f = f.unwrap();
-            let mode = f.metadata().unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{:?}", f.file_name());
-            files += 1;
-        }
-        assert!(files > 1, "the journal must be covered too");
-    }
-
-    #[test]
-    fn opening_the_store_deletes_sessions_past_the_retention_period() {
-        let t = TempStore::new("prune");
-        let now = crate::session::now_unix_ms();
-        let event_at = |sid: &str, ts: u64| {
-            SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate())
-                .append(
-                    ts,
-                    SessionEventPayload::CodeIssued {
-                        session_id: sid.into(),
-                        expires_at: ts + 600_000,
-                    },
-                )
-                .unwrap()
-        };
-        let store = LocalAuditStore::open_path(&t.db()).unwrap();
-        store
-            .append_event(&event_at("sr-31DAYS", now - 31 * MS_PER_DAY))
-            .unwrap();
-        store
-            .append_event(&event_at("sr-29DAYS", now - 29 * MS_PER_DAY))
-            .unwrap();
-        drop(store);
-        let left = LocalAuditStore::open_path(&t.db())
-            .unwrap()
-            .list_sessions()
-            .unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].session_id, "sr-29DAYS");
-    }
-
     fn two_event_log(sid: &str) -> Vec<SessionEvent> {
         let mut log = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
         let a = log
@@ -537,5 +470,72 @@ mod tests {
         let sc = LocalAuditStore::open_in_memory().unwrap();
         assert!(sc.sync_peer_events(sid, &[bad]).is_err());
         assert!(sc.load_verified(sid).unwrap().is_empty());
+    }
+
+    /// A path in a new directory, removed at the end.
+    struct TempStore(std::path::PathBuf);
+    impl TempStore {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tuna-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn db(&self) -> std::path::PathBuf {
+            self.0.join("audit.db")
+        }
+    }
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_the_user_can_read_the_store_even_if_it_existed_with_open_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempStore::new("perm");
+        std::fs::write(t.db(), b"").unwrap();
+        std::fs::set_permissions(t.db(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = LocalAuditStore::open_path(&t.db()).unwrap();
+        store.append_event(&two_event_log("sr-PERM")[0]).unwrap();
+        let mut files = 0;
+        for f in std::fs::read_dir(&t.0).unwrap() {
+            let f = f.unwrap();
+            let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{:?}", f.file_name());
+            files += 1;
+        }
+        assert!(files > 1, "the journal must be covered too");
+    }
+
+    #[test]
+    fn opening_the_store_deletes_sessions_past_the_retention_period() {
+        let t = TempStore::new("prune");
+        let now = crate::session::now_unix_ms();
+        let event_at = |sid: &str, ts: u64| {
+            SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate())
+                .append(
+                    ts,
+                    SessionEventPayload::CodeIssued {
+                        session_id: sid.into(),
+                        expires_at: ts + 600_000,
+                    },
+                )
+                .unwrap()
+        };
+        let store = LocalAuditStore::open_path(&t.db()).unwrap();
+        store
+            .append_event(&event_at("sr-31DAYS", now - 31 * MS_PER_DAY))
+            .unwrap();
+        store
+            .append_event(&event_at("sr-29DAYS", now - 29 * MS_PER_DAY))
+            .unwrap();
+        drop(store);
+        let left = LocalAuditStore::open_path(&t.db())
+            .unwrap()
+            .list_sessions()
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].session_id, "sr-29DAYS");
     }
 }
