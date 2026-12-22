@@ -36,3 +36,5 @@ gstreamer-app = { workspace = true, optional = true }
 
 [dev-dependencies]
 iroh = { workspace = true, features = ["test-utils"] }
+iroh-relay = { workspace = true, features = ["server"] }
+tracing-subscriber.workspace = true

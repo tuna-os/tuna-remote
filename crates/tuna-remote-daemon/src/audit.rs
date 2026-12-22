@@ -399,7 +399,7 @@ mod tests {
         };
         let cfg = LiveNodeConfig {
             bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
-            bootstrap: vec![],
+            ..LiveNodeConfig::default()
         };
         let na = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let peer = BootstrapPeer {

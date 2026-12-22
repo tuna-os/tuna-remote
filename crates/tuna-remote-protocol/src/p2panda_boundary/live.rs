@@ -32,6 +32,7 @@ use super::{BoundaryError, ConfidentialTopic};
 use crate::pairing::PeerRole;
 use crate::record::SessionEvent;
 use crate::signaling::SetupMessage;
+use crate::wire::DEFAULT_PUBLIC_RELAYS;
 
 const TAG_REQUEST: u8 = 1;
 const TAG_BLOB: u8 = 2;
@@ -109,12 +110,24 @@ pub fn default_bootstrap() -> Result<Vec<BootstrapPeer>, BoundaryError> {
     )
 }
 
+/// The public relays from [`DEFAULT_PUBLIC_RELAYS`], for [`LiveNodeConfig::relays`].
+pub fn default_relays() -> Vec<String> {
+    DEFAULT_PUBLIC_RELAYS
+        .iter()
+        .map(|u| (*u).to_owned())
+        .collect()
+}
+
 /// Configuration for [`LiveRendezvousNode::spawn`].
 #[derive(Clone, Debug, Default)]
 pub struct LiveNodeConfig {
     /// Local bind address (`None` binds all interfaces on random ports).
     pub bind_v4: Option<std::net::Ipv4Addr>,
     pub bootstrap: Vec<BootstrapPeer>,
+    /// iroh relay URLs. Without one, a node behind a router cannot be reached, so two
+    /// computers on different networks never join the same overlay. Empty means direct
+    /// connections only (tests, one network). See [`default_relays`].
+    pub relays: Vec<String>,
 }
 
 struct Holder {
@@ -137,6 +150,14 @@ impl LiveRendezvousNode {
         let signing_key = SigningKey::generate();
         let node_id = signing_key.verifying_key();
         let log_key = signing_key.clone();
+        let relays = config
+            .relays
+            .iter()
+            .map(|raw| {
+                raw.parse::<iroh::RelayUrl>()
+                    .map_err(|e| BoundaryError::InvalidRelay(format!("{raw}: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let address_book = AddressBook::builder().spawn().await.map_err(net_err)?;
         for peer in &config.bootstrap {
             let id =
@@ -151,6 +172,9 @@ impl LiveRendezvousNode {
         let mut builder = Endpoint::builder(address_book.clone())
             .network_id(ConfidentialTopic::network_id())
             .signing_key(signing_key);
+        for url in relays {
+            builder = builder.relay_url(url);
+        }
         if let Some(ip) = config.bind_v4 {
             builder = builder.config(IrohConfig {
                 bind_ip_v4: ip,
@@ -485,7 +509,7 @@ mod tests {
     async fn two_loopback_nodes_exchange_blob_and_revoke() {
         let cfg = LiveNodeConfig {
             bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
-            bootstrap: vec![],
+            ..LiveNodeConfig::default()
         };
         let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let addr = a.bound_addrs().await.unwrap()[0];
@@ -528,7 +552,7 @@ mod tests {
         use crate::pairing::{compute_session_proof, verify_session_proof};
         let cfg = LiveNodeConfig {
             bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
-            bootstrap: vec![],
+            ..LiveNodeConfig::default()
         };
         let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let peer = BootstrapPeer {
@@ -636,7 +660,7 @@ mod tests {
         use crate::record::verify_event_chain;
         let cfg = LiveNodeConfig {
             bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
-            bootstrap: vec![],
+            ..LiveNodeConfig::default()
         };
         let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let peer = BootstrapPeer {
@@ -684,6 +708,23 @@ mod tests {
         );
         assert!(matches!(a_res, Err(BoundaryError::SyncTimeout)));
         assert!(matches!(c_res, Err(BoundaryError::SyncTimeout)));
+    }
+
+    #[tokio::test]
+    async fn bad_relay_url_is_refused_and_default_relays_parse() {
+        let res = LiveRendezvousNode::spawn(LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            relays: vec!["not a url".into()],
+            ..LiveNodeConfig::default()
+        })
+        .await;
+        assert!(matches!(res, Err(BoundaryError::InvalidRelay(_))));
+
+        let relays = default_relays();
+        assert_eq!(relays.len(), DEFAULT_PUBLIC_RELAYS.len());
+        for url in relays {
+            url.parse::<iroh::RelayUrl>().unwrap();
+        }
     }
 
     #[test]

@@ -294,8 +294,8 @@ daemon is in and what the user sees.
    `DEFAULT_MVP` to `LOW_SPEC_FALLBACK` and updates these docs and the
    pinned test vectors.
 3. **Endpoint key rotation (#4).** **Fresh iroh endpoint key per
-   session.** Prevents relay correlation across sessions; UI verifies
-   identity via `session_id` + endpoint fingerprint.
+   session.** A relay cannot link sessions by endpoint ID; it still sees
+   IP addresses (`security-model.md` §3). The UI verifies identity via `session_id` + endpoint fingerprint.
 4. **Media choice (#5).** **Direct H.264 over iroh QUIC streams +
    compact CBOR input stream** for v1 (avoids IronRDP attack surface
    while clipboard/touch are deferred on `tuna-desktop#358`).

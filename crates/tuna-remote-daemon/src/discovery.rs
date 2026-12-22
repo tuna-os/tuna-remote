@@ -314,7 +314,7 @@ mod tests {
     async fn p2panda_net_rendezvous_pairs_two_local_nodes() {
         let cfg = LiveNodeConfig {
             bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
-            bootstrap: vec![],
+            ..LiveNodeConfig::default()
         };
         let helper_node = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let addr = helper_node.bound_addrs().await.unwrap()[0];
@@ -371,6 +371,7 @@ mod tests {
         let node = LiveRendezvousNode::spawn(LiveNodeConfig {
             bind_v4: None,
             bootstrap,
+            relays: tuna_remote_protocol::p2panda_boundary::live::default_relays(),
         })
         .await
         .unwrap();

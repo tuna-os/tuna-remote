@@ -39,8 +39,7 @@ the security review has not happened. Checked against the code on 2026-12-22.
 | --- | --- |
 | Pairing codes, encrypted invitations, signed session log, encrypted chat, consent states | Work, with automated tests |
 | Encrypted connection between two computers (iroh) | Works, directly or through a public relay |
-| Pairing on one network | Works in `--live` mode, if you supply a bootstrap node |
-| Pairing over the internet | **Does not work** when each computer is behind its own router ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
+| Pairing, on one network or across isolated ones | Works in `--live` mode, if you supply a bootstrap node. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
 | Bootstrap node, which pairing needs | None is running, and this repository has no program to run one ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
 | Screen capture through the GNOME portal | Written, with no recorded run against a real desktop ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
 | Mouse and keyboard control | **Does not work.** The real backend discards the input ([#58](https://github.com/tuna-os/tuna-remote/issues/58)) |
@@ -91,10 +90,11 @@ via [`.github/workflows/screenshots.yml`](.github/workflows/screenshots.yml):
 ## Relay policy
 
 **First release: iroh's public relays.** Sessions that cannot connect
-directly are relayed through iroh's public relay network. A Tuna-hosted
+directly are relayed through iroh's public relay network, and an open app
+stays in contact with a relay so that the other computer can find it. A Tuna-hosted
 relay is deferred: it follows later if sessions need it. The relay only
 ever sees encrypted traffic and connection metadata (who connected to
-whom, when, for how long) — never screen content. A LAN-only mode that
+whom, from which IP address, when, for how long) — never screen content. A LAN-only mode that
 never touches a relay is planned. See `docs/security-model.md`.
 
 ## Layout
