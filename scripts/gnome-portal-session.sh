@@ -17,7 +17,18 @@ if [[ ${1:-} != --inside ]]; then
   bin=$(cargo metadata --format-version 1 --no-deps |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/examples/gnome_portal
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
+  # The portal's document store is a FUSE mount in here, and can outlive the D-Bus session
+  # for a moment. Cleaning up must not change the result of the run.
+  # shellcheck disable=SC2329 # the trap calls it
+  cleanup() {
+    for _ in $(seq 20); do
+      fusermount3 -u -z "$work/run/doc" 2>/dev/null || true
+      rm -rf --one-file-system "$work" 2>/dev/null && return
+      sleep 0.1
+    done
+    echo "warning: could not remove $work" >&2
+  }
+  trap cleanup EXIT
   logs=${GNOME_PORTAL_LOGS:-$work/logs}
   mkdir -p "$logs" "$work/home"
   mkdir -m 700 "$work/run"
