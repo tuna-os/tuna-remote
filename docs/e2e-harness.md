@@ -38,9 +38,10 @@ same portal, input, capture and session code as the app.
 | Cancel | Nothing is shared |
 | Stop from the top bar | The session ends by itself, and the revoke is confirmed |
 | The app is killed | GNOME stops showing a shared screen |
+| The app is killed while a revoke waits for the portal | GNOME stops showing a shared screen |
 
 After each session the shell must stop showing its sharing indicator. The
-workflow `gnome-lab` runs this on pull requests that touch the desktop code.
+workflow `gnome-lab` runs this on pull requests that touch the desktop code, and weekly.
 
 It does **not** cover the GTK app and its dialogs, the Flatpak sandbox, a
 helper on another computer, hardware video encoders, a locked screen, or other
@@ -76,7 +77,7 @@ asserts `relay_used == false`. Peers connect directly over local QUIC.
 | Harness design written down, with alternatives | Covered | This document |
 | Full two-guest session with per-step assertions (frames, input) | Partially covered | `full_attended_two_daemon_session_with_three_point_consent_and_revoke` (`cargo test --workspace`, job `fmt, clippy & test`). Two daemons in one process; portal consent, frames and input come from `MockPortalBackend`. The headless GNOME lane covers those three against a live portal, but with one side only. |
 | Failure cases (denied consent, locked screen, failed revoke) | Partially covered | `portal_denied_fails_loudly_and_never_opens_session`, `locked_screen_fails_loudly_and_never_opens_session`, `fault_injected_portal_failure_during_revoke_drops_connection_keys_and_fails_loudly` (mock portal). `a_locked_screen_is_reported_without_showing_the_dialog` and `locking_the_screen_while_the_dialog_is_open_stops_the_wait` run the real portal backend against a simulated desktop. A real GNOME lock screen is not covered. |
-| Kill daemon mid-revoke, nothing survives | Partially covered | `drop_mid_revoke_leaves_no_active_portal_or_control` aborts the revoke task inside the test process and checks the mock portal and QUIC channel are closed. The headless GNOME lane kills a separate process while it shares, but not in the middle of a revoke. |
+| Kill daemon mid-revoke, nothing survives | Covered for the portal | `drop_mid_revoke_leaves_no_active_portal_or_control` aborts the revoke task inside the test process and checks the mock portal and QUIC channel are closed. The headless GNOME lane kills a separate process in the middle of a revoke and checks that the desktop ends the session. |
 | Harness runs in CI | Covered (headless suite only) | Job `fmt, clippy & test` in `.github/workflows/ci.yml` |
 | Flatpak build, plus portal-mediated session between two sandboxed instances | Partially covered | Build and install: jobs `flatpak (x86_64)` and `verify & capture screenshots/video`, which run a single-instance Xvfb UI smoke test. The two-instance portal session is not covered. |
 | Empirical nested-VM feasibility and timing | Not covered | Tracked in #22 |
@@ -92,6 +93,5 @@ corral, following `tuna-desktop`'s VM proof lanes) running two sandboxed
 Flatpak instances against a local `iroh-relay`. Until it exists, the manual
 check is [manual-attended-flow.md](manual-attended-flow.md).
 
-The live two-Flatpak portal session, the separate-process
-kill-daemon-mid-revoke case, and the empirical VM timing are tracked in
-issue #22.
+The live two-Flatpak portal session and the empirical VM timing are tracked
+in issue #22.
