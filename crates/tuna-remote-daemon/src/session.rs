@@ -595,6 +595,35 @@ mod tests {
     use super::*;
     use crate::portal::MockPortalBackend;
 
+    #[test]
+    fn every_new_session_deletes_logs_past_the_retention_period() {
+        let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
+        let portal = Arc::new(MockPortalBackend::new());
+        let old_log = |sid: &str| {
+            let expires_at = 0;
+            let mut log = SessionLogBuilder::new(sid.into(), SessionIdentityKey::generate());
+            let session_id = sid.to_owned();
+            let payload = SessionEventPayload::CodeIssued {
+                session_id,
+                expires_at,
+            };
+            store
+                .append_event(&log.append(0, payload).unwrap())
+                .unwrap();
+        };
+        let stored = |sid: &str| !store.load_verified(sid).unwrap().is_empty();
+
+        old_log("sr-OLD1");
+        assert!(stored("sr-OLD1"));
+        DaemonSession::new_helper(portal.clone(), store.clone(), 1_000).unwrap();
+        assert!(!stored("sr-OLD1"));
+
+        old_log("sr-OLD2");
+        DaemonSession::new_sharer("sr-NEW".into(), [1; 32], false, portal, store.clone()).unwrap();
+        assert!(!stored("sr-OLD2"));
+        assert!(stored("sr-NEW"));
+    }
+
     #[tokio::test]
     async fn three_point_consent_blocks_input_whenever_any_point_disagrees() {
         let portal = Arc::new(MockPortalBackend::new());
