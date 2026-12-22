@@ -108,10 +108,8 @@ pub enum InputEvent {
         button: u32,
         pressed: bool,
     },
-    PointerAxis {
-        dx: f64,
-        dy: f64,
-    },
+    /// Scroll distance in logical pixels; positive `dx` = right, positive `dy` = down.
+    PointerAxis { dx: f64, dy: f64 },
     KeyboardKey {
         /// Linux evdev keycode.
         keycode: u32,
