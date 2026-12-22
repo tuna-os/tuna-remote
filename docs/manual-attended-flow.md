@@ -4,6 +4,8 @@ This runbook covers the one deferred acceptance criterion for issue #5: running 
 
 > **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). If the node or stores cannot start, the status labels show the error and the session buttons are disabled.
 
+> **Before you run this:** the live run is worth doing only once [#58](https://github.com/tuna-os/tuna-remote/issues/58) (live portal input delivery and closure check) has landed; until then the control and revoke steps cannot pass. Pairing across separate networks also needs [#18](https://github.com/tuna-os/tuna-remote/issues/18).
+
 ## 1. Prerequisites
 
 ### Machines and desktop environment
@@ -51,7 +53,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 ### Network, bootstrap, and iroh relay notes
 
 - **Outbound-only connections:** Both peers use `iroh` QUIC (`tuna-remote/v1` ALPN), trying direct P2P hole-punching first and falling back to the public iroh relays (`DEFAULT_PUBLIC_RELAYS` in `crates/tuna-remote-protocol/src/wire.rs`). No inbound router ports need to be opened on either helper or sharer.
-- **Bootstrap peers (`TUNA_REMOTE_BOOTSTRAP`):** `DEFAULT_BOOTSTRAP_PEERS` is currently empty, so live rendezvous (`P2pandaNetRendezvous`) needs at least one reachable bootstrap peer passed via `TUNA_REMOTE_BOOTSTRAP=<64-hex node id>@<ip:port>[,...]`. See [internet-pairing.md](internet-pairing.md) for format, bootstrap setup, and the standalone two-machine pairing test.
+- **Bootstrap peers (`TUNA_REMOTE_BOOTSTRAP`):** `DEFAULT_BOOTSTRAP_PEERS` is currently empty, so live rendezvous (`P2pandaNetRendezvous`) needs at least one reachable bootstrap peer passed via `TUNA_REMOTE_BOOTSTRAP=<64-hex node id>@<ip:port>[,...]`. Without one, live mode shows an error and disables pairing. [bootstrap-node.md](bootstrap-node.md) explains how to run a node; [internet-pairing.md](internet-pairing.md) has the format and the standalone two-machine pairing test.
 - Passing the environment variable into the Flatpak:
 
   ```sh
@@ -92,7 +94,7 @@ Run these steps in order with the **Helper** on the **Give Help** tab and the **
    - **Result:** `[ ] Pass  [ ] Fail`
 
 5. **Request and grant control (`VIEWING` -> `CONTROLLING`)**
-   - **Action:** On the Helper's **Give Help** tab, click **Request Mouse & Keyboard Control**. On the Sharer's second, distinct prompt (**"Let this person control your mouse and keyboard?"**), click **Allow Control**.
+   - **Action:** On the Helper's **Give Help** tab, click **Request Mouse & Keyboard Control**. The Sharer must have turned on **Allow Remote Interaction** in the system dialog of step 3; otherwise granting control fails with a message that says so. On the Sharer's second, distinct prompt (**"Let this person control your mouse and keyboard?"**), click **Allow Control**.
    - **Expected result:** Helper cannot control until this second approval completes. On approval, `grant_control_consent` calls `RemoteDesktop::connect_to_eis` to open the `libei` (`reis`) input socket, promotes the `p2panda-auth` group permission to `Write`, logs `control.granted`, sends the `"Remote control granted"` notification, and enters `CONTROLLING`. Helper status changes to `"Controlling — pointer & keyboard active (click End Session to stop)"`.
    - **Result:** `[ ] Pass  [ ] Fail`
 
