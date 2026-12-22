@@ -184,8 +184,15 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
         button: 0x110,
         pressed: true,
     };
+    let release = InputEvent::PointerButton {
+        button: 0x110,
+        pressed: false,
+    };
+    let scroll = InputEvent::PointerAxis { dx: 0.0, dy: 10.0 };
     // View-only: the helper bridge must not even forward it.
     helper.send(HelperCommand::Input(click));
+    helper.send(HelperCommand::Input(release));
+    helper.send(HelperCommand::Input(scroll));
     helper.send(HelperCommand::SendChat("sync1".into()));
     // Control messages are ordered: the next sharer event being the chat (not
     // RemoteInputReceived) proves nothing was forwarded over the wire.
@@ -205,13 +212,21 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
     ));
 
     helper.send(HelperCommand::Input(click));
+    helper.send(HelperCommand::Input(release));
+    helper.send(HelperCommand::Input(scroll));
     helper.send(HelperCommand::SendChat("sync2".into()));
-    assert!(matches!(
-        next(&mut sev).await,
-        SharerEvent::RemoteInputReceived
-    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            next(&mut sev).await,
+            SharerEvent::RemoteInputReceived
+        ));
+    }
     assert!(matches!(next(&mut sev).await, SharerEvent::Chat { .. }));
-    assert_eq!(*sharer_portal.injected_events.lock().await, vec![click]);
+    // Delivered in order, and nothing withheld while viewing was queued.
+    assert_eq!(
+        *sharer_portal.injected_events.lock().await,
+        vec![click, release, scroll]
+    );
 
     sharer.send(SharerCommand::Revoke);
 }
@@ -433,4 +448,30 @@ async fn portal_denial_ends_session_and_surfaces_portal_notice() {
         assert_denied_ends_both_sides(SharerCommand::AllowView, portal, ViewDenyKind::PortalDenied)
             .await;
     assert!(sm.failure_notice.as_deref().unwrap().contains("declined"));
+}
+
+#[tokio::test]
+async fn stopping_from_the_desktop_revokes_and_tells_both_sides() {
+    let portal = MockPortalBackend::new();
+    let (sharer, mut sev, mut hev, sstore, sid, _helper) = pair_until_prompt(portal.clone()).await;
+    sharer.send(SharerCommand::AllowView);
+    assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
+    assert!(matches!(next(&mut hev).await, HelperEvent::ViewGranted));
+
+    portal.end_from_desktop();
+    assert!(matches!(next(&mut sev).await, SharerEvent::Failed(m) if m.contains("desktop")));
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::Ended { result: Ok(()) }
+    ));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::Ended { revoked: true, .. }
+    ));
+    assert_eq!(portal.close_call_count(), 1);
+    assert!(sstore
+        .load_verified(&sid)
+        .unwrap()
+        .iter()
+        .any(|e| e.event_type == SessionEventType::SessionRevoked));
 }

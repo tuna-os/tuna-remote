@@ -23,7 +23,9 @@ use tuna_remote_daemon::discovery::{
 };
 use tuna_remote_daemon::portal::{AshpdPortalBackend, MockPortalBackend, PortalBackend};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
-use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
+use tuna_remote_daemon::transport::{
+    AuthenticatedChannel, ReceivedVideoFrame, RelayPolicy, SessionEndpoint,
+};
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
 use tuna_remote_daemon::{
     default_bootstrap, default_relays, require_bootstrap, LiveNodeConfig, LiveRendezvousNode,
@@ -40,9 +42,11 @@ use crate::bridge::{
     HelperCommand, HelperEvent, SharerBridge, SharerCommand, SharerEvent,
 };
 use crate::controller::{
-    capability_rows, format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY,
+    capability_rows, format_countdown, gdk_button_to_evdev, scroll_to_axis, viewer_point_to_norm,
+    HeldInput, HelperUiModel, ScrollDeltaUnit, SharerUiModel, CONTROL_CONSENT_BODY,
     CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
+use crate::held_keys::HeldKeys;
 
 pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live: bool) -> i32 {
     if smoke_dir.is_some() && std::env::var_os("GSK_RENDERER").is_none() {
@@ -308,11 +312,12 @@ struct FrameDecoder {
 }
 
 impl FrameDecoder {
-    fn new() -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<DecodedFrame>), String> {
+    fn new() -> Result<(Self, tokio::sync::mpsc::Receiver<DecodedFrame>), String> {
         use gstreamer::prelude::*;
         let (pipeline, src, sink) =
             gst_pipeline::build_h264_decode_pipeline().map_err(|e| e.to_string())?;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // Decoded frames are large. If the UI falls behind, skip some.
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
         sink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
@@ -337,12 +342,14 @@ impl FrameDecoder {
                     if map.len() < w * h * 4 {
                         return Err(gstreamer::FlowError::Error);
                     }
-                    let _ = tx.send(DecodedFrame {
-                        width: w as u32,
-                        height: h as u32,
-                        stride: w * 4,
-                        rgba: map.as_slice().to_vec(),
-                    });
+                    if let Ok(slot) = tx.try_reserve() {
+                        slot.send(DecodedFrame {
+                            width: w as u32,
+                            height: h as u32,
+                            stride: w * 4,
+                            rgba: map.as_slice().to_vec(),
+                        });
+                    }
                     Ok(gstreamer::FlowSuccess::Ok)
                 })
                 .build(),
@@ -353,10 +360,12 @@ impl FrameDecoder {
         Ok((Self { pipeline, src }, rx))
     }
 
-    fn push(&self, pkt: &VideoFramePacket) {
-        let mut buf = gstreamer::Buffer::from_slice(pkt.h264_au.clone());
+    /// The frame counts against the receive budget until the decoder releases it.
+    fn push(&self, pkt: ReceivedVideoFrame) {
+        let pts = gstreamer::ClockTime::from_useconds(pkt.pts_us);
+        let mut buf = gstreamer::Buffer::from_slice(pkt);
         if let Some(b) = buf.get_mut() {
-            b.set_pts(gstreamer::ClockTime::from_useconds(pkt.pts_us));
+            b.set_pts(pts);
         }
         let _ = self.src.push_buffer(buf);
     }
@@ -379,6 +388,46 @@ fn paint_frame(viewer: &gtk4::Picture, f: &DecodedFrame) {
         f.stride,
     );
     viewer.set_paintable(Some(&tex));
+}
+
+/// Pointer motion event for a point in viewer widget coordinates, or `None` when
+/// there is no frame or the point is outside the drawn image.
+fn viewer_motion_event(viewer: &gtk4::Picture, x: f64, y: f64) -> Option<InputEvent> {
+    let frame = viewer.paintable()?;
+    let (x_norm, y_norm) = viewer_point_to_norm(
+        x,
+        y,
+        f64::from(viewer.width()),
+        f64::from(viewer.height()),
+        f64::from(frame.intrinsic_width()),
+        f64::from(frame.intrinsic_height()),
+    )?;
+    Some(InputEvent::PointerMotionAbsolute { x_norm, y_norm })
+}
+
+/// Position of a GDK event (surface coordinates) in viewer widget coordinates.
+fn event_viewer_position(viewer: &gtk4::Picture, event: &gtk4::gdk::Event) -> Option<(f64, f64)> {
+    let (x, y) = event.position()?;
+    let native = viewer.native()?;
+    let (offset_x, offset_y) = native.surface_transform();
+    let in_native = gtk4::graphene::Point::new((x - offset_x) as f32, (y - offset_y) as f32);
+    let p = native.compute_point(viewer, &in_native)?;
+    Some((f64::from(p.x()), f64::from(p.y())))
+}
+
+/// Focus the viewer without the page scrolling it into view: moving the image
+/// under a held button would turn the click into a drag on the remote desktop.
+fn focus_viewer_in_place(viewer: &gtk4::Picture) {
+    let viewport = viewer
+        .ancestor(gtk4::Viewport::static_type())
+        .and_downcast::<gtk4::Viewport>();
+    if let Some(v) = &viewport {
+        v.set_scroll_to_focus(false);
+    }
+    viewer.grab_focus();
+    if let Some(v) = &viewport {
+        v.set_scroll_to_focus(true);
+    }
 }
 
 /// Wire the interactive buttons to live tokio `DaemonSession` bridges. Commands go
@@ -497,6 +546,164 @@ fn build_live_deps(rt: &tokio::runtime::Handle) -> Result<(LiveDeps, LiveDeps), 
     Ok((mk(hstore), mk(sstore)))
 }
 
+/// Attach the viewer's pointer, scroll and keyboard controllers.
+///
+/// Events reach `sink` only while `model` is CONTROLLING; anything else is dropped,
+/// never queued. `held` tracks what was sent as pressed so that it can be released.
+fn wire_viewer_input(
+    viewer: &gtk4::Picture,
+    model: &Rc<RefCell<HelperUiModel>>,
+    held: &Rc<RefCell<HeldInput>>,
+    sink: impl Fn(InputEvent) + 'static,
+) {
+    viewer.set_focusable(true);
+    // viewer_point_to_norm assumes this fit.
+    viewer.set_content_fit(gtk4::ContentFit::Contain);
+
+    // The only path to `sink`. Returns whether the event was sent.
+    let send: Rc<dyn Fn(InputEvent) -> bool> = Rc::new({
+        let model = model.clone();
+        let held = held.clone();
+        move |ev| {
+            let ok = model.borrow().can_send_input() && held.borrow_mut().observe(&ev);
+            if ok {
+                sink(ev);
+            }
+            ok
+        }
+    });
+
+    let motion = gtk4::EventControllerMotion::new();
+    motion.connect_enter({
+        let viewer = viewer.clone();
+        let model = model.clone();
+        move |_, _, _| {
+            let controlling = model.borrow().can_send_input();
+            if controlling {
+                viewer.grab_focus();
+            }
+        }
+    });
+    motion.connect_motion({
+        let viewer = viewer.clone();
+        let send = send.clone();
+        move |_, x, y| {
+            if let Some(ev) = viewer_motion_event(&viewer, x, y) {
+                send(ev);
+            }
+        }
+    });
+    viewer.add_controller(motion);
+
+    let release_held = {
+        let held = held.clone();
+        let send = send.clone();
+        move |buttons_only: bool| {
+            let owed = held.borrow().owed_releases();
+            for ev in owed {
+                if !buttons_only || matches!(ev, InputEvent::PointerButton { .. }) {
+                    send(ev);
+                }
+            }
+        }
+    };
+
+    // A legacy controller sees every press and release, including overlapping
+    // buttons; GTK's implicit grab keeps delivering them when a drag leaves the viewer.
+    let buttons = gtk4::EventControllerLegacy::new();
+    buttons.connect_event({
+        let viewer = viewer.clone();
+        let model = model.clone();
+        let send = send.clone();
+        let release_held = release_held.clone();
+        move |_, event| {
+            use gtk4::glib::Propagation;
+            let pressed = match event.event_type() {
+                gtk4::gdk::EventType::ButtonPress => true,
+                gtk4::gdk::EventType::ButtonRelease => false,
+                gtk4::gdk::EventType::GrabBroken => {
+                    // The releases will go elsewhere.
+                    release_held(true);
+                    return Propagation::Proceed;
+                }
+                _ => return Propagation::Proceed,
+            };
+            let controlling = model.borrow().can_send_input();
+            let button = event
+                .downcast_ref::<gtk4::gdk::ButtonEvent>()
+                .and_then(|e| gdk_button_to_evdev(e.button()));
+            let (true, Some(button)) = (controlling, button) else {
+                return Propagation::Proceed;
+            };
+            if pressed {
+                let Some(position) = event_viewer_position(&viewer, event)
+                    .and_then(|(x, y)| viewer_motion_event(&viewer, x, y))
+                else {
+                    return Propagation::Proceed;
+                };
+                focus_viewer_in_place(&viewer);
+                send(position);
+            }
+            // Releases are sent wherever the pointer is; `send` drops any that are not owed.
+            Propagation::from(send(InputEvent::PointerButton { button, pressed }))
+        }
+    });
+    viewer.add_controller(buttons);
+
+    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    scroll.connect_scroll({
+        let send = send.clone();
+        move |c, dx, dy| {
+            let unit = match c.unit() {
+                gtk4::gdk::ScrollUnit::Wheel => ScrollDeltaUnit::Wheel,
+                _ => ScrollDeltaUnit::Surface,
+            };
+            let sent = scroll_to_axis(dx, dy, unit)
+                .is_some_and(|(dx, dy)| send(InputEvent::PointerAxis { dx, dy }));
+            gtk4::glib::Propagation::from(sent)
+        }
+    });
+    viewer.add_controller(scroll);
+
+    let keys = gtk4::EventControllerKey::new();
+    let held_keys = Rc::new(RefCell::new(HeldKeys::default()));
+    keys.connect_key_pressed({
+        let model = model.clone();
+        let held_keys = held_keys.clone();
+        let send = send.clone();
+        move |_, _, code, _| {
+            if !model.borrow().can_send_input() {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let press = held_keys.borrow_mut().press(code);
+            if let Some(ev) = press {
+                send(ev);
+            }
+            // A repeat is not sent, but must not act on the local page either.
+            gtk4::glib::Propagation::Stop
+        }
+    });
+    keys.connect_key_released({
+        let held_keys = held_keys.clone();
+        move |_, _, code, _| {
+            let release = held_keys.borrow_mut().release(code);
+            if let Some(ev) = release {
+                send(ev);
+            }
+        }
+    });
+    viewer.add_controller(keys);
+
+    // Without focus the viewer no longer sees key releases, so nothing may stay held.
+    let focus = gtk4::EventControllerFocus::new();
+    focus.connect_leave(move |_| {
+        release_held(false);
+        // Those releases are sent; only forget the keys here.
+        held_keys.borrow_mut().release_all();
+    });
+    viewer.add_controller(focus);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wire_bridges<P, B>(
     rt: &tokio::runtime::Handle,
@@ -568,61 +775,11 @@ fn wire_bridges<P, B>(
     });
 
     // --- Viewer input controllers: forward only while CONTROLLING ---
-    w.helper_viewer.set_focusable(true);
-    let motion = gtk4::EventControllerMotion::new();
-    motion.connect_enter({
-        let viewer = w.helper_viewer.clone();
-        let hm = helper_model.clone();
-        move |_, _, _| {
-            if hm.borrow().can_send_input() {
-                viewer.grab_focus();
-            }
-        }
-    });
-    motion.connect_motion({
+    let held = Rc::new(RefCell::new(HeldInput::default()));
+    wire_viewer_input(&w.helper_viewer, helper_model, &held, {
         let helper = helper.clone();
-        let hm = helper_model.clone();
-        let viewer = w.helper_viewer.clone();
-        move |_, x, y| {
-            if !hm.borrow().can_send_input() {
-                return;
-            }
-            let (vw, vh) = (f64::from(viewer.width()), f64::from(viewer.height()));
-            if vw > 0.0 && vh > 0.0 {
-                helper.send(HelperCommand::Input(InputEvent::PointerMotionAbsolute {
-                    x_norm: (x / vw).clamp(0.0, 1.0),
-                    y_norm: (y / vh).clamp(0.0, 1.0),
-                }));
-            }
-        }
+        move |ev| helper.send(HelperCommand::Input(ev))
     });
-    w.helper_viewer.add_controller(motion);
-    let keys = gtk4::EventControllerKey::new();
-    let key_event = |helper: &Rc<HelperBridge>, hm: &Rc<RefCell<HelperUiModel>>, code, pressed| {
-        // GDK hardware keycodes are evdev + 8 (XKB offset).
-        if hm.borrow().can_send_input() && code >= 8 {
-            helper.send(HelperCommand::Input(InputEvent::KeyboardKey {
-                keycode: code - 8,
-                pressed,
-            }));
-            true
-        } else {
-            false
-        }
-    };
-    keys.connect_key_pressed({
-        let helper = helper.clone();
-        let hm = helper_model.clone();
-        move |_, _, code, _| gtk4::glib::Propagation::from(!key_event(&helper, &hm, code, true))
-    });
-    keys.connect_key_released({
-        let helper = helper.clone();
-        let hm = helper_model.clone();
-        move |_, _, code, _| {
-            key_event(&helper, &hm, code, false);
-        }
-    });
-    w.helper_viewer.add_controller(keys);
 
     // --- Sharer buttons ---
     c.sharer_connect_btn.connect_clicked({
@@ -685,7 +842,10 @@ fn wire_bridges<P, B>(
             while let Some(ev) = hev.recv().await {
                 let mut m = hm.borrow_mut();
                 apply_helper_event(&mut m, &ev);
-                match &ev {
+                if !m.can_send_input() {
+                    held.borrow_mut().clear();
+                }
+                match ev {
                     HelperEvent::CodeIssued { session_id, code } => {
                         *decode_failed.borrow_mut() = false;
                         w.helper_code_label.set_text(&code.formatted());
@@ -1623,6 +1783,9 @@ fn run_smoke_walkthrough(
     });
     app.quit();
 }
+
+#[cfg(test)]
+mod viewer_input_tests;
 
 #[cfg(test)]
 mod live_store_tests {

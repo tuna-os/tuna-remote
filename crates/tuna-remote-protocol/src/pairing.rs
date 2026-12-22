@@ -29,6 +29,9 @@ pub const PAIRING_CODE_LEN: usize = 8;
 /// Pairing code lifetime in milliseconds (10 minutes).
 pub const PAIRING_TTL_MS: u64 = 600_000;
 
+/// Length of a pairing epoch in milliseconds (1 hour); see [`pairing_epoch`].
+pub const PAIRING_EPOCH_MS: u64 = 3_600_000;
+
 /// Maximum clock skew tolerated when validating `issued_at` against local wall clock (30 seconds).
 pub const MAX_CLOCK_SKEW_MS: u64 = 30_000;
 
@@ -185,8 +188,6 @@ impl fmt::Debug for PairingCode {
 pub struct PairingKeys {
     #[zeroize(skip)]
     pub topic: [u8; 32],
-    #[zeroize(skip)]
-    pub enc_salt: [u8; 32],
     pub enc_key: [u8; 32],
 }
 
@@ -194,36 +195,44 @@ impl fmt::Debug for PairingKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingKeys")
             .field("topic", &hex::encode(self.topic))
-            .field("enc_salt", &hex::encode(self.enc_salt))
             .field("enc_key", &"[REDACTED]")
             .finish()
     }
 }
 
-/// `topic = BLAKE3("tuna-remote/v1/discovery/" || code)`
-pub fn derive_topic(code: &PairingCode) -> [u8; 32] {
+/// The hour a code belongs to: whole hours since the Unix epoch.
+pub const fn pairing_epoch(unix_ms: u64) -> u64 {
+    unix_ms / PAIRING_EPOCH_MS
+}
+
+/// The hours in which a code that is still valid at `now_ms` can have been issued, newest
+/// first. This is one hour, or two around the turn of the hour.
+pub fn pairing_epochs_at(now_ms: u64) -> Vec<u64> {
+    let newest = pairing_epoch(now_ms.saturating_add(MAX_CLOCK_SKEW_MS));
+    let oldest = pairing_epoch(now_ms.saturating_sub(PAIRING_TTL_MS));
+    (oldest..=newest).rev().collect()
+}
+
+fn labelled_hash(label: &[u8], input: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_V1.as_bytes());
-    hasher.update(b"/discovery/");
-    hasher.update(code.as_str().as_bytes());
+    hasher.update(label);
+    hasher.update(input);
     *hasher.finalize().as_bytes()
 }
 
-/// `enc_salt = BLAKE3("tuna-remote/v1/invitation-salt/" || topic)`
-pub fn derive_enc_salt(topic: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_V1.as_bytes());
-    hasher.update(b"/invitation-salt/");
-    hasher.update(topic);
-    *hasher.finalize().as_bytes()
-}
-
-/// `enc_key = Argon2id(password = code, salt = enc_salt, params, output = 32 bytes)`
-pub fn derive_enc_key(
+/// `root = Argon2id(password = code, salt = BLAKE3(domain || "/pairing-salt/" || epoch))`
+///
+/// Everything that leaves this computer is derived from `root`, never from the code
+/// itself. Peers in the discovery network can test guesses against the topic offline, and
+/// the code has only 40 bits, so each guess must cost an Argon2id run. The hour in the
+/// salt means that a table of all codes would be useless an hour later.
+fn derive_root(
     code: &PairingCode,
-    enc_salt: &[u8; 32],
+    epoch: u64,
     params: Argon2Params,
 ) -> Result<Zeroizing<[u8; 32]>, PairingError> {
+    let salt = labelled_hash(b"/pairing-salt/", &epoch.to_be_bytes());
     let argon_params = Params::new(
         params.memory_kib,
         params.time_cost,
@@ -234,23 +243,22 @@ pub fn derive_enc_key(
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut out = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(code.as_str().as_bytes(), enc_salt, out.as_mut())
+        .hash_password_into(code.as_str().as_bytes(), &salt, out.as_mut())
         .map_err(|e| PairingError::KdfFailed(e.to_string()))?;
     Ok(out)
 }
 
-/// Derive `topic`, `enc_salt`, and `enc_key` from a pairing code.
+/// Derive `topic` and `enc_key` from a pairing code and the hour it was issued in
+/// (see [`pairing_epoch`]).
 pub fn derive_pairing_keys(
     code: &PairingCode,
+    epoch: u64,
     params: Argon2Params,
 ) -> Result<PairingKeys, PairingError> {
-    let topic = derive_topic(code);
-    let enc_salt = derive_enc_salt(&topic);
-    let enc_key = derive_enc_key(code, &enc_salt, params)?;
+    let root = derive_root(code, epoch, params)?;
     Ok(PairingKeys {
-        topic,
-        enc_salt,
-        enc_key: *enc_key,
+        topic: labelled_hash(b"/discovery/", root.as_ref()),
+        enc_key: labelled_hash(b"/invitation-key/", root.as_ref()),
     })
 }
 
@@ -258,7 +266,7 @@ pub fn derive_pairing_keys(
 pub fn benchmark_argon2id(params: Argon2Params) -> Result<Duration, PairingError> {
     let code = PairingCode::from_entropy_bytes([0x12, 0x34, 0x56, 0x78, 0x9A]);
     let start = Instant::now();
-    let _ = derive_pairing_keys(&code, params)?;
+    let _ = derive_pairing_keys(&code, 0, params)?;
     Ok(start.elapsed())
 }
 
@@ -514,6 +522,9 @@ impl AttemptLimiter {
 mod tests {
     use super::*;
 
+    /// The epoch of 1_700_000_000_000 ms, the time used in these tests.
+    const EPOCH: u64 = pairing_epoch(1_700_000_000_000);
+
     #[test]
     fn crockford_parser_normalizes_and_rejects_ambiguous_chars() {
         let parsed = PairingCode::parse("7k3q-9f2m").expect("valid code");
@@ -539,29 +550,54 @@ mod tests {
     #[test]
     fn pinned_pairing_derivation_test_vectors() {
         let code = PairingCode::parse("7K3Q-9F2M").unwrap();
-        let topic = derive_topic(&code);
-        let enc_salt = derive_enc_salt(&topic);
-        let enc_key = derive_enc_key(&code, &enc_salt, Argon2Params::TEST_FAST).unwrap();
+        let keys = derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap();
+        assert_eq!(EPOCH, 472_222);
+        assert_eq!(
+            hex::encode(keys.topic),
+            "8c21ad89d3c842f40c9b328c03a1fea26a817e7141f1f46e26f2b58e1f099330"
+        );
+        assert_eq!(
+            hex::encode(keys.enc_key),
+            "b2a684a465061bb2621ac5954538c12c0cc9cc40bc4a6eba69e15b07a2e333b0"
+        );
+    }
 
-        // Pin deterministic vectors (code in -> topic, enc_salt, enc_key out).
-        assert_eq!(
-            hex::encode(topic),
-            "319df40ff37b41996913c9e756db82f78a625a0333ba8ce5299f34735359bd40"
-        );
-        assert_eq!(
-            hex::encode(enc_salt),
-            "aef74085aaede88b1ef6ac7005ee160e09b544c1f48307b9367f17d8afa25886"
-        );
-        assert_eq!(
-            hex::encode(*enc_key),
-            "48ab8c39ce65f35816b6ddbd28c88a9e72bb1d6e647ae50dcda42cd5ab00b3b7"
-        );
+    /// The topic is visible to peers in the discovery network, who can test guesses
+    /// against it. It must depend on the KDF cost, or the 40-bit code falls to a fast hash.
+    #[test]
+    fn topic_goes_through_the_slow_kdf_and_changes_every_hour() {
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let keys = derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap();
+        let costlier = Argon2Params {
+            time_cost: Argon2Params::TEST_FAST.time_cost + 1,
+            ..Argon2Params::TEST_FAST
+        };
+        let other_cost = derive_pairing_keys(&code, EPOCH, costlier).unwrap();
+        assert_ne!(keys.topic, other_cost.topic);
+        let next_hour = derive_pairing_keys(&code, EPOCH + 1, Argon2Params::TEST_FAST).unwrap();
+        assert_ne!(keys.topic, next_hour.topic);
+        assert_ne!(keys.enc_key, next_hour.enc_key);
+        assert_ne!(keys.topic, keys.enc_key);
+    }
+
+    #[test]
+    fn every_valid_code_is_covered_by_the_epochs_to_try() {
+        let hour = EPOCH * PAIRING_EPOCH_MS;
+        assert_eq!(pairing_epochs_at(hour + PAIRING_EPOCH_MS / 2), [EPOCH]);
+        assert_eq!(pairing_epochs_at(hour + 1), [EPOCH, EPOCH - 1]);
+        for now in (hour..hour + PAIRING_EPOCH_MS).step_by(10_000) {
+            let epochs = pairing_epochs_at(now);
+            assert!(epochs.len() <= 2);
+            for issued in [now - PAIRING_TTL_MS, now, now + MAX_CLOCK_SKEW_MS] {
+                assert!(epochs.contains(&pairing_epoch(issued)), "{now} {issued}");
+            }
+        }
     }
 
     #[test]
     fn invitation_roundtrip_expiry_and_single_use_rejection() {
         let code = PairingCode::parse("7K3Q-9F2M").unwrap();
-        let keys = derive_pairing_keys(&code, Argon2Params::TEST_FAST).unwrap();
+        let keys = derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap();
         let inv = InvitationPayload::new(
             encode_session_id(&[0xAB; 16]),
             [0x11; 32],
@@ -591,7 +627,7 @@ mod tests {
 
         // Wrong code fails authentication
         let wrong_code = PairingCode::parse("7K3Q-9F2N").unwrap();
-        let wrong_keys = derive_pairing_keys(&wrong_code, Argon2Params::TEST_FAST).unwrap();
+        let wrong_keys = derive_pairing_keys(&wrong_code, EPOCH, Argon2Params::TEST_FAST).unwrap();
         assert_eq!(
             decrypt_invitation(&wrong_keys, &blob, 1_700_000_005_000, None),
             Err(PairingError::DecryptFailed)
@@ -626,7 +662,7 @@ mod tests {
 
     #[test]
     fn attempt_limiter_blocks_after_five_failures() {
-        let topic = derive_topic(&PairingCode::parse("7K3Q-9F2M").unwrap());
+        let topic = [0x17; 32];
         let mut limiter = AttemptLimiter::new();
         for i in 1..=5 {
             limiter.check_allowed(&topic).unwrap();
@@ -657,7 +693,7 @@ mod tests {
 
         // Reject unsupported invitation version
         let code = PairingCode::parse("7K3Q-9F2M").unwrap();
-        let keys = derive_pairing_keys(&code, Argon2Params::TEST_FAST).unwrap();
+        let keys = derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap();
         let mut inv = InvitationPayload::new(sid, [1; 32], [2; 32], [3; 32], 1_700_000_000_000);
         inv.version = 99;
         let blob = encrypt_invitation(&keys, &inv).unwrap();
@@ -675,7 +711,7 @@ mod tests {
     #[test]
     fn tampered_or_truncated_invitation_blob_is_undecryptable() {
         let code = PairingCode::parse("7K3Q-9F2M").unwrap();
-        let keys = derive_pairing_keys(&code, Argon2Params::TEST_FAST).unwrap();
+        let keys = derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap();
         let inv = InvitationPayload::new(
             encode_session_id(&[0xAB; 16]),
             [0x11; 32],

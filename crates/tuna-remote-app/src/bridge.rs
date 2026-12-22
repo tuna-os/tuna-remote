@@ -9,7 +9,7 @@
 //! and the daemon state machines. Kept free of GTK so it is testable headless.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tuna_remote_daemon::audit::{AuditError, LocalAuditStore};
@@ -17,7 +17,8 @@ use tuna_remote_daemon::discovery::{DiscoveryService, RendezvousBackend};
 use tuna_remote_daemon::portal::{PortalBackend, PortalError};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession, SessionError};
 use tuna_remote_daemon::transport::{
-    endpoint_addr_from_bytes, AuthenticatedChannel, EndpointAddr, RelayPolicy, SessionEndpoint,
+    endpoint_addr_from_bytes, AuthenticatedChannel, EndpointAddr, ReceivedVideoFrame, RelayPolicy,
+    SessionEndpoint,
 };
 use tuna_remote_protocol::{
     Argon2Params, ControlMessage, InvitationPayload, PairingCode, SessionEndReason, SessionState,
@@ -81,7 +82,7 @@ pub enum HelperEvent {
     ViewDenied,
     /// A validated H.264 access unit from the sharer; only emitted once view
     /// consent was granted.
-    Video(VideoFramePacket),
+    Video(ReceivedVideoFrame),
     ControlResponse(bool),
     Chat {
         text: String,
@@ -225,14 +226,57 @@ pub fn delete_local_copy(store: &LocalAuditStore, session_id: &str) -> Result<bo
     store.delete_local_session(session_id)
 }
 
-/// After sending `SessionEnd`, wait briefly for the peer to hang up so it reads
-/// the message before the connection is torn down, then close.
-async fn close_after_peer_ack(chan: &mut AuthenticatedChannel) {
+/// Peer messages that reach the UI may arrive at this rate, after an initial burst. No
+/// person chats that fast, and the UI's event queue has no size limit of its own.
+const PEER_EVENTS_PER_SEC: f64 = 50.0;
+const PEER_EVENT_BURST: f64 = 200.0;
+
+/// Token bucket for messages with which the peer makes this side queue UI events.
+struct PeerEventLimit {
+    tokens: f64,
+    last: Instant,
+}
+
+impl PeerEventLimit {
+    fn new() -> Self {
+        Self {
+            tokens: PEER_EVENT_BURST,
+            last: Instant::now(),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let gained = now.duration_since(self.last).as_secs_f64() * PEER_EVENTS_PER_SEC;
+        self.tokens = (self.tokens + gained).min(PEER_EVENT_BURST);
+        self.last = now;
+        let ok = self.tokens >= 1.0;
+        if ok {
+            self.tokens -= 1.0;
+        }
+        ok
+    }
+
+    /// For messages that a well-behaved peer never sends in such numbers.
+    fn check(&mut self) -> Result<(), String> {
+        if self.allow(Instant::now()) {
+            Ok(())
+        } else {
+            Err("The other side sent too many messages.".into())
+        }
+    }
+}
+
+/// Tell the peer that the session is over, wait briefly for it to hang up so that it
+/// reads the message before the connection is torn down, then close.
+///
+/// Call this only after the local teardown: the peer decides how long it takes.
+async fn notify_end_and_close(chan: &mut AuthenticatedChannel, end: ControlMessage) {
+    let _ = chan.send_control(&end).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         while chan.recv_control().await.is_ok() {}
     })
     .await;
-    chan.close(b"session revoked");
+    chan.close(b"session ended");
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -326,16 +370,18 @@ where
     let (vtx, mut vrx) = unbounded_channel();
     chan.spawn_video_receiver(vtx);
 
-    let (revoked, error) = loop {
+    let mut limit = PeerEventLimit::new();
+    let mut ended_by_us = None;
+    let outcome: Result<(bool, Option<String>), String> = async { Ok(loop {
         tokio::select! {
             c = cmds.recv() => match c {
                 Some(HelperCommand::End) | None => {
-                    let _ = chan.send_control(&ControlMessage::SessionEnd {
+                    let error = sess.revoke("helper ended session").await.err().map(err);
+                    ended_by_us = Some(ControlMessage::SessionEnd {
                         revoked: true,
                         reason: "helper ended session".into(),
-                    }).await;
-                    close_after_peer_ack(&mut chan).await;
-                    break (true, sess.revoke("helper ended session").await.err().map(err));
+                    });
+                    break (true, error);
                 }
                 Some(HelperCommand::RequestControl) => {
                     if sess.state_machine.state() == SessionState::Viewing {
@@ -369,15 +415,18 @@ where
                     let _ = ev.send(HelperEvent::ViewGranted);
                 }
                 Ok(ControlMessage::ViewConsent { granted: false, .. }) => {
+                    limit.check()?;
                     let _ = ev.send(HelperEvent::ViewDenied);
                 }
                 Ok(ControlMessage::ControlConsent { granted }) => {
+                    limit.check()?;
                     if granted {
                         sess.state_machine.grant_control().map_err(err)?;
                     }
                     let _ = ev.send(HelperEvent::ControlResponse(granted));
                 }
                 Ok(ControlMessage::ChatSync { event }) => {
+                    limit.check()?;
                     if let Ok(text) = sess.decrypt_received_chat(&event) {
                         let _ = ev.send(HelperEvent::Chat { text, ts_ms: now_unix_ms() });
                     }
@@ -392,29 +441,26 @@ where
                     break (revoked, r.err().map(err));
                 }
                 Ok(_) => {}
-                Err(e) => {
-                    let r = sess.end_cleanly(SessionEndReason::Error).await;
-                    let _ = ev.send(HelperEvent::Failed(format!("Connection lost: {e}")));
-                    break (false, r.err().map(err));
-                }
+                Err(e) => return Err(format!("Connection lost: {e}")),
             },
         }
+    }) }
+    .await;
+    let (revoked, error) = match outcome {
+        Ok(end) => end,
+        Err(e) => {
+            chan.close(b"session error");
+            let ended = sess.end_cleanly(SessionEndReason::Error).await;
+            let _ = ev.send(HelperEvent::Failed(e));
+            (false, ended.err().map(err))
+        }
     };
-    ep.close_and_zeroize_async().await;
     let _ = ev.send(HelperEvent::Ended { revoked, error });
+    if let Some(end) = ended_by_us {
+        notify_end_and_close(&mut chan, end).await;
+    }
+    ep.close_and_zeroize_async().await;
     Ok(true)
-}
-
-async fn send_video_over_channel(
-    chan: &AuthenticatedChannel,
-    pkt: &VideoFramePacket,
-) -> Result<(), String> {
-    let mut tx = chan.open_media_sender().await.map_err(err)?;
-    AuthenticatedChannel::send_video_packet(&mut tx, pkt)
-        .await
-        .map_err(err)?;
-    let _ = tx.finish();
-    Ok(())
 }
 
 trait CaptureSlotOps {
@@ -634,17 +680,24 @@ where
         helper_endpoint: proof.sender_endpoint,
     });
 
-    let result = loop {
+    let mut video = chan.spawn_video_sender();
+    let mut limit = PeerEventLimit::new();
+    // Separate: moving the mouse is allowed to exceed the rate.
+    let mut input_notices = PeerEventLimit::new();
+    // Set when this side ends the session: what to tell the helper, after the teardown.
+    let mut ended_by_us = None;
+    let outcome: Result<Result<(), String>, String> = async { Ok(loop {
         tokio::select! {
             c = cmds.recv() => match c {
                 Some(SharerCommand::Revoke) | None => {
                     capture.stop();
-                    let _ = chan.send_control(&ControlMessage::SessionEnd {
+                    video.stop();
+                    let result = sess.revoke("sharer revoked session").await.map_err(err);
+                    ended_by_us = Some(ControlMessage::SessionEnd {
                         revoked: true,
                         reason: "sharer revoked session".into(),
-                    }).await;
-                    close_after_peer_ack(&mut chan).await;
-                    break sess.revoke("sharer revoked session").await.map_err(err);
+                    });
+                    break result;
                 }
                 Some(SharerCommand::AllowView) => match sess.grant_view_consent(None).await {
                     Ok(grant) => {
@@ -662,15 +715,19 @@ where
                             other => ViewDenyKind::Other(other.to_string()),
                         };
                         capture.stop();
+                        video.stop();
                         let _ = ev.send(SharerEvent::ViewDenied(kind));
-                        break end_after_view_denied(&mut sess, &mut chan).await;
+                        let ended = sess.end_cleanly(SessionEndReason::SharerEnded).await;
+                        ended_by_us = Some(view_denied(&mut chan).await);
+                        break ended.map_err(err);
                     }
                 },
                 Some(SharerCommand::DenyView) => {
                     let logged = sess.deny_view_consent("sharer declined").map_err(err);
                     let _ = ev.send(SharerEvent::ViewDenied(ViewDenyKind::Declined));
-                    let ended = end_after_view_denied(&mut sess, &mut chan).await;
-                    break logged.and(ended);
+                    let ended = sess.end_cleanly(SessionEndReason::SharerEnded).await;
+                    ended_by_us = Some(view_denied(&mut chan).await);
+                    break logged.and(ended.map_err(err));
                 }
                 Some(SharerCommand::GrantControl) => match sess.grant_control_consent().await {
                     Ok(()) => {
@@ -699,75 +756,99 @@ where
                         sess.state_machine.state(),
                         SessionState::Viewing | SessionState::Controlling
                     ) {
-                        send_video_over_channel(&chan, &pkt).await?;
+                        video.send(pkt);
                     }
                 }
                 Some(SharerCommand::Connect(_)) => {}
             },
+            () = portal.session_ended(), if sess.portal_grant.is_some() => {
+                capture.stop();
+                let _ = ev.send(SharerEvent::Failed("Screen sharing was stopped by the desktop.".into()));
+                video.stop();
+                let result = sess.revoke("desktop ended screen sharing").await.map_err(err);
+                ended_by_us = Some(ControlMessage::SessionEnd {
+                    revoked: true,
+                    reason: "desktop ended screen sharing".into(),
+                });
+                break result;
+            }
             pkt = capture.recv() => {
                 if matches!(
                     sess.state_machine.state(),
                     SessionState::Viewing | SessionState::Controlling
                 ) {
-                    send_video_over_channel(&chan, &pkt).await?;
+                    video.send(pkt);
                 }
             }
             msg = chan.recv_control() => match msg {
                 Ok(ControlMessage::ControlRequest) => {
+                    limit.check()?;
                     if sess.state_machine.state() == SessionState::Viewing {
                         let _ = ev.send(SharerEvent::ControlRequested);
                     }
                 }
                 Ok(ControlMessage::ChatSync { event }) => {
+                    limit.check()?;
                     if let Ok(text) = sess.decrypt_received_chat(&event) {
                         let _ = ev.send(SharerEvent::Chat { text, ts_ms: now_unix_ms() });
                     }
                 }
                 // Input is gated by the daemon itself (dropped unless CONTROLLING).
                 Ok(ControlMessage::Input(e)) => {
-                    let _ = ev.send(SharerEvent::RemoteInputReceived);
-                    let _ = sess.handle_remote_input(e).await;
+                    // The helper can cause both events with every message.
+                    let notify = input_notices.allow(Instant::now());
+                    if notify {
+                        let _ = ev.send(SharerEvent::RemoteInputReceived);
+                    }
+                    if let Err(e) = sess.handle_remote_input(e).await {
+                        if notify {
+                            let _ = ev.send(SharerEvent::Failed(format!("Remote control failed: {e}")));
+                        }
+                    }
                 }
                 Ok(ControlMessage::SessionEnd { .. }) => {
                     capture.stop();
+                    video.stop();
                     chan.close(b"peer ended");
                     break sess.end_cleanly(SessionEndReason::HelperEnded).await.map_err(err);
                 }
                 Ok(_) => {}
-                Err(e) => {
-                    capture.stop();
-                    let _ = ev.send(SharerEvent::Failed(format!("Connection lost: {e}")));
-                    break sess.end_cleanly(SessionEndReason::Error).await.map_err(err);
-                }
+                Err(e) => return Err(format!("Connection lost: {e}")),
             },
         }
+    }) }
+    .await;
+    capture.stop();
+    video.stop();
+    let result = match outcome {
+        Ok(result) => result,
+        Err(e) => {
+            let ended = sess.end_cleanly(SessionEndReason::Error).await;
+            chan.close(b"session error");
+            let _ = ev.send(SharerEvent::Failed(e));
+            ended.map_err(err)
+        }
     };
-    ep.close_and_zeroize_async().await;
     let _ = ev.send(SharerEvent::Ended { result });
+    if let Some(end) = ended_by_us {
+        notify_end_and_close(&mut chan, end).await;
+    }
+    ep.close_and_zeroize_async().await;
     Ok(true)
 }
 
-/// Tell the helper view was declined, then close the session cleanly.
-async fn end_after_view_denied<P: PortalBackend>(
-    sess: &mut DaemonSession<P>,
-    chan: &mut AuthenticatedChannel,
-) -> Result<(), String> {
+/// Tell the helper that view was declined. Returns the message that ends the session.
+async fn view_denied(chan: &mut AuthenticatedChannel) -> ControlMessage {
     let _ = chan
         .send_control(&ControlMessage::ViewConsent {
             granted: false,
             reason: "declined".into(),
         })
         .await;
-    let _ = chan
-        .send_control(&ControlMessage::SessionEnd {
-            revoked: false,
-            reason: "sharer declined screen sharing".into(),
-        })
-        .await;
-    close_after_peer_ack(chan).await;
-    sess.end_cleanly(SessionEndReason::SharerEnded)
-        .await
-        .map_err(err)
+    ControlMessage::SessionEnd {
+        revoked: false,
+        reason: "sharer declined screen sharing".into(),
+    }
 }
 
 /// Fold a bridge event into the helper UI model.

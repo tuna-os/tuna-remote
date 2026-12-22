@@ -90,6 +90,13 @@ stops that from mattering:
   `session.opened`, `consent.view.denied`), so a guessing campaign
   leaves evidence on the target machine.
 
+**Guessing offline.** Peers in the discovery network, bootstrap nodes above
+all, see salted hashes of the topic and can test guesses without talking to
+either computer, so no attempt cap applies to them. Each guess costs one
+Argon2id run, because the topic is derived from its output (see
+`protocol-sketch.md`, section 1). Trying a useful share of 2^40 codes within
+ten minutes is out of reach at that cost.
+
 Resolved policy (#2): the listening daemon caps failed joins at
 **5 per topic**, paired with local join cooldown and rendezvous peer-IP
 rate limiting where available. Because p2panda-discovery PSI hides the
@@ -100,7 +107,7 @@ upon; the compositor portal consent dialog remains the hard gate.
 (`P2pandaNetRendezvous`, over `p2panda-net` gossip) has no central
 rendezvous server, so it cannot enforce a peer-IP limit itself:
 bootstrap peers and gossip neighbours see only the hashed overlay id
-and encrypted blobs, never the pairing topic, and cannot count guesses
+and encrypted blobs, never the pairing topic itself, and cannot count guesses
 per topic. Limits that do apply: (a) the joining daemon's local
 5-failure cap and cooldown per topic, (b) the listening daemon's cap on
 failed joins, and (c) any per-source-IP connection limits an operator
@@ -234,7 +241,22 @@ agree for control to happen; any one of them refusing stops it.
    `CONTROLLING`. A message asking for input in any other state is
    dropped and logged, never queued.
 
+The helper is untrusted even with control. The sharer's side checks every
+event: a position must be on the shared screen or window, a button must be a
+mouse button, a key must be a keyboard key, and scrolling has a limit. Events
+of a kind that the user did not allow in the portal dialog are refused. An
+event that cannot be delivered is an error or a counted drop, never a silent
+success. When control ends, keys and buttons that the helper still holds are
+released.
+
+Control reaches further than the picture. If the user shares one window, the
+pointer is mapped to that window, but the keyboard goes to whatever has the
+focus on the desktop.
+
 ### Revocation
+
+If the desktop ends the session by itself, for example when the user stops
+sharing from the system menu, the app revokes at once and tells the helper.
 
 Ending or revoking a session is a single user action that must:
 
@@ -243,7 +265,10 @@ Ending or revoking a session is a single user action that must:
 3. Append `session.revoked` (or `session.ended`) to the session log.
 4. Discard the session key and the per-session identity key.
 5. **Verify step 1 actually happened** — query the portal session
-   state and confirm it is gone. If verification fails, the daemon
+   state and confirm it is gone. Only the portal's answer that the
+   session does not exist counts; no answer, or a portal that has
+   restarted since, is a failure. If control was open, the desktop must
+   also have closed the input connection. If verification fails, the daemon
    reports it loudly (visible error, log entry) rather than silently
    succeeding. A revoke that leaves a stale portal session open is
    the worst bug this project can ship, and the e2e tests must

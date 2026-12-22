@@ -416,9 +416,13 @@ impl<P: PortalBackend> DaemonSession<P> {
 
         match self.portal.inject_input(event).await {
             Ok(()) => Ok(true),
-            Err(PortalError::InputClosed) => {
+            Err(
+                e @ (PortalError::InputClosed
+                | PortalError::InputNotReady
+                | PortalError::InputRejected(_)),
+            ) => {
                 self.dropped_input_attempts += 1;
-                warn!(session_id = %self.session_id, "dropped remote input: portal libei path closed");
+                warn!(session_id = %self.session_id, reason = %e, "dropped remote input");
                 Ok(false)
             }
             Err(e) => Err(SessionError::Portal(e)),

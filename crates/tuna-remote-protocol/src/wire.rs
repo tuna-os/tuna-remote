@@ -109,8 +109,11 @@ pub enum InputEvent {
         button: u32,
         pressed: bool,
     },
+    /// Scroll distance in logical pixels; one mouse wheel notch is 10.
     PointerAxis {
+        /// Positive scrolls right.
         dx: f64,
+        /// Positive scrolls down.
         dy: f64,
     },
     KeyboardKey {

@@ -5,7 +5,9 @@
 //! - Mutual `session_key` proof inside the QUIC connection before any media or
 //!   control stream is accepted.
 
+use std::ops::Deref;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
@@ -13,6 +15,7 @@ pub use iroh::EndpointAddr;
 use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use rand::rngs::OsRng;
 use thiserror::Error;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tuna_remote_protocol::{
     compute_session_proof, decode_control_frame, decode_video_frame, encode_control_frame,
     encode_video_frame, verify_session_proof, ControlMessage, HandshakeProofFrame, PeerRole,
@@ -178,12 +181,7 @@ impl SessionEndpoint {
 
         let relay_used = connection_uses_relay(&conn);
         Ok((
-            AuthenticatedChannel {
-                conn,
-                control_send: send,
-                control_recv: recv,
-                control_buf: Vec::new(),
-            },
+            AuthenticatedChannel::new(conn, send, recv),
             peer_frame,
             relay_used,
         ))
@@ -248,12 +246,7 @@ impl SessionEndpoint {
 
         let relay_used = connection_uses_relay(&conn);
         Ok((
-            AuthenticatedChannel {
-                conn,
-                control_send: send,
-                control_recv: recv,
-                control_buf: Vec::new(),
-            },
+            AuthenticatedChannel::new(conn, send, recv),
             peer_frame,
             relay_used,
         ))
@@ -288,19 +281,120 @@ pub fn endpoint_addr_from_bytes(id_bytes: [u8; 32]) -> Result<EndpointAddr, Tran
     Ok(EndpointAddr::new(id))
 }
 
+/// Control frames that may wait for the peer to read them. A peer that lets this many pile
+/// up has stopped reading, and sending fails.
+const CONTROL_QUEUE_FRAMES: usize = 4096;
+
+/// Video frames that may wait for the network before new ones are dropped.
+const VIDEO_SEND_QUEUE_FRAMES: usize = 8;
+
+/// Memory that received video frames may take up between the network and the decoder.
+/// Must exceed the largest frame, or that frame could never be admitted.
+const VIDEO_RECEIVE_BUDGET_KIB: u32 = 32 * 1024;
+const _: () = assert!(VIDEO_RECEIVE_BUDGET_KIB as usize * 1024 > MAX_VIDEO_FRAME_BYTES + 1024);
+
 /// Authenticated QUIC channel carrying bounded CBOR control messages and H.264 media streams.
+///
+/// Sending never waits for the peer: a peer that stops reading must not be able to hold up
+/// the session loop, which also handles "End & Revoke Session".
 pub struct AuthenticatedChannel {
     conn: Connection,
-    control_send: SendStream,
+    control_send: mpsc::Sender<Vec<u8>>,
     control_recv: RecvStream,
     /// Partially received control frame bytes, kept so `recv_control` is cancel-safe.
     control_buf: Vec<u8>,
 }
 
+/// A video frame from the peer. It counts against the receive budget until it is dropped,
+/// so holding frames slows the sender down instead of using more memory.
+#[derive(Debug)]
+pub struct ReceivedVideoFrame {
+    pkt: VideoFramePacket,
+    _budget: OwnedSemaphorePermit,
+}
+
+impl Deref for ReceivedVideoFrame {
+    type Target = VideoFramePacket;
+    fn deref(&self) -> &VideoFramePacket {
+        &self.pkt
+    }
+}
+
+/// The encoded bytes, so that a decoder can take the frame without copying it and the
+/// budget is held until the decoder is done.
+impl AsRef<[u8]> for ReceivedVideoFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.pkt.h264_au
+    }
+}
+
+/// Sends video from its own task. Dropping it stops sending at once, including frames
+/// still in the queue.
+pub struct VideoSender {
+    tx: mpsc::Sender<VideoFramePacket>,
+    task: tokio::task::JoinHandle<()>,
+    needs_keyframe: bool,
+}
+
+impl VideoSender {
+    /// Queue a frame without waiting. When the network or the peer cannot keep up, frames
+    /// are dropped until the next keyframe, because the ones between could not be decoded.
+    /// Returns whether the frame was queued.
+    pub fn send(&mut self, pkt: VideoFramePacket) -> bool {
+        if self.needs_keyframe && !pkt.keyframe {
+            return false;
+        }
+        let queued = self.tx.try_send(pkt).is_ok();
+        self.needs_keyframe = !queued;
+        queued
+    }
+
+    /// Stop sending at once, including frames still in the queue.
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for VideoSender {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl AuthenticatedChannel {
+    fn new(conn: Connection, mut send: SendStream, control_recv: RecvStream) -> Self {
+        let (control_send, mut queue) = mpsc::channel::<Vec<u8>>(CONTROL_QUEUE_FRAMES);
+        drop(tokio::spawn(async move {
+            while let Some(frame) = queue.recv().await {
+                if write_length_prefixed(&mut send, &frame, MAX_CONTROL_FRAME_BYTES)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+        Self {
+            conn,
+            control_send,
+            control_recv,
+            control_buf: Vec::new(),
+        }
+    }
+
+    /// Queue one control frame. Does not wait for the peer; fails when the connection is
+    /// gone or the peer has stopped reading.
     pub async fn send_control(&mut self, msg: &ControlMessage) -> Result<(), TransportError> {
         let bytes = encode_control_frame(msg)?;
-        write_length_prefixed(&mut self.control_send, &bytes, MAX_CONTROL_FRAME_BYTES).await
+        if let Some(reason) = self.conn.close_reason() {
+            return Err(TransportError::StreamIo(reason.to_string()));
+        }
+        self.control_send.try_send(bytes).map_err(|e| {
+            TransportError::StreamIo(match e {
+                mpsc::error::TrySendError::Full(_) => "the peer stopped reading".into(),
+                mpsc::error::TrySendError::Closed(_) => "control stream closed".into(),
+            })
+        })
     }
 
     /// Receive one control frame. Cancel-safe: dropping the future (e.g. in a
@@ -348,17 +442,53 @@ impl AuthenticatedChannel {
 
     /// Accept incoming media streams in the background and forward each decoded
     /// packet to `tx`. Stops when the connection closes or `tx` is dropped.
-    pub fn spawn_video_receiver(&self, tx: tokio::sync::mpsc::UnboundedSender<VideoFramePacket>) {
+    ///
+    /// Frames that the receiver still holds count against a fixed memory budget. When it
+    /// is used up, nothing more is read and QUIC flow control stops the peer.
+    pub fn spawn_video_receiver(&self, tx: mpsc::UnboundedSender<ReceivedVideoFrame>) {
         let conn = self.conn.clone();
+        let budget = Arc::new(Semaphore::new(VIDEO_RECEIVE_BUDGET_KIB as usize));
         drop(tokio::spawn(async move {
             while let Ok(mut rx) = conn.accept_uni().await {
                 while let Ok(pkt) = Self::recv_video_packet(&mut rx).await {
-                    if tx.send(pkt).is_err() {
+                    let kib = u32::try_from(pkt.h264_au.len() / 1024 + 1).unwrap_or(u32::MAX);
+                    let permit = tokio::select! {
+                        p = budget.clone().acquire_many_owned(kib) => p,
+                        () = tx.closed() => return,
+                    };
+                    let Ok(_budget) = permit else { return };
+                    if tx.send(ReceivedVideoFrame { pkt, _budget }).is_err() {
                         return;
                     }
                 }
             }
         }));
+    }
+
+    /// Start a task that sends video frames, one QUIC stream per frame.
+    pub fn spawn_video_sender(&self) -> VideoSender {
+        let conn = self.conn.clone();
+        let (tx, mut queue) = mpsc::channel(VIDEO_SEND_QUEUE_FRAMES);
+        let task = tokio::spawn(async move {
+            while let Some(pkt) = queue.recv().await {
+                let Ok(mut stream) = conn.open_uni().await else {
+                    return;
+                };
+                match Self::send_video_packet(&mut stream, &pkt).await {
+                    Ok(()) => {
+                        let _ = stream.finish();
+                    }
+                    // This frame is too large to send; the connection is fine.
+                    Err(TransportError::Wire(_)) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        VideoSender {
+            tx,
+            task,
+            needs_keyframe: false,
+        }
     }
 
     pub async fn send_video_packet(
@@ -538,6 +668,118 @@ mod tests {
         helper.close_and_zeroize();
         sharer.close_and_zeroize();
         rogue.close_and_zeroize();
+    }
+
+    /// Two endpoints with an authenticated channel between them (helper's, sharer's).
+    async fn connected_pair() -> (
+        (SessionEndpoint, AuthenticatedChannel),
+        (SessionEndpoint, AuthenticatedChannel),
+    ) {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let sharer = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let (addr, id, key) = (helper.addr(), helper.endpoint_id(), [0x5A; 32]);
+        let (h, s) = tokio::join!(
+            helper.accept_and_authenticate("sr-T", &key, [1; 32], [2; 32], Duration::from_secs(10)),
+            sharer.connect_and_authenticate(addr, "sr-T", &key, [3; 32], [4; 32], id),
+        );
+        let (h, s) = (h.unwrap().0, s.unwrap().0);
+        ((helper, h), (sharer, s))
+    }
+
+    fn frame(seq: u64, keyframe: bool, len: usize) -> VideoFramePacket {
+        VideoFramePacket {
+            seq,
+            pts_us: seq,
+            width: 640,
+            height: 360,
+            keyframe,
+            h264_au: vec![0x65; len],
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_the_receiver_holds_stay_within_the_memory_budget() {
+        const FRAME: usize = 1024 * 1024;
+        let ((_h, helper), (_s, sharer)) = connected_pair().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        helper.spawn_video_receiver(tx);
+        // A sender that ignores this program's own sending limits.
+        let flood = tokio::spawn(async move {
+            for seq in 0..200 {
+                let mut stream = sharer.open_media_sender().await.unwrap();
+                AuthenticatedChannel::send_video_packet(&mut stream, &frame(seq, true, FRAME))
+                    .await
+                    .unwrap();
+                let _ = stream.finish();
+            }
+            sharer
+        });
+        // Hold every frame until no more arrive.
+        let mut held = Vec::new();
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            held.push(f);
+        }
+        assert!(!held.is_empty());
+        assert!(
+            held.len() * FRAME <= VIDEO_RECEIVE_BUDGET_KIB as usize * 1024,
+            "holds {} MiB",
+            held.len()
+        );
+        // Letting go of them lets the rest through.
+        let mut total = held.len();
+        drop(held);
+        while total < 200 {
+            tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .expect("video resumes")
+                .unwrap();
+            total += 1;
+        }
+        flood.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn video_sender_never_waits_and_resumes_with_a_keyframe() {
+        let ((_h, helper), (_s, sharer)) = connected_pair().await;
+        let mut video = sharer.spawn_video_sender();
+        // Nobody reads. Every call returns at once, and after a dropped frame only a
+        // keyframe is accepted again.
+        let mut dropped = false;
+        for seq in 0..500 {
+            dropped |= !video.send(frame(seq, seq == 0, 64 * 1024));
+            tokio::task::yield_now().await;
+        }
+        assert!(dropped, "the queue must be bounded");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        helper.spawn_video_receiver(tx);
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {}
+        assert!(!video.send(frame(1000, false, 10)));
+        assert!(video.send(frame(1001, true, 10)));
+        assert!(video.send(frame(1002, false, 10)));
+        assert_eq!(rx.recv().await.unwrap().seq, 1001);
+        assert_eq!(rx.recv().await.unwrap().seq, 1002);
+    }
+
+    #[tokio::test]
+    async fn control_messages_never_wait_for_a_peer_that_stopped_reading() {
+        let ((_h, _helper), (_s, mut sharer)) = connected_pair().await;
+        let big = ControlMessage::SessionEnd {
+            revoked: false,
+            reason: "x".repeat(16 * 1024),
+        };
+        let flood = async {
+            for _ in 0..CONTROL_QUEUE_FRAMES * 2 {
+                if let Err(e) = sharer.send_control(&big).await {
+                    return e.to_string();
+                }
+            }
+            String::new()
+        };
+        let e = tokio::time::timeout(Duration::from_secs(10), flood)
+            .await
+            .expect("send_control must not wait");
+        assert!(e.contains("stopped reading"), "{e}");
     }
 
     /// Bind a relay-only endpoint (no IP transports, so no direct path can exist)
