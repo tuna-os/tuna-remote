@@ -1,0 +1,4 @@
+# The GNOME desktop of `Containerfile`, plus Flatpak and what reads the app's widgets.
+FROM localhost/tuna-remote-gnome-lab
+
+RUN dnf -y install --setopt=install_weak_deps=False at-spi2-core flatpak && dnf clean all

@@ -107,6 +107,9 @@ pub mod gst_pipeline {
     ///
     /// The size limit applies to what the stream itself says, before anything is decoded:
     /// the size in [`VideoFramePacket`] is only the sender's claim.
+    ///
+    /// Every buffer is a whole access unit, and the parser must know. Otherwise it waits for
+    /// the next one to see where this one ends, and a desktop that stands still sends none.
     pub fn build_h264_decode_pipeline() -> Result<(gst::Pipeline, AppSrc, AppSink), MediaError> {
         init_gstreamer()?;
         let decoder = if gst::ElementFactory::find("vah264dec").is_some() {
@@ -115,7 +118,7 @@ pub mod gst_pipeline {
             "avdec_h264"
         };
         let desc = format!(
-            "appsrc name=src is-live=true format=time ! h264parse ! video/x-h264,width=[1,7680],height=[1,4320] ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=false max-buffers=2 drop=true",
+            "appsrc name=src is-live=true format=time caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! video/x-h264,width=[1,7680],height=[1,4320] ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=false max-buffers=2 drop=true",
             decoder
         );
         let elem = gst::parse::launch(&desc).map_err(|e| MediaError::Pipeline(e.to_string()))?;
@@ -423,6 +426,48 @@ mod tests {
         enc.set_state(gstreamer::State::Null).unwrap();
         dec.set_state(gstreamer::State::Null).unwrap();
         Some(frames)
+    }
+
+    /// A desktop on which nothing moves sends one frame and then no more.
+    #[cfg(feature = "media-gst")]
+    #[test]
+    fn a_single_frame_is_shown_without_waiting_for_the_next() {
+        use gst_pipeline::{build_h264_decode_pipeline, init_gstreamer};
+        use gstreamer::prelude::*;
+        init_gstreamer().unwrap();
+        for e in ["videotestsrc", "x264enc", "h264parse", "avdec_h264"] {
+            if gstreamer::ElementFactory::find(e).is_none() {
+                eprintln!("skipping: GStreamer element {e} unavailable");
+                return;
+            }
+        }
+        let wait = gstreamer::ClockTime::from_seconds(5);
+        let enc = gstreamer::parse::launch(&format!(
+            "videotestsrc num-buffers=1 ! video/x-raw,width=800,height=600 ! {} ! h264parse \
+             ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false",
+            select_h264_encoder_description(false, false)
+        ))
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+        let enc_sink = enc
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        enc.set_state(gstreamer::State::Playing).unwrap();
+        let sample = enc_sink.try_pull_sample(wait).expect("one encoded frame");
+        let bytes = sample.buffer().unwrap().map_readable().unwrap().to_vec();
+
+        let (dec, src, sink) = build_h264_decode_pipeline().unwrap();
+        dec.set_state(gstreamer::State::Playing).unwrap();
+        let mut frame = gstreamer::Buffer::from_slice(bytes);
+        frame.get_mut().unwrap().set_pts(gstreamer::ClockTime::ZERO);
+        src.push_buffer(frame).unwrap();
+        let shown = sink.try_pull_sample(wait).is_some();
+        enc.set_state(gstreamer::State::Null).unwrap();
+        dec.set_state(gstreamer::State::Null).unwrap();
+        assert!(shown, "the decoder holds the frame back");
     }
 
     #[cfg(feature = "media-gst")]

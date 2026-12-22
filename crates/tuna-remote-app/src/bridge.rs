@@ -882,7 +882,9 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
             m.status_banner = Some("Connected — view-only.".into());
         }
         HelperEvent::ViewDenied => {
-            m.status_banner = Some("The person declined screen sharing.".into());
+            let reason = "The person declined screen sharing.";
+            m.end_reason = Some(reason.into());
+            m.status_banner = Some(reason.into());
         }
         // Frames go straight to the viewer; they do not change the model.
         HelperEvent::Video(_) => {}
@@ -891,12 +893,17 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
         HelperEvent::Ended { revoked, error } => {
             m.state = SessionState::Ended { revoked: *revoked };
             m.control_pending = false;
-            m.status_banner = Some(match error {
-                Some(e) => format!("Session ended, but cleanup could not be verified ({e})."),
-                None => "Session ended.".into(),
+            let reason = m.end_reason.take();
+            m.status_banner = Some(match (error, reason) {
+                (Some(e), _) => format!("Session ended, but cleanup could not be verified ({e})."),
+                (None, Some(reason)) => reason,
+                (None, None) => "Session ended.".into(),
             });
         }
-        HelperEvent::Failed(msg) => m.status_banner = Some(msg.clone()),
+        HelperEvent::Failed(msg) => {
+            m.end_reason = Some(msg.clone());
+            m.status_banner = Some(msg.clone());
+        }
     }
 }
 

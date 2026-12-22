@@ -147,6 +147,8 @@ pub struct HelperUiModel {
     pub control_pending: bool,
     pub control_denied_notice: Option<String>,
     pub status_banner: Option<String>,
+    /// Why the session is about to end; shown with the end, which follows at once.
+    pub end_reason: Option<String>,
     pub chat: VecDeque<UiChatMessage>,
     pub relay_notice: &'static str,
     pub limits_notice: &'static str,
@@ -163,6 +165,7 @@ impl Default for HelperUiModel {
             control_pending: false,
             control_denied_notice: None,
             status_banner: None,
+            end_reason: None,
             chat: VecDeque::new(),
             relay_notice: RELAY_CONSENT_NOTICE,
             limits_notice: V1_LIMITS_NOTICE,
@@ -179,6 +182,7 @@ impl HelperUiModel {
         self.state = SessionState::WaitingForSharer;
         self.control_pending = false;
         self.control_denied_notice = None;
+        self.end_reason = None;
         self.status_banner = Some("Read this code to the person you are helping.".into());
     }
 

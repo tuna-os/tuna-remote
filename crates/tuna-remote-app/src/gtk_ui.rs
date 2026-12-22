@@ -1209,6 +1209,7 @@ fn build_helper_page(
         .tooltip_text("Remote screen viewer")
         .css_classes(["card"])
         .build();
+    viewer.update_property(&[gtk4::accessible::Property::Label("Remote screen")]);
 
     let chat_label = gtk4::Label::builder()
         .wrap(true)
