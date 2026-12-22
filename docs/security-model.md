@@ -112,8 +112,10 @@ Argon2id cost, and the consent dialog, not by the rendezvous.
 **Bootstrap peers (decision).** The project runs no public bootstrap
 host yet, so `DEFAULT_BOOTSTRAP_PEERS` is empty until one is deployed.
 Peers find each other through bootstrap peers that operators configure via
-`TUNA_REMOTE_BOOTSTRAP` (see [internet-pairing.md](internet-pairing.md));
-connections go through the public iroh relays.
+`TUNA_REMOTE_BOOTSTRAP` (see [internet-pairing.md](internet-pairing.md)).
+The rendezvous nodes and the session endpoints both use the public iroh
+relays. A bootstrap peer sees the node IDs, IP addresses and relay URLs of the
+nodes that contact it, and passes that address information on to others.
 
 ### What the relay can do
 
@@ -129,13 +131,29 @@ against that decision.
 
 ### What the relay sees
 
-- Both endpoints' public keys (endpoint IDs) and that they connected,
-  when, for how long, and how much data flowed.
+- Both endpoints' public keys (endpoint IDs), their IP addresses, and that
+  they connected, when, for how long, and how much data flowed.
+- The **rendezvous node** of every running app in live mode. This is a
+  second endpoint, separate from the session endpoint. It registers with a
+  relay when the app starts, before any code is entered and before any
+  consent, because two computers behind different routers cannot find each
+  other otherwise (#18). The relay sees its node ID, its IP address, how
+  long it is online, and which node IDs it exchanges relayed traffic with,
+  including the bootstrap peer.
 - It does **not** see: screen content, input, chat text, the pairing
   code, the pairing topic, or the session key. All session content is
   QUIC-encrypted end to end; the relay forwards encrypted datagrams.
 - It does **not** see the discovery topic: p2panda confidential
-  discovery (PSI) hides the topic from the rendezvous node.
+  discovery (PSI) hides the topic from the rendezvous node, and the relay
+  carries that exchange only as encrypted QUIC.
+
+**The n0 address lookup sees something too.** The session endpoint uses
+iroh's `N0` preset, which publishes the endpoint ID with its relay URL to
+n0's lookup service (DNS and pkarr), and the sharer looks the helper's ID up
+there. The operator, the same as for the relays, sees which IP address
+publishes and which one looks up each session endpoint ID. Anyone who
+knows an endpoint ID can look up its relay. The rendezvous node does not
+use this service.
 
 ### What that means
 
@@ -143,8 +161,12 @@ against that decision.
   that two endpoint IDs held a session, and when. Endpoint IDs are
   public keys; if they are stable per device, sessions are correlatable
   across time. **Policy (Q3 resolved):** generate a fresh iroh endpoint
-  key per session, so the relay sees an unlinkable identifier each time
-  and the UI verifies `session_id` + endpoint fingerprint out of band.
+  key per session, and the UI verifies `session_id` + endpoint fingerprint
+  out of band.
+- **What the fresh keys do not hide.** The relay operator can still link
+  sessions by IP address. The rendezvous node's key is fresh per app start,
+  not per session, so all pairings of one app run share that ID. The relay
+  can also match a rendezvous node to a session endpoint by IP and time.
 - **Denial of service.** A relay can refuse to forward. Mitigation:
   direct connection first (hole punching), relay only as fallback,
   and more than one relay in the default set so no single relay is a
@@ -173,6 +195,10 @@ succeeds. The daemon therefore never prefers the relay. Verified in
 local relay and `relay_used` is `true` on both peers. Not verified: true
 symmetric-NAT behaviour and the public relays themselves; these need a
 real network and are left to field telemetry (`relay_used`).
+
+The rendezvous node is covered by `scripts/isolated-pairing.sh`, which CI
+runs: with the helper and sharer on separate networks, pairing fails without
+a relay on that node and succeeds with one.
 
 ### When a Tuna-hosted relay makes sense
 

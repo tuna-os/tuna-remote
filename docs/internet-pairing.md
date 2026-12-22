@@ -3,8 +3,17 @@
 The live rendezvous (`P2pandaNetRendezvous`, issue #18) finds peers through
 **bootstrap peers**. The project runs no public bootstrap host yet, so
 `DEFAULT_BOOTSTRAP_PEERS` is empty; operators configure peers with the
-`TUNA_REMOTE_BOOTSTRAP` environment variable. Connections between peers use
-the public iroh relays from `wire.rs`.
+`TUNA_REMOTE_BOOTSTRAP` environment variable. The rendezvous nodes and the
+session endpoints both use the public iroh relays from `wire.rs`, so neither
+computer needs an open port.
+
+## What CI checks
+
+`scripts/isolated-pairing.sh` puts a helper and a sharer in separate network
+namespaces that can reach a local relay and bootstrap node but not each other.
+It checks that pairing fails without a relay and works with one. It runs as a
+normal user on most distributions, needs no internet, and takes about a minute
+after the build. It does not cover real routers or the public relays.
 
 ## Format
 

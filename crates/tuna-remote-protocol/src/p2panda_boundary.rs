@@ -54,6 +54,9 @@ pub enum BoundaryError {
     #[error("invalid bootstrap peer: {0}")]
     InvalidBootstrap(String),
 
+    #[error("invalid relay URL: {0}")]
+    InvalidRelay(String),
+
     #[error("p2panda-net error: {0}")]
     Network(String),
 

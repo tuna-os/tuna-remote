@@ -26,8 +26,10 @@ pub const DEFAULT_PUBLIC_RELAYS: &[&str] = &[
 pub const RELAY_CONSENT_NOTICE: &str =
     "Tuna Remote tries to connect your computers directly first. \
 If your home router blocks a direct connection, encrypted traffic passes through a public relay \
-server run by n0 (iroh). The relay can see that these temporary session IDs connected, when, and \
-how much data moved—it can never see your screen, mouse, keyboard, chat messages, or pairing code.";
+server run by n0 (iroh). While Tuna Remote is open it stays in contact with a relay, so that the \
+other computer can find yours. The relay can see your internet address, that these temporary IDs \
+connected, when, and how much data moved—it can never see your screen, mouse, keyboard, chat \
+messages, or pairing code.";
 
 /// Honest notice for v1 missing capabilities (`tuna-desktop#358` and planned LAN-only mode).
 pub const V1_LIMITS_NOTICE: &str =
