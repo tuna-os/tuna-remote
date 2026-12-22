@@ -1,14 +1,14 @@
 //! One role of the isolated-network pairing check; run through
 //! `scripts/isolated-pairing.sh`, which gives each role its own network namespace.
 //!
-//! `helper` and `sharer` can reach `hub` but not each other. `hub` runs a local iroh
-//! relay and a node that the others use as their only bootstrap peer. The helper
+//! `helper` and `sharer` can reach the hub but not each other. `relay` is a local iroh
+//! relay on the hub; `tuna-remote-bootstrap` runs beside it as their only bootstrap peer. The helper
 //! publishes a pairing code; the sharer resolves it and completes the authenticated
 //! session handshake.
 //!
-//! Usage: `isolated_pairing <hub|helper|sharer> <shared dir> <hub ip> <relay|no-relay>`
+//! Usage: `isolated_pairing <relay|helper|sharer> <shared dir> <hub ip> <relay|no-relay>`
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +53,7 @@ async fn main() -> Res<()> {
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [role, dir, hub_ip, relay] = args.as_slice() else {
-        return Err("usage: isolated_pairing <hub|helper|sharer> <dir> <hub ip> <mode>".into());
+        return Err("usage: isolated_pairing <relay|helper|sharer> <dir> <hub ip> <mode>".into());
     };
     let dir = Path::new(dir);
     let hub_ip: Ipv4Addr = hub_ip.parse()?;
@@ -64,29 +64,14 @@ async fn main() -> Res<()> {
         other => return Err(format!("unknown mode {other}").into()),
     };
 
-    if role == "hub" {
+    if role == "relay" {
         let mut config = ServerConfig::default();
         config.relay = Some(RelayConfig::new((Ipv4Addr::UNSPECIFIED, RELAY_PORT)));
         let _server = Server::spawn(config).await?;
-        let node = LiveRendezvousNode::spawn(LiveNodeConfig {
-            relays,
-            ..LiveNodeConfig::default()
-        })
-        .await?;
-        let port = node
-            .bound_addrs()
-            .await?
-            .iter()
-            .find(|a| a.is_ipv4())
-            .ok_or("hub node has no IPv4 socket")?
-            .port();
-        let entry = format!("{}@{hub_ip}:{port}", hex::encode(node.node_id()));
-        publish_file(&dir.join("bootstrap"), &entry)?;
         return std::future::pending().await;
     }
 
     let bootstrap: BootstrapPeer = read_when_ready(&dir.join("bootstrap")).await?.parse()?;
-    assert_eq!(bootstrap.addr.ip(), SocketAddr::from((hub_ip, 0)).ip());
     let node = LiveRendezvousNode::spawn(LiveNodeConfig {
         bootstrap: vec![bootstrap],
         relays,

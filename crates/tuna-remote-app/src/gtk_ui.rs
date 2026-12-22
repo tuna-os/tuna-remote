@@ -25,7 +25,9 @@ use tuna_remote_daemon::portal::{AshpdPortalBackend, MockPortalBackend, PortalBa
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
-use tuna_remote_daemon::{default_bootstrap, default_relays, LiveNodeConfig, LiveRendezvousNode};
+use tuna_remote_daemon::{
+    default_bootstrap, default_relays, require_bootstrap, LiveNodeConfig, LiveRendezvousNode,
+};
 use tuna_remote_protocol::{
     compare_peer_logs, Argon2Params, InputEvent, InvitationPayload, LogComparison, SessionState,
     VideoFramePacket, RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
@@ -471,12 +473,14 @@ type LiveDeps = BridgeDeps<AshpdPortalBackend, P2pandaNetRendezvous>;
 
 /// Production wiring: real portals, p2panda rendezvous, relays, on-disk audit stores.
 fn build_live_deps(rt: &tokio::runtime::Handle) -> Result<(LiveDeps, LiveDeps), String> {
-    let bootstrap = default_bootstrap().map_err(|e| format!("bad bootstrap peers: {e}"))?;
+    let bootstrap = default_bootstrap()
+        .and_then(require_bootstrap)
+        .map_err(|e| e.to_string())?;
     let node = rt
         .block_on(LiveRendezvousNode::spawn(LiveNodeConfig {
-            bind_v4: None,
             bootstrap,
             relays: default_relays(),
+            ..LiveNodeConfig::default()
         }))
         .map_err(|e| format!("rendezvous node failed to start: {e}"))?;
     let rv = Arc::new(P2pandaNetRendezvous::new(node, Duration::from_secs(20)));

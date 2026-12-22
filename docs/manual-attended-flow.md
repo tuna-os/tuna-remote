@@ -51,7 +51,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 ### Network, bootstrap, and iroh relay notes
 
 - **Outbound-only connections:** Both peers use `iroh` QUIC (`tuna-remote/v1` ALPN), trying direct P2P hole-punching first and falling back to the public iroh relays (`DEFAULT_PUBLIC_RELAYS` in `crates/tuna-remote-protocol/src/wire.rs`). No inbound router ports need to be opened on either helper or sharer.
-- **Bootstrap peers (`TUNA_REMOTE_BOOTSTRAP`):** `DEFAULT_BOOTSTRAP_PEERS` is currently empty, so live rendezvous (`P2pandaNetRendezvous`) needs at least one reachable bootstrap peer passed via `TUNA_REMOTE_BOOTSTRAP=<64-hex node id>@<ip:port>[,...]`. See [internet-pairing.md](internet-pairing.md) for format, bootstrap setup, and the standalone two-machine pairing test.
+- **Bootstrap peers (`TUNA_REMOTE_BOOTSTRAP`):** `DEFAULT_BOOTSTRAP_PEERS` is currently empty, so live rendezvous (`P2pandaNetRendezvous`) needs at least one reachable bootstrap peer passed via `TUNA_REMOTE_BOOTSTRAP=<64-hex node id>@<ip:port>[,...]`. Without one, live mode shows an error and disables pairing. [bootstrap-node.md](bootstrap-node.md) explains how to run a node; [internet-pairing.md](internet-pairing.md) has the format and the standalone two-machine pairing test.
 - Passing the environment variable into the Flatpak:
 
   ```sh

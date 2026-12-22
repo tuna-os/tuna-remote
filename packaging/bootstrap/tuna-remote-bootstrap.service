@@ -1,0 +1,45 @@
+# Bootstrap node for Tuna Remote. See docs/bootstrap-node.md.
+[Unit]
+Description=Tuna Remote bootstrap node
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/tuna-remote-bootstrap --key-file %S/tuna-remote-bootstrap/key --port 4433
+Restart=on-failure
+RestartSec=5
+
+# Its own unprivileged user. The key lives in /var/lib/private/tuna-remote-bootstrap.
+DynamicUser=yes
+StateDirectory=tuna-remote-bootstrap
+StateDirectoryMode=0700
+UMask=0077
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+MemoryMax=512M
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target
