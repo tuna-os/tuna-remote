@@ -1,0 +1,35 @@
+name: gnome-lab
+
+# Share, control and revoke against a real headless GNOME Shell. It takes minutes, so it
+# runs only when the code that touches the desktop changes.
+on:
+  pull_request:
+    paths:
+      - crates/tuna-remote-daemon/src/eis_input.rs
+      - crates/tuna-remote-daemon/src/media.rs
+      - crates/tuna-remote-daemon/src/portal.rs
+      - crates/tuna-remote-daemon/src/session.rs
+      - crates/tuna-remote-daemon/examples/desktop_check.rs
+      - scripts/gnome-lab.sh
+      - scripts/gnome-lab/**
+      - .github/workflows/gnome-lab.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gnome-lab:
+    name: real GNOME portal, headless
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: scripts/gnome-lab.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: captured-frame
+          path: target/gnome-lab/frame.png
+          if-no-files-found: ignore
