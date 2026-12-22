@@ -16,9 +16,9 @@ use tokio::sync::RwLock;
 use tuna_remote_protocol::p2panda_boundary::live::LiveRendezvousNode;
 use tuna_remote_protocol::p2panda_boundary::{psi_salt_topic, ConfidentialTopic};
 use tuna_remote_protocol::{
-    decrypt_invitation, derive_pairing_keys, encrypt_invitation, Argon2Params, AttemptLimiter,
-    InvitationPayload, PairingCode, PairingError, PairingKeys, UsedInvitationTracker,
-    USER_FACING_CODE_ERROR,
+    decrypt_invitation, derive_pairing_keys, encrypt_invitation, pairing_epoch, pairing_epochs_at,
+    Argon2Params, AttemptLimiter, InvitationPayload, PairingCode, PairingKeys,
+    UsedInvitationTracker, USER_FACING_CODE_ERROR,
 };
 
 #[derive(Debug, Error)]
@@ -180,14 +180,22 @@ impl RendezvousBackend for P2pandaNetRendezvous {
         querier_topics: HashSet<[u8; 32]>,
     ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>> {
         Box::pin(async move {
-            let mut out = Vec::new();
+            // All topics at once, until one has an answer: at most one of them exists, and
+            // the others only end by timeout.
+            let mut lookups = tokio::task::JoinSet::new();
             for topic in querier_topics {
+                let (node, timeout) = (self.node.clone(), self.lookup_timeout);
+                lookups.spawn(async move { node.lookup(topic, timeout).await });
+            }
+            while let Some(found) = lookups.join_next().await {
                 // Network errors collapse into "no match" (uniform user-facing error).
-                if let Ok(blobs) = self.node.lookup(topic, self.lookup_timeout).await {
-                    out.extend(blobs);
+                if let Ok(Ok(blobs)) = found {
+                    if !blobs.is_empty() {
+                        return Ok(blobs);
+                    }
                 }
             }
-            Ok(out)
+            Ok(Vec::new())
         })
     }
 
@@ -221,12 +229,28 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
         code: &PairingCode,
         invitation: &InvitationPayload,
     ) -> Result<PairingKeys, DiscoveryError> {
-        let keys = derive_pairing_keys(code, self.kdf_params)
+        let epoch = pairing_epoch(invitation.issued_at);
+        let keys = derive_pairing_keys(code, epoch, self.kdf_params)
             .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))?;
         let blob = encrypt_invitation(&keys, invitation)
             .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))?;
         self.backend.publish_blob(keys.topic, blob).await?;
         Ok(keys)
+    }
+
+    /// The keys that a valid `raw_code` can have at `now_ms`: one set per possible hour of issue.
+    fn candidate_keys(&self, raw_code: &str, now_ms: u64) -> Option<Vec<PairingKeys>> {
+        let code = PairingCode::parse(raw_code).ok()?;
+        pairing_epochs_at(now_ms)
+            .into_iter()
+            .map(|epoch| derive_pairing_keys(&code, epoch, self.kdf_params).ok())
+            .collect()
+    }
+
+    fn record_failure(&mut self, candidates: &[PairingKeys]) {
+        for keys in candidates {
+            self.attempt_limiter.record_failure(&keys.topic);
+        }
     }
 
     /// Sharer side: parse code, perform PSI discovery, decrypt invitation, enforce TTL & single-use.
@@ -238,61 +262,58 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
         raw_code: &str,
         now_ms: u64,
     ) -> Result<(PairingKeys, InvitationPayload), DiscoveryError> {
-        let code = PairingCode::parse(raw_code).map_err(|_| DiscoveryError::CodeDidNotWork)?;
-        let keys = derive_pairing_keys(&code, self.kdf_params)
-            .map_err(|_| DiscoveryError::CodeDidNotWork)?;
-
-        if self.attempt_limiter.check_allowed(&keys.topic).is_err() {
-            return Err(DiscoveryError::CodeDidNotWork);
-        }
-
-        let mut query = HashSet::new();
-        query.insert(keys.topic);
-        let blobs = match self.backend.psi_lookup(query).await {
-            Ok(b) if !b.is_empty() => b,
-            _ => {
-                self.attempt_limiter.record_failure(&keys.topic);
-                return Err(DiscoveryError::CodeDidNotWork);
-            }
-        };
-
-        for blob in blobs {
-            match decrypt_invitation(&keys, &blob, now_ms, Some(&mut self.replay_guard)) {
-                Ok(inv) => return Ok((keys, inv)),
-                Err(
-                    PairingError::Expired | PairingError::AlreadyUsed | PairingError::DecryptFailed,
-                ) => {
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-
-        self.attempt_limiter.record_failure(&keys.topic);
-        Err(DiscoveryError::CodeDidNotWork)
+        self.resolve(raw_code, now_ms, None).await
     }
 
-    /// Like [`Self::resolve_code`] but bounded by `timeout`. A timeout is a
-    /// failed attempt: it counts against the cap and yields the same uniform error.
+    /// Like [`Self::resolve_code`] but with the network lookup bounded by `timeout`. A
+    /// timeout is a failed attempt: it counts against the cap and yields the same uniform error.
     pub async fn resolve_code_with_timeout(
         &mut self,
         raw_code: &str,
         now_ms: u64,
         timeout: Duration,
     ) -> Result<(PairingKeys, InvitationPayload), DiscoveryError> {
-        let topic = PairingCode::parse(raw_code)
-            .ok()
-            .and_then(|c| derive_pairing_keys(&c, self.kdf_params).ok())
-            .map(|k| k.topic);
-        match tokio::time::timeout(timeout, self.resolve_code(raw_code, now_ms)).await {
-            Ok(r) => r,
-            Err(_) => {
-                if let Some(t) = topic {
-                    self.attempt_limiter.record_failure(&t);
-                }
-                Err(DiscoveryError::CodeDidNotWork)
+        self.resolve(raw_code, now_ms, Some(timeout)).await
+    }
+
+    async fn resolve(
+        &mut self,
+        raw_code: &str,
+        now_ms: u64,
+        timeout: Option<Duration>,
+    ) -> Result<(PairingKeys, InvitationPayload), DiscoveryError> {
+        let candidates = self
+            .candidate_keys(raw_code, now_ms)
+            .ok_or(DiscoveryError::CodeDidNotWork)?;
+        for keys in &candidates {
+            if self.attempt_limiter.check_allowed(&keys.topic).is_err() {
+                return Err(DiscoveryError::CodeDidNotWork);
             }
         }
+
+        let lookup = self
+            .backend
+            .psi_lookup(candidates.iter().map(|k| k.topic).collect());
+        let blobs = match timeout {
+            Some(t) => tokio::time::timeout(t, lookup)
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new())),
+            None => lookup.await,
+        }
+        .unwrap_or_default();
+
+        for blob in blobs {
+            for keys in &candidates {
+                if let Ok(inv) =
+                    decrypt_invitation(keys, &blob, now_ms, Some(&mut self.replay_guard))
+                {
+                    return Ok((keys.clone(), inv));
+                }
+            }
+        }
+
+        self.record_failure(&candidates);
+        Err(DiscoveryError::CodeDidNotWork)
     }
 
     pub async fn withdraw_invitation(&self, topic: [u8; 32]) {
@@ -309,6 +330,39 @@ mod tests {
     use super::*;
     use tuna_remote_protocol::encode_session_id;
     use tuna_remote_protocol::p2panda_boundary::live::{BootstrapPeer, LiveNodeConfig};
+
+    fn topic_at(code: &PairingCode, now_ms: u64) -> [u8; 32] {
+        derive_pairing_keys(code, pairing_epoch(now_ms), Argon2Params::TEST_FAST)
+            .unwrap()
+            .topic
+    }
+
+    #[tokio::test]
+    async fn code_issued_just_before_the_hour_works_just_after_it() {
+        let rendezvous = Arc::new(InMemoryRendezvous::new());
+        let helper = DiscoveryService::new(rendezvous.clone(), Argon2Params::TEST_FAST);
+        let mut sharer = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let hour = 472_222 * tuna_remote_protocol::PAIRING_EPOCH_MS;
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0x11; 16]),
+            [0x22; 32],
+            [0x33; 32],
+            [0x44; 32],
+            hour - 5_000,
+        );
+        helper.publish_invitation(&code, &inv).await.unwrap();
+        let (_, got) = sharer
+            .resolve_code("7K3Q-9F2M", hour + 60_000)
+            .await
+            .unwrap();
+        assert_eq!(got.session_id, inv.session_id);
+        // Still single-use.
+        assert!(sharer
+            .resolve_code("7K3Q-9F2M", hour + 61_000)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn p2panda_net_rendezvous_pairs_two_local_nodes() {
@@ -472,7 +526,7 @@ mod tests {
         let rendezvous = Arc::new(InMemoryRendezvous::new());
         let mut sharer = DiscoveryService::new(rendezvous.clone(), Argon2Params::TEST_FAST);
         let code = PairingCode::parse("7K3Q-9F2M").unwrap();
-        let topic = tuna_remote_protocol::derive_topic(&code);
+        let topic = topic_at(&code, 1_700_000_000_000);
 
         // An attacker who knows only the topic can publish bytes under it, but
         // cannot produce a blob that decrypts under the code-derived key.
@@ -494,7 +548,7 @@ mod tests {
         let rendezvous = Arc::new(InMemoryRendezvous::new());
         let mut sharer = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
         let code = PairingCode::parse("2222-3333").unwrap();
-        let topic = tuna_remote_protocol::derive_topic(&code);
+        let topic = topic_at(&code, 1_700_000_000_000);
 
         for _ in 0..5 {
             let err = sharer
@@ -537,7 +591,7 @@ mod tests {
     #[tokio::test]
     async fn discovery_timeout_is_uniform_error_counts_attempt_and_does_not_hang() {
         let mut sharer = DiscoveryService::new(Arc::new(HangingBackend), Argon2Params::TEST_FAST);
-        let topic = tuna_remote_protocol::derive_topic(&PairingCode::parse("7K3Q-9F2M").unwrap());
+        let topic = topic_at(&PairingCode::parse("7K3Q-9F2M").unwrap(), 1_700_000_000_000);
         let err = sharer
             .resolve_code_with_timeout("7K3Q-9F2M", 1_700_000_000_000, Duration::from_millis(50))
             .await
@@ -550,7 +604,7 @@ mod tests {
     async fn missing_blob_with_timeout_wrapper_counts_attempt() {
         let mut sharer =
             DiscoveryService::new(Arc::new(InMemoryRendezvous::new()), Argon2Params::TEST_FAST);
-        let topic = tuna_remote_protocol::derive_topic(&PairingCode::parse("7K3Q-9F2M").unwrap());
+        let topic = topic_at(&PairingCode::parse("7K3Q-9F2M").unwrap(), 1_700_000_000_000);
         let err = sharer
             .resolve_code_with_timeout("7K3Q-9F2M", 1_700_000_000_000, Duration::from_secs(5))
             .await
