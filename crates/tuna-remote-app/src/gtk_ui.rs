@@ -43,6 +43,7 @@ use crate::controller::{
     capability_rows, format_countdown, HelperUiModel, SharerUiModel, CONTROL_CONSENT_BODY,
     CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
+use crate::held_keys::HeldKeys;
 
 pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live: bool) -> i32 {
     if smoke_dir.is_some() && std::env::var_os("GSK_RENDERER").is_none() {
@@ -598,31 +599,42 @@ fn wire_bridges<P, B>(
     });
     w.helper_viewer.add_controller(motion);
     let keys = gtk4::EventControllerKey::new();
-    let key_event = |helper: &Rc<HelperBridge>, hm: &Rc<RefCell<HelperUiModel>>, code, pressed| {
-        // GDK hardware keycodes are evdev + 8 (XKB offset).
-        if hm.borrow().can_send_input() && code >= 8 {
-            helper.send(HelperCommand::Input(InputEvent::KeyboardKey {
-                keycode: code - 8,
-                pressed,
-            }));
-            true
-        } else {
-            false
-        }
-    };
+    let held = Rc::new(RefCell::new(HeldKeys::default()));
     keys.connect_key_pressed({
         let helper = helper.clone();
         let hm = helper_model.clone();
-        move |_, _, code, _| gtk4::glib::Propagation::from(!key_event(&helper, &hm, code, true))
+        let held = held.clone();
+        move |_, _, code, _| {
+            if !hm.borrow().can_send_input() {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            if let Some(event) = held.borrow_mut().press(code) {
+                helper.send(HelperCommand::Input(event));
+            }
+            gtk4::glib::Propagation::Stop
+        }
     });
     keys.connect_key_released({
         let helper = helper.clone();
-        let hm = helper_model.clone();
+        let held = held.clone();
         move |_, _, code, _| {
-            key_event(&helper, &hm, code, false);
+            if let Some(event) = held.borrow_mut().release(code) {
+                helper.send(HelperCommand::Input(event));
+            }
         }
     });
     w.helper_viewer.add_controller(keys);
+    // Once the focus is gone, the release of a held key goes elsewhere.
+    let focus = gtk4::EventControllerFocus::new();
+    focus.connect_leave({
+        let helper = helper.clone();
+        move |_| {
+            for event in held.borrow_mut().release_all() {
+                helper.send(HelperCommand::Input(event));
+            }
+        }
+    });
+    w.helper_viewer.add_controller(focus);
 
     // --- Sharer buttons ---
     c.sharer_connect_btn.connect_clicked({

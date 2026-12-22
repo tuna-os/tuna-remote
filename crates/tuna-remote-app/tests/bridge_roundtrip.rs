@@ -434,3 +434,29 @@ async fn portal_denial_ends_session_and_surfaces_portal_notice() {
             .await;
     assert!(sm.failure_notice.as_deref().unwrap().contains("declined"));
 }
+
+#[tokio::test]
+async fn stopping_from_the_desktop_revokes_and_tells_both_sides() {
+    let portal = MockPortalBackend::new();
+    let (sharer, mut sev, mut hev, sstore, sid, _helper) = pair_until_prompt(portal.clone()).await;
+    sharer.send(SharerCommand::AllowView);
+    assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
+    assert!(matches!(next(&mut hev).await, HelperEvent::ViewGranted));
+
+    portal.end_from_desktop();
+    assert!(matches!(next(&mut sev).await, SharerEvent::Failed(m) if m.contains("desktop")));
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::Ended { result: Ok(()) }
+    ));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::Ended { revoked: true, .. }
+    ));
+    assert_eq!(portal.close_call_count(), 1);
+    assert!(sstore
+        .load_verified(&sid)
+        .unwrap()
+        .iter()
+        .any(|e| e.event_type == SessionEventType::SessionRevoked));
+}

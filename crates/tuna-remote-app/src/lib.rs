@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod controller;
+pub mod held_keys;
 pub mod launch;
 
 #[cfg(feature = "gtk-ui")]
