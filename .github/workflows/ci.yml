@@ -31,7 +31,8 @@ jobs:
             gstreamer1.0-plugins-base \
             libpipewire-0.3-dev \
             libclang-dev \
-            pkg-config
+            pkg-config \
+            dbus-daemon
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
@@ -67,6 +68,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit,cargo-deny
+      # Reason and status: deny.toml.
       - run: cargo audit --ignore RUSTSEC-2026-0620
       - run: cargo deny check advisories licenses bans sources
 
@@ -81,6 +83,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      - name: Install the bus for the simulated desktop
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus-daemon
       - name: Protocol crate coverage gate (>= 85%)
         run: cargo llvm-cov -p tuna-remote-protocol --fail-under-lines 85
       - name: Workspace coverage summary

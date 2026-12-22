@@ -14,10 +14,14 @@ after the review needs a new review.
 - Run two installed `org.tunaos.Remote` Flatpaks on a live GNOME Wayland session and
   verify the RemoteDesktop/ScreenCast portals, PipeWire H.264 capture, libei input and
   mid-revoke cleanup.
-- File the Flathub submission. It waits until
-  [docs/security-review-gate.md](../../../docs/security-review-gate.md) is signed off,
-  and it must not use `v0.1.0`, which was tagged before any review. Check that `tag` and
-  `commit` name a release whose `release-gate` job passed; the gate script does not.
+- File the Flathub submission, but only after all of these hold:
+  - the security review gate (#14,
+    [docs/security-review-gate.md](../../../docs/security-review-gate.md)) is signed off
+    and closed;
+  - the attended test above passes;
+  - `tag` and `commit` in the manifest point at a release that contains `--live` and whose
+    `release-gate` job passed; the gate script does not check this. `v0.1.0` must not be
+    used: it was tagged before any review and does not contain `--live`.
 
 - Follow [docs/manual-attended-flow.md](../../../docs/manual-attended-flow.md) and launch both
   Flatpaks with `--live` (or `TUNA_REMOTE_LIVE=1`); without it the app runs on mocks.
