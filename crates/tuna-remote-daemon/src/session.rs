@@ -64,6 +64,7 @@ impl<P: PortalBackend> DaemonSession<P> {
         audit_store: Arc<LocalAuditStore>,
         ttl_ms: u64,
     ) -> Result<(Self, PairingCode), SessionError> {
+        audit_store.prune_now()?;
         let code = PairingCode::generate();
         let session_id = generate_session_id();
         let mut session_key = [0u8; 32];
@@ -111,6 +112,7 @@ impl<P: PortalBackend> DaemonSession<P> {
         portal: Arc<P>,
         audit_store: Arc<LocalAuditStore>,
     ) -> Result<Self, SessionError> {
+        audit_store.prune_now()?;
         let identity = SessionIdentityKey::generate();
         let mut log_builder = SessionLogBuilder::new(session_id.clone(), identity);
         let chat_cipher = ChatGroupCipher::generate()?;

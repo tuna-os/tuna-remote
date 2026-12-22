@@ -17,9 +17,10 @@ pub const TUNA_REMOTE_ALPN: &[u8] = b"tuna-remote/v1";
 
 /// Default public iroh relays used in v1 (Q7: `>= 2` public relays for no single SPOF).
 pub const DEFAULT_PUBLIC_RELAYS: &[&str] = &[
-    "https://use1-1.relay.n0.iroh-canary.iroh.link.",
-    "https://euc1-1.relay.n0.iroh-canary.iroh.link.",
-    "https://aps1-1.relay.n0.iroh-canary.iroh.link.",
+    "https://use1-1.relay.n0.iroh.link.",
+    "https://usw1-1.relay.n0.iroh.link.",
+    "https://euc1-1.relay.n0.iroh.link.",
+    "https://aps1-1.relay.n0.iroh.link.",
 ];
 
 /// Plain-language consent notice shown on both helper and sharer surfaces (`docs/security-model.md` §3).
