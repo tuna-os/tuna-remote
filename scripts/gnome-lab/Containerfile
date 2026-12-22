@@ -1,0 +1,17 @@
+# A GNOME desktop without a screen, and what is needed to build tuna-remote.
+FROM registry.fedoraproject.org/fedora:44
+
+# x264enc, the software encoder of the app, is only in RPM Fusion.
+RUN dnf -y install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-44.noarch.rpm \
+ && dnf -y install --setopt=install_weak_deps=False \
+      adwaita-fonts-all clang-devel dbus-daemon gcc gcc-c++ gnome-shell gstreamer1-devel \
+      gstreamer1-plugin-openh264 gstreamer1-plugins-bad-free gstreamer1-plugins-base-devel \
+      gstreamer1-plugins-good gstreamer1-plugins-ugly gtk4-devel libadwaita-devel make \
+      mesa-dri-drivers pipewire pipewire-devel pipewire-gstreamer pkgconf python3-gobject \
+      systemd systemd-pam wireplumber xdg-desktop-portal-gnome \
+ && dnf clean all \
+ && useradd --create-home lab \
+ && mkdir -p /var/lib/systemd/linger \
+ && touch /var/lib/systemd/linger/lab
+
+CMD ["/sbin/init"]
