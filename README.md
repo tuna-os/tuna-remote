@@ -3,7 +3,12 @@
 Remote desktop and remote support for TunaOS: the Quick Assist shape,
 built on open protocols, owned by the user.
 
+> **Not usable yet.** Two computers cannot complete a real session over the
+> internet with the current release or with `main`. See [Status](#status).
+
 ## What it is
+
+This is the design. [Status](#status) says which parts work.
 
 Tuna Remote lets one person help another person with their computer, over
 the internet, with consent at every step. It is the Windows Quick Assist
@@ -26,21 +31,38 @@ make outbound connections, so it works behind home routers.
 
 ## Status
 
-**MVP implementation complete for review (Flatpak + GNOME/libadwaita, TunaOS-first).**
+**Pre-release prototype.** The protocol and the session logic work in tests.
+The parts that touch a real desktop and a real network are not finished, and
+the security review has not happened. Checked against the code on 2026-12-22.
 
-This repository implements the pairing protocol (`tuna-remote-protocol`),
-in-sandbox session daemon (`tuna-remote-daemon`), and GNOME/libadwaita
-UI (`tuna-remote-app`), grounded in `docs/protocol-sketch.md`,
-`docs/security-model.md`, and `docs/testing.md`.
+| Part | State |
+| --- | --- |
+| Pairing codes, encrypted invitations, signed session log, encrypted chat, consent states | Work, with automated tests |
+| Encrypted connection between two computers (iroh) | Works, directly or through a public relay |
+| Pairing on one network | Works in `--live` mode, if you supply a bootstrap node |
+| Pairing over the internet | **Does not work** when each computer is behind its own router ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
+| Bootstrap node, which pairing needs | None is running, and this repository has no program to run one ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
+| Screen capture through the GNOME portal | Written, with no recorded run against a real desktop ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
+| Mouse and keyboard control | **Does not work.** The real backend discards the input ([#58](https://github.com/tuna-os/tuna-remote/issues/58)) |
+| Check that the portal session closed after a revoke | Incomplete: it does not ask the real portal ([#58](https://github.com/tuna-os/tuna-remote/issues/58)) |
+| Security review | Not done; it blocks any public release ([#14](https://github.com/tuna-os/tuna-remote/issues/14)) |
+
+**The app starts as a demo.** Without `--live`, it uses a simulated desktop and
+an in-memory rendezvous, so it cannot reach another computer. Release v0.1.0
+has only this demo; `--live` came later and is on `main`.
+
+[#16](https://github.com/tuna-os/tuna-remote/issues/16) tracks the first
+working session.
 
 ## Screenshots & Demo
 
-CI builds the Flathub Flatpak (`org.tunaos.Remote`) and runs a live
-two-daemon walkthrough under Xvfb, capturing screenshots and a recording
-to the [`screenshots` branch](https://github.com/tuna-os/tuna-remote/tree/screenshots#readme)
+These pictures show the demo, not two computers. CI builds the Flatpak
+(`org.tunaos.Remote`) and runs both roles in one process under Xvfb, with a
+simulated portal and a generated desktop picture. It saves the screenshots and
+a recording to the [`screenshots` branch](https://github.com/tuna-os/tuna-remote/tree/screenshots#readme)
 via [`.github/workflows/screenshots.yml`](.github/workflows/screenshots.yml):
 
-![Tuna Remote live walkthrough demo](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.gif)
+![Tuna Remote demo walkthrough](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.gif)
 
 [Download full MP4 recording](https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/tuna-remote-demo.mp4)
 
@@ -50,7 +72,7 @@ via [`.github/workflows/screenshots.yml`](.github/workflows/screenshots.yml):
 | **Sharer: Control Escalation Prompt** | **Verified Audit Log** |
 | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/05-sharer-control-prompt.png" width="380" alt="Sharer control escalation prompt"> | <img src="https://raw.githubusercontent.com/tuna-os/tuna-remote/refs/heads/screenshots/07-audit-log.png" width="380" alt="Verified audit log"> |
 
-## How it works, in brief
+## How it is designed to work
 
 - **Pairing and discovery:** [p2panda](https://p2panda.org) confidential
   discovery. The pairing code derives a private rendezvous topic, so the
@@ -96,7 +118,7 @@ packaging/
   flatpak/                # Flathub manifest, desktop entry, AppStream
 ```
 
-Tuna Remote ships as a **Flatpak on Flathub**, focused on the GNOME /
+Tuna Remote is planned as a **Flatpak on Flathub** (not submitted yet), focused on the GNOME /
 libadwaita experience with deeper optional integration for `tuna-desktop`
 (portal capability detection, GNOME session inhibit, desktop notifications)
 while remaining usable on standard Wayland desktops with
@@ -108,10 +130,7 @@ capture/input goes exclusively through portals.
 
 Licensed under either Apache License 2.0 or MIT, at your option — the same
 dual license p2panda uses. See `LICENSE-APACHE-2.0` and `LICENSE-MIT`.
-
-Note: this choice is provisional. There is no code in this repository
-yet, so it costs nothing to change before the first release if the
-project prefers a different license for the app or daemon layers.
+This choice may still change before the first public release.
 
 ## Origin
 
