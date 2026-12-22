@@ -9,7 +9,6 @@
 //! screenshots of every state.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -44,8 +43,8 @@ use crate::bridge::{
 };
 use crate::controller::{
     capability_rows, format_countdown, gdk_button_to_evdev, scroll_to_axis, viewer_point_to_norm,
-    HelperUiModel, ScrollDeltaUnit, SharerUiModel, CONTROL_CONSENT_BODY, CONTROL_CONSENT_TITLE,
-    VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
+    HeldInput, HelperUiModel, ScrollDeltaUnit, SharerUiModel, CONTROL_CONSENT_BODY,
+    CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
 use crate::held_keys::HeldKeys;
 
@@ -547,6 +546,164 @@ fn build_live_deps(rt: &tokio::runtime::Handle) -> Result<(LiveDeps, LiveDeps), 
     Ok((mk(hstore), mk(sstore)))
 }
 
+/// Attach the viewer's pointer, scroll and keyboard controllers.
+///
+/// Events reach `sink` only while `model` is CONTROLLING; anything else is dropped,
+/// never queued. `held` tracks what was sent as pressed so that it can be released.
+fn wire_viewer_input(
+    viewer: &gtk4::Picture,
+    model: &Rc<RefCell<HelperUiModel>>,
+    held: &Rc<RefCell<HeldInput>>,
+    sink: impl Fn(InputEvent) + 'static,
+) {
+    viewer.set_focusable(true);
+    // viewer_point_to_norm assumes this fit.
+    viewer.set_content_fit(gtk4::ContentFit::Contain);
+
+    // The only path to `sink`. Returns whether the event was sent.
+    let send: Rc<dyn Fn(InputEvent) -> bool> = Rc::new({
+        let model = model.clone();
+        let held = held.clone();
+        move |ev| {
+            let ok = model.borrow().can_send_input() && held.borrow_mut().observe(&ev);
+            if ok {
+                sink(ev);
+            }
+            ok
+        }
+    });
+
+    let motion = gtk4::EventControllerMotion::new();
+    motion.connect_enter({
+        let viewer = viewer.clone();
+        let model = model.clone();
+        move |_, _, _| {
+            let controlling = model.borrow().can_send_input();
+            if controlling {
+                viewer.grab_focus();
+            }
+        }
+    });
+    motion.connect_motion({
+        let viewer = viewer.clone();
+        let send = send.clone();
+        move |_, x, y| {
+            if let Some(ev) = viewer_motion_event(&viewer, x, y) {
+                send(ev);
+            }
+        }
+    });
+    viewer.add_controller(motion);
+
+    let release_held = {
+        let held = held.clone();
+        let send = send.clone();
+        move |buttons_only: bool| {
+            let owed = held.borrow().owed_releases();
+            for ev in owed {
+                if !buttons_only || matches!(ev, InputEvent::PointerButton { .. }) {
+                    send(ev);
+                }
+            }
+        }
+    };
+
+    // A legacy controller sees every press and release, including overlapping
+    // buttons; GTK's implicit grab keeps delivering them when a drag leaves the viewer.
+    let buttons = gtk4::EventControllerLegacy::new();
+    buttons.connect_event({
+        let viewer = viewer.clone();
+        let model = model.clone();
+        let send = send.clone();
+        let release_held = release_held.clone();
+        move |_, event| {
+            use gtk4::glib::Propagation;
+            let pressed = match event.event_type() {
+                gtk4::gdk::EventType::ButtonPress => true,
+                gtk4::gdk::EventType::ButtonRelease => false,
+                gtk4::gdk::EventType::GrabBroken => {
+                    // The releases will go elsewhere.
+                    release_held(true);
+                    return Propagation::Proceed;
+                }
+                _ => return Propagation::Proceed,
+            };
+            let controlling = model.borrow().can_send_input();
+            let button = event
+                .downcast_ref::<gtk4::gdk::ButtonEvent>()
+                .and_then(|e| gdk_button_to_evdev(e.button()));
+            let (true, Some(button)) = (controlling, button) else {
+                return Propagation::Proceed;
+            };
+            if pressed {
+                let Some(position) = event_viewer_position(&viewer, event)
+                    .and_then(|(x, y)| viewer_motion_event(&viewer, x, y))
+                else {
+                    return Propagation::Proceed;
+                };
+                focus_viewer_in_place(&viewer);
+                send(position);
+            }
+            // Releases are sent wherever the pointer is; `send` drops any that are not owed.
+            Propagation::from(send(InputEvent::PointerButton { button, pressed }))
+        }
+    });
+    viewer.add_controller(buttons);
+
+    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    scroll.connect_scroll({
+        let send = send.clone();
+        move |c, dx, dy| {
+            let unit = match c.unit() {
+                gtk4::gdk::ScrollUnit::Wheel => ScrollDeltaUnit::Wheel,
+                _ => ScrollDeltaUnit::Surface,
+            };
+            let sent = scroll_to_axis(dx, dy, unit)
+                .is_some_and(|(dx, dy)| send(InputEvent::PointerAxis { dx, dy }));
+            gtk4::glib::Propagation::from(sent)
+        }
+    });
+    viewer.add_controller(scroll);
+
+    let keys = gtk4::EventControllerKey::new();
+    let held_keys = Rc::new(RefCell::new(HeldKeys::default()));
+    keys.connect_key_pressed({
+        let model = model.clone();
+        let held_keys = held_keys.clone();
+        let send = send.clone();
+        move |_, _, code, _| {
+            if !model.borrow().can_send_input() {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let press = held_keys.borrow_mut().press(code);
+            if let Some(ev) = press {
+                send(ev);
+            }
+            // A repeat is not sent, but must not act on the local page either.
+            gtk4::glib::Propagation::Stop
+        }
+    });
+    keys.connect_key_released({
+        let held_keys = held_keys.clone();
+        move |_, _, code, _| {
+            let release = held_keys.borrow_mut().release(code);
+            if let Some(ev) = release {
+                send(ev);
+            }
+        }
+    });
+    viewer.add_controller(keys);
+
+    // Without focus the viewer no longer sees key releases, so nothing may stay held.
+    let focus = gtk4::EventControllerFocus::new();
+    focus.connect_leave(move |_| {
+        release_held(false);
+        // Those releases are sent; only forget the keys here.
+        held_keys.borrow_mut().release_all();
+    });
+    viewer.add_controller(focus);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wire_bridges<P, B>(
     rt: &tokio::runtime::Handle,
@@ -618,137 +775,11 @@ fn wire_bridges<P, B>(
     });
 
     // --- Viewer input controllers: forward only while CONTROLLING ---
-    w.helper_viewer.set_focusable(true);
-    // viewer_point_to_norm assumes this fit.
-    w.helper_viewer.set_content_fit(gtk4::ContentFit::Contain);
-    let motion = gtk4::EventControllerMotion::new();
-    motion.connect_enter({
-        let viewer = w.helper_viewer.clone();
-        let hm = helper_model.clone();
-        move |_, _, _| {
-            if hm.borrow().can_send_input() {
-                viewer.grab_focus();
-            }
-        }
-    });
-    motion.connect_motion({
+    let held = Rc::new(RefCell::new(HeldInput::default()));
+    wire_viewer_input(&w.helper_viewer, helper_model, &held, {
         let helper = helper.clone();
-        let hm = helper_model.clone();
-        let viewer = w.helper_viewer.clone();
-        move |_, x, y| {
-            if !hm.borrow().can_send_input() {
-                return;
-            }
-            if let Some(ev) = viewer_motion_event(&viewer, x, y) {
-                helper.send(HelperCommand::Input(ev));
-            }
-        }
+        move |ev| helper.send(HelperCommand::Input(ev))
     });
-    w.helper_viewer.add_controller(motion);
-    // Evdev codes whose press was forwarded, so exactly those releases are too.
-    let pressed_buttons: Rc<RefCell<HashSet<u32>>> = Rc::default();
-    // A legacy controller sees every press and release, including overlapping
-    // buttons; GTK's implicit grab keeps delivering them when a drag leaves the viewer.
-    let buttons = gtk4::EventControllerLegacy::new();
-    buttons.connect_event({
-        let helper = helper.clone();
-        let hm = helper_model.clone();
-        let viewer = w.helper_viewer.clone();
-        let pressed_buttons = pressed_buttons.clone();
-        move |_, event| {
-            use gtk4::glib::Propagation;
-            let pressed = match event.event_type() {
-                gtk4::gdk::EventType::ButtonPress => true,
-                gtk4::gdk::EventType::ButtonRelease => false,
-                _ => return Propagation::Proceed,
-            };
-            if !hm.borrow().can_send_input() {
-                pressed_buttons.borrow_mut().clear();
-                return Propagation::Proceed;
-            }
-            let Some(button) = event
-                .downcast_ref::<gtk4::gdk::ButtonEvent>()
-                .and_then(|e| gdk_button_to_evdev(e.button()))
-            else {
-                return Propagation::Proceed;
-            };
-            if pressed {
-                let Some(motion) = event_viewer_position(&viewer, event)
-                    .and_then(|(x, y)| viewer_motion_event(&viewer, x, y))
-                else {
-                    return Propagation::Proceed;
-                };
-                focus_viewer_in_place(&viewer);
-                helper.send(HelperCommand::Input(motion));
-                pressed_buttons.borrow_mut().insert(button);
-            } else if !pressed_buttons.borrow_mut().remove(&button) {
-                return Propagation::Proceed;
-            }
-            helper.send(HelperCommand::Input(InputEvent::PointerButton {
-                button,
-                pressed,
-            }));
-            Propagation::Stop
-        }
-    });
-    w.helper_viewer.add_controller(buttons);
-    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
-    scroll.connect_scroll({
-        let helper = helper.clone();
-        let hm = helper_model.clone();
-        move |ctl, dx, dy| {
-            if !hm.borrow().can_send_input() {
-                return gtk4::glib::Propagation::Proceed;
-            }
-            let unit = match ctl.unit() {
-                gtk4::gdk::ScrollUnit::Wheel => ScrollDeltaUnit::Wheel,
-                _ => ScrollDeltaUnit::Surface,
-            };
-            if let Some((dx, dy)) = scroll_to_axis(dx, dy, unit) {
-                helper.send(HelperCommand::Input(InputEvent::PointerAxis { dx, dy }));
-            }
-            // Keep the page behind the viewer still while controlling.
-            gtk4::glib::Propagation::Stop
-        }
-    });
-    w.helper_viewer.add_controller(scroll);
-    let keys = gtk4::EventControllerKey::new();
-    let held = Rc::new(RefCell::new(HeldKeys::default()));
-    keys.connect_key_pressed({
-        let helper = helper.clone();
-        let hm = helper_model.clone();
-        let held = held.clone();
-        move |_, _, code, _| {
-            if !hm.borrow().can_send_input() {
-                return gtk4::glib::Propagation::Proceed;
-            }
-            if let Some(event) = held.borrow_mut().press(code) {
-                helper.send(HelperCommand::Input(event));
-            }
-            gtk4::glib::Propagation::Stop
-        }
-    });
-    keys.connect_key_released({
-        let helper = helper.clone();
-        let held = held.clone();
-        move |_, _, code, _| {
-            if let Some(event) = held.borrow_mut().release(code) {
-                helper.send(HelperCommand::Input(event));
-            }
-        }
-    });
-    w.helper_viewer.add_controller(keys);
-    // Once the focus is gone, the release of a held key goes elsewhere.
-    let focus = gtk4::EventControllerFocus::new();
-    focus.connect_leave({
-        let helper = helper.clone();
-        move |_| {
-            for event in held.borrow_mut().release_all() {
-                helper.send(HelperCommand::Input(event));
-            }
-        }
-    });
-    w.helper_viewer.add_controller(focus);
 
     // --- Sharer buttons ---
     c.sharer_connect_btn.connect_clicked({
@@ -812,7 +843,7 @@ fn wire_bridges<P, B>(
                 let mut m = hm.borrow_mut();
                 apply_helper_event(&mut m, &ev);
                 if !m.can_send_input() {
-                    pressed_buttons.borrow_mut().clear();
+                    held.borrow_mut().clear();
                 }
                 match ev {
                     HelperEvent::CodeIssued { session_id, code } => {
@@ -1766,6 +1797,9 @@ fn run_smoke_walkthrough(
     });
     app.quit();
 }
+
+#[cfg(test)]
+mod viewer_input_tests;
 
 #[cfg(test)]
 mod live_store_tests {

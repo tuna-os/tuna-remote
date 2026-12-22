@@ -47,19 +47,34 @@ key. Deriving from the code alone, both sides compute the same values
 without ever sending the code over the network:
 
 ```
-domain   = "tuna-remote/v1"
-topic    = BLAKE3(domain || "/discovery/" || code)        # 32 bytes
-enc_salt = BLAKE3(domain || "/invitation-salt/" || topic) # 32 bytes
-enc_key  = Argon2id(password = code, salt = enc_salt,
-                    time = 3, memory = 64 MiB, parallelism = 4,
-                    output = 32 bytes)
+domain  = "tuna-remote/v1"
+epoch   = floor(issued_at / 3_600_000)                   # the hour, u64 big-endian
+salt    = BLAKE3(domain || "/pairing-salt/" || epoch)    # 32 bytes
+root    = Argon2id(password = code, salt = salt,
+                   time = 3, memory = 64 MiB, parallelism = 4,
+                   output = 32 bytes)
+topic   = BLAKE3(domain || "/discovery/" || root)        # 32 bytes
+enc_key = BLAKE3(domain || "/invitation-key/" || root)   # 32 bytes
 ```
+
+**Nothing that leaves the computer may be derived from the code without
+Argon2id.** p2panda's topic matching sends salted hashes of the topic, and
+every peer that takes part, including a bootstrap node, knows the salts. It
+can test guesses offline. If the topic were a plain hash of the code, all
+2^40 codes could be tried in minutes, and whoever finds the code can publish
+an invitation of their own and pose as the helper. With `root` in between,
+every guess costs one Argon2id run.
+
+The hour in the salt makes a precomputed table of all codes useless an hour
+later. The sharer does not know when the code was issued, so for the first
+ten minutes of an hour, and the last 30 seconds (clock skew), it looks up
+two topics.
 
 The Argon2id parameters are a starting point, not a benchmark: they
 must be re-tuned on the slowest hardware Tuna ships (a ten-year-old
-laptop must derive the key in well under a second) and recorded here
+laptop must derive the keys in well under a second) and recorded here
 when measured. The point of the KDF is to make offline guessing of the
-code expensive if an invitation blob leaks; the point of the short
+code expensive for a peer that sees the topic hash or the invitation blob; the point of the short
 expiry and the attempt cap is to make online guessing useless.
 
 ### Invitation blob
@@ -93,7 +108,7 @@ invitation = {
 ciphertext = XChaCha20-Poly1305(enc_key, nonce = random 24 bytes, invitation)
 ```
 
-The sharer enters the code, derives `topic` and `enc_key`, fetches the
+The sharer enters the code, derives `topic` and `enc_key` as above, fetches the
 blob, decrypts it, and learns the helper's endpoint and the session
 key. The code itself is never transmitted: only the topic hash (for
 discovery) and the encrypted blob cross the network.

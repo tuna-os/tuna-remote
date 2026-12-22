@@ -90,6 +90,13 @@ stops that from mattering:
   `session.opened`, `consent.view.denied`), so a guessing campaign
   leaves evidence on the target machine.
 
+**Guessing offline.** Peers in the discovery network, bootstrap nodes above
+all, see salted hashes of the topic and can test guesses without talking to
+either computer, so no attempt cap applies to them. Each guess costs one
+Argon2id run, because the topic is derived from its output (see
+`protocol-sketch.md`, section 1). Trying a useful share of 2^40 codes within
+ten minutes is out of reach at that cost.
+
 Resolved policy (#2): the listening daemon caps failed joins at
 **5 per topic**, paired with local join cooldown and rendezvous peer-IP
 rate limiting where available. Because p2panda-discovery PSI hides the
@@ -100,7 +107,7 @@ upon; the compositor portal consent dialog remains the hard gate.
 (`P2pandaNetRendezvous`, over `p2panda-net` gossip) has no central
 rendezvous server, so it cannot enforce a peer-IP limit itself:
 bootstrap peers and gossip neighbours see only the hashed overlay id
-and encrypted blobs, never the pairing topic, and cannot count guesses
+and encrypted blobs, never the pairing topic itself, and cannot count guesses
 per topic. Limits that do apply: (a) the joining daemon's local
 5-failure cap and cooldown per topic, (b) the listening daemon's cap on
 failed joins, and (c) any per-source-IP connection limits an operator

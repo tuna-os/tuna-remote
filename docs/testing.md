@@ -61,6 +61,9 @@ code merges, not after.
     (software H.264 / frame path runs in CI).
   - GTK4 widget event wiring requiring a live display server (app state
     controllers and formatting/sanitization logic are unit-tested natively).
+    The exception is the helper viewer's input wiring, which
+    `gtk_ui::viewer_input_tests` runs with synthetic input under its own `Xvfb`.
+    That test is skipped when `Xvfb` is not installed, but fails instead if `CI` is set.
 
 ## PR merge checklist
 
