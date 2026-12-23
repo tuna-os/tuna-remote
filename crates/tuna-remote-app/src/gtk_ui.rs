@@ -1013,7 +1013,7 @@ fn wire_bridges<P, B>(
                 // What follows can move the focus, which looks at the model.
                 drop(m);
                 match ev {
-                    HelperEvent::PeerConnected => {
+                    HelperEvent::PeerConnected { .. } => {
                         w.notify("Connected", "The other person entered your code.");
                     }
                     HelperEvent::ControlResponse(true) => {
@@ -1321,10 +1321,7 @@ fn run_smoke_walkthrough(
     w.stack.set_visible_child_name("helper");
     {
         let mut hm = helper_model.borrow_mut();
-        hm.on_code_issued(
-            PeerIdentity::new(&helper_sess.session_id, &helper_ep.endpoint_id()),
-            &code,
-        );
+        hm.on_code_issued(&helper_sess.session_id, &code);
         w.helper.render(&hm);
     }
     pump_gtk_events(500);
@@ -1403,7 +1400,14 @@ fn run_smoke_walkthrough(
     w.stack.set_visible_child_name("sharer");
     let identity = {
         let mut sm = sharer_model.borrow_mut();
-        sm.on_peer_connected(&sharer_sess.session_id, &helper_proof.sender_endpoint);
+        let security_code = tuna_remote_protocol::security_code(
+            helper_sess.session_key(),
+            &helper_proof.sender_endpoint,
+            &sharer_proof.sender_endpoint,
+            Argon2Params::TEST_FAST,
+        )
+        .unwrap();
+        sm.on_peer_connected(&sharer_sess.session_id, &security_code);
         w.sharer.render(&sm);
         sm.identity.clone()
     };

@@ -226,13 +226,21 @@ fn labelled_hash(label: &[u8], input: &[u8]) -> [u8; 32] {
 /// Everything that leaves this computer is derived from `root`, never from the code
 /// itself. Peers in the discovery network can test guesses against the topic offline, and
 /// the code has only 40 bits, so each guess must cost an Argon2id run. The hour in the
-/// salt means that a table of all codes would be useless an hour later.
+/// salt means that a table of all codes serves one hour only.
 fn derive_root(
     code: &PairingCode,
     epoch: u64,
     params: Argon2Params,
 ) -> Result<Zeroizing<[u8; 32]>, PairingError> {
     let salt = labelled_hash(b"/pairing-salt/", &epoch.to_be_bytes());
+    argon2id(code.as_str().as_bytes(), &salt, params)
+}
+
+fn argon2id(
+    password: &[u8],
+    salt: &[u8; 32],
+    params: Argon2Params,
+) -> Result<Zeroizing<[u8; 32]>, PairingError> {
     let argon_params = Params::new(
         params.memory_kib,
         params.time_cost,
@@ -243,7 +251,7 @@ fn derive_root(
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut out = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(code.as_str().as_bytes(), &salt, out.as_mut())
+        .hash_password_into(password, salt, out.as_mut())
         .map_err(|e| PairingError::KdfFailed(e.to_string()))?;
     Ok(out)
 }
@@ -260,6 +268,27 @@ pub fn derive_pairing_keys(
         topic: labelled_hash(b"/discovery/", root.as_ref()),
         enc_key: labelled_hash(b"/invitation-key/", root.as_ref()),
     })
+}
+
+/// The short code that both people compare: 8 digits, grouped for reading aloud.
+///
+/// It is the same on both sides only if they are connected to each other. Somebody in
+/// between has an endpoint of their own on each side, and endpoint IDs are proven by QUIC.
+/// They could make up endpoints until the short codes agree, so each try costs an Argon2id
+/// run, and the session key makes it impossible to start before the session exists.
+pub fn security_code(
+    session_key: &[u8; 32],
+    helper_endpoint: &[u8; 32],
+    sharer_endpoint: &[u8; 32],
+    params: Argon2Params,
+) -> Result<String, PairingError> {
+    let mut endpoints = [0u8; 64];
+    endpoints[..32].copy_from_slice(helper_endpoint);
+    endpoints[32..].copy_from_slice(sharer_endpoint);
+    let salt = labelled_hash(b"/security-code/", &endpoints);
+    let out = argon2id(session_key, &salt, params)?;
+    let n = u64::from_be_bytes(out[..8].try_into().expect("8 bytes")) % 100_000_000;
+    Ok(format!("{:04} {:04}", n / 10_000, n % 10_000))
 }
 
 /// Benchmark Argon2id key derivation latency on the current machine (Q2 helper).
@@ -287,6 +316,18 @@ pub fn encode_session_id(bytes: &[u8; 16]) -> String {
     }
     let body: String = chars.into_iter().collect();
     format!("sr-{body}")
+}
+
+/// Whether `id` is exactly what [`encode_session_id`] produces for some 16 bytes. The other
+/// side chooses the ID, and it appears in the UI and as a key in the log store.
+pub fn is_session_id(id: &str) -> bool {
+    let Some(body) = id.strip_prefix("sr-") else {
+        return false;
+    };
+    // 26 characters hold 130 bits, so the first one can only be 0 to 7.
+    body.len() == 26
+        && body.as_bytes()[0] <= b'7'
+        && body.bytes().all(|b| CROCKFORD_ALPHABET.contains(&b))
 }
 
 /// Invitation payload encrypted inside the discovery blob (`docs/protocol-sketch.md` §1).
@@ -399,7 +440,7 @@ pub fn decrypt_invitation(
     }
     if invitation.expires_at < invitation.issued_at
         || invitation.expires_at - invitation.issued_at > PAIRING_TTL_MS
-        || invitation.session_id.is_empty()
+        || !is_session_id(&invitation.session_id)
     {
         return Err(PairingError::MalformedInvitation);
     }
@@ -664,6 +705,56 @@ mod tests {
             verify_session_proof(&session_key, PeerRole::Helper, &sharer_ep, &sharer_proof),
             Err(PairingError::SessionProofMismatch)
         );
+    }
+
+    #[test]
+    fn security_code_depends_on_the_key_and_on_both_endpoints() {
+        let code = |key, helper, sharer| {
+            security_code(
+                &[key; 32],
+                &[helper; 32],
+                &[sharer; 32],
+                Argon2Params::TEST_FAST,
+            )
+            .unwrap()
+        };
+        let ours = code(1, 2, 3);
+        assert_eq!(ours, "4241 3028");
+        for other in [code(9, 2, 3), code(1, 9, 3), code(1, 2, 9), code(1, 3, 2)] {
+            assert_ne!(ours, other);
+        }
+    }
+
+    #[test]
+    fn an_invitation_must_carry_a_session_id_as_we_generate_them() {
+        for bytes in [[0; 16], [0xFF; 16], [0x5A; 16]] {
+            assert!(is_session_id(&encode_session_id(&bytes)));
+        }
+        assert!(is_session_id(&generate_session_id()));
+
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let keys = derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap();
+        for bad in [
+            "",
+            "sr-",
+            "sr-UI001",
+            "00000000000000000000000000",
+            "sr-0000000000000000000000000",
+            "sr-000000000000000000000000000",
+            "sr-80000000000000000000000000",
+            "sr-0000000000000000000000000a",
+            "sr-0000000000000000000000000U",
+            "sr-0000000000000000000000000\n",
+            "sr-000000000000000000000000é",
+        ] {
+            assert!(!is_session_id(bad), "{bad:?}");
+            let inv = InvitationPayload::new(bad.into(), [1; 32], [2; 32], [3; 32], 1_000);
+            let blob = encrypt_invitation(&keys, &inv).unwrap();
+            assert_eq!(
+                decrypt_invitation(&keys, &blob, 1_000, None),
+                Err(PairingError::MalformedInvitation)
+            );
+        }
     }
 
     #[test]

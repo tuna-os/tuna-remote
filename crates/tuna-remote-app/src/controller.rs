@@ -16,7 +16,7 @@ use tuna_remote_protocol::{
 };
 
 pub const VIEW_CONSENT_TITLE: &str = "Share Your Screen?";
-pub const VIEW_CONSENT_BODY: &str = "Check that the session ID is the one your helper sees. They can only watch and chat; using your mouse and keyboard needs a second approval.\n\nThe system then asks what to share. Turn on “Allow Remote Interaction” there if you may want to give control later.";
+pub const VIEW_CONSENT_BODY: &str = "Ask your helper to read out their security code, and share only if it is the same as yours. They can only watch and chat; using your mouse and keyboard needs a second approval.\n\nThe system then asks what to share. Turn on “Allow Remote Interaction” there if you may want to give control later.";
 
 pub const CONTROL_CONSENT_TITLE: &str = "Allow Control?";
 pub const CONTROL_CONSENT_BODY: &str = "Your helper asks to use your mouse and keyboard. They will be able to click and type on your desktop. You can take control back at any time with Stop Control, or stop everything with End Session.";
@@ -60,22 +60,13 @@ pub fn sanitize_untrusted_chat(raw: &str) -> String {
     out
 }
 
-/// What the sharer compares with the helper, out of band, before sharing (`#8`).
+/// What both people compare, out of band, before the sharer shares the screen (`#8`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerIdentity {
     pub session_id: String,
-    /// The start of the helper's endpoint ID, grouped for reading aloud.
-    pub helper_endpoint: String,
-}
-
-impl PeerIdentity {
-    pub fn new(session_id: &str, helper_endpoint: &[u8; 32]) -> Self {
-        let fp = hex::encode(&helper_endpoint[..8]);
-        Self {
-            session_id: session_id.to_owned(),
-            helper_endpoint: format!("{}:{}:{}:{}", &fp[0..4], &fp[4..8], &fp[8..12], &fp[12..16]),
-        }
-    }
+    /// The same on both sides only if they are connected to each other
+    /// ([`tuna_remote_protocol::security_code`]). `None` until somebody is connected.
+    pub security_code: Option<String>,
 }
 
 /// Format remaining pairing TTL in `MM:SS`.
@@ -213,8 +204,11 @@ impl Default for HelperUiModel {
 }
 
 impl HelperUiModel {
-    pub fn on_code_issued(&mut self, identity: PeerIdentity, code: &PairingCode) {
-        self.identity = Some(identity);
+    pub fn on_code_issued(&mut self, session_id: &str, code: &PairingCode) {
+        self.identity = Some(PeerIdentity {
+            session_id: session_id.to_owned(),
+            security_code: None,
+        });
         self.pairing_code_display = Some(code.formatted());
         self.remaining_ms = PAIRING_TTL_MS;
         self.expired = false;
@@ -223,6 +217,13 @@ impl HelperUiModel {
         self.creating = false;
         self.notice = None;
         self.chat.clear();
+    }
+
+    pub fn on_peer_connected(&mut self, security_code: &str) {
+        self.state = SessionState::Connected;
+        if let Some(identity) = &mut self.identity {
+            identity.security_code = Some(security_code.to_owned());
+        }
     }
 
     /// The stage of the session that the window shows.
@@ -338,7 +339,7 @@ impl HeldInput {
 pub struct SharerUiModel {
     pub state: SessionState,
     pub code_error: Option<String>,
-    /// Session ID and helper endpoint, for the sharer to compare with the helper.
+    /// For the sharer to compare with the helper.
     pub identity: Option<PeerIdentity>,
     /// A code was sent off to be looked up.
     pub connecting: bool,
@@ -411,10 +412,13 @@ impl SharerUiModel {
     }
 
     /// Keep the identity for the out-of-band comparison, before any consent prompt.
-    pub fn on_peer_connected(&mut self, session_id: &str, helper_endpoint: &[u8; 32]) {
+    pub fn on_peer_connected(&mut self, session_id: &str, security_code: &str) {
         self.state = SessionState::Connected;
         self.connecting = false;
-        self.identity = Some(PeerIdentity::new(session_id, helper_endpoint));
+        self.identity = Some(PeerIdentity {
+            session_id: session_id.to_owned(),
+            security_code: Some(security_code.to_owned()),
+        });
         self.pending_view_prompt = true;
     }
 
@@ -555,7 +559,7 @@ mod tests {
     fn helper_model_enforces_expiry_view_only_and_bounded_chat() {
         let mut ui = HelperUiModel::default();
         let code = PairingCode::parse("7K3Q-9F2M").unwrap();
-        ui.on_code_issued(PeerIdentity::new("sr-UI001", &[1; 32]), &code);
+        ui.on_code_issued("sr-UI001", &code);
         assert_eq!(ui.pairing_code_display.as_deref(), Some("7K3Q-9F2M"));
         assert!(!ui.can_request_control());
         assert!(!ui.can_send_input());
@@ -608,11 +612,11 @@ mod tests {
 
         ui.on_connecting();
         assert_eq!(ui.page(), SharerPage::Connecting);
-        ui.on_peer_connected("sr-UI001", &[0xAB; 32]);
+        ui.on_peer_connected("sr-UI001", "1234 5678");
         assert_eq!(ui.page(), SharerPage::Connected);
         let identity = ui.identity.as_ref().unwrap();
         assert_eq!(identity.session_id, "sr-UI001");
-        assert_eq!(identity.helper_endpoint, "abab:abab:abab:abab");
+        assert_eq!(identity.security_code.as_deref(), Some("1234 5678"));
 
         ui.on_revoke_result(Err("portal still open".into()));
         assert!(ui
@@ -635,16 +639,19 @@ mod tests {
         assert_eq!(ui.page(), HelperPage::Start);
         ui.creating = true;
         assert_eq!(ui.page(), HelperPage::Creating);
-        ui.on_code_issued(PeerIdentity::new("sr-1", &[1; 32]), &code);
+        ui.on_code_issued("sr-1", &code);
         assert_eq!(ui.page(), HelperPage::Code);
-        ui.state = SessionState::Connected;
+        assert_eq!(ui.identity.as_ref().unwrap().security_code, None);
+        ui.on_peer_connected("1234 5678");
         assert_eq!(ui.page(), HelperPage::Connected);
+        let shown = ui.identity.as_ref().unwrap().security_code.as_deref();
+        assert_eq!(shown, Some("1234 5678"));
         ui.state = SessionState::Controlling;
         assert_eq!(ui.page(), HelperPage::Viewer);
         ui.push_untrusted_chat("Sharer", "secret", 1);
         ui.state = SessionState::Ended { revoked: true };
         assert_eq!(ui.page(), HelperPage::Start);
-        ui.on_code_issued(PeerIdentity::new("sr-2", &[1; 32]), &code);
+        ui.on_code_issued("sr-2", &code);
         assert!(ui.chat.is_empty());
     }
 

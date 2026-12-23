@@ -36,6 +36,13 @@ fn find_button(widget: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
     None
 }
 
+fn any_label(widget: &gtk4::Widget, wanted: &dyn Fn(&str) -> bool) -> bool {
+    if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+        return wanted(&label.text());
+    }
+    std::iter::successors(widget.first_child(), |c| c.next_sibling()).any(|c| any_label(&c, wanted))
+}
+
 fn check_session_window() {
     const CODE: &str = "7K3Q-9F2M";
     const KEY: [u8; 32] = [0x44; 32];
@@ -160,8 +167,9 @@ fn check_session_window() {
     pump_gtk_events(500);
     assert_eq!(questions(), 0);
 
-    // The longest message does not push "End Session" out of the window.
-    let text = "\n".repeat(4_000) + "x";
+    // The longest message does not push "End Session" out of the window, and is shown as
+    // it was written.
+    let text = "<b>bold</b>".to_owned() + &"\n".repeat(4_000) + "x";
     let encrypted = chat.encrypt_chat(&sid, &own_id, 0, &text).unwrap();
     let event = log
         .append(
@@ -172,6 +180,8 @@ fn check_session_window() {
     rt.block_on(chan.send_control(&ControlMessage::ChatSync { event }))
         .unwrap();
     pump_gtk_events(1_000);
+    assert!(any_label(w.window.upcast_ref(), &|text| text
+        .starts_with("<b>bold</b>")));
     let end = &w.sharer.end[1];
     let bounds = end.compute_bounds(&w.window).unwrap();
     assert!(end.is_mapped() && bounds.y() >= 0.0);

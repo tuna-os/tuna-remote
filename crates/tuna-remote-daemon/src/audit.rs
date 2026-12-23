@@ -231,6 +231,12 @@ impl LocalAuditStore {
         self.sync_peer_events(session_id, &peer)
     }
 
+    pub fn has_session(&self, session_id: &str) -> Result<bool, AuditError> {
+        let conn = self.conn.lock().expect("audit db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT 1 FROM sessions WHERE session_id = ?1")?;
+        Ok(stmt.exists(params![session_id])?)
+    }
+
     /// List all local sessions with verification status.
     pub fn list_sessions(&self) -> Result<Vec<StoredSessionSummary>, AuditError> {
         let raw_rows: Vec<(String, u64, usize)> = {

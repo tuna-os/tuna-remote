@@ -17,7 +17,7 @@ use tuna_remote_protocol::p2panda_boundary::live::{LiveNodeConfig, LiveRendezvou
 use tuna_remote_protocol::p2panda_boundary::{psi_salt_topic, ConfidentialTopic};
 use tuna_remote_protocol::{
     decrypt_invitation, derive_pairing_keys, encrypt_invitation, pairing_epoch, pairing_epochs_at,
-    Argon2Params, AttemptLimiter, InvitationPayload, PairingCode, PairingKeys,
+    Argon2Params, AttemptLimiter, InvitationPayload, PairingCode, PairingError, PairingKeys,
     UsedInvitationTracker, USER_FACING_CODE_ERROR,
 };
 
@@ -40,6 +40,10 @@ pub enum DiscoveryError {
 /// or plaintext invitations.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
+/// Tells whether a blob is an invitation for the code that is looked up. The rendezvous is
+/// open to everybody, so a blob that fails this is skipped and the search goes on.
+pub type BlobFilter = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 pub trait RendezvousBackend: Send + Sync {
     fn publish_blob<'a>(
         &'a self,
@@ -50,6 +54,7 @@ pub trait RendezvousBackend: Send + Sync {
     fn psi_lookup<'a>(
         &'a self,
         querier_topics: HashSet<[u8; 32]>,
+        wanted: BlobFilter,
     ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>>;
 
     fn revoke_topic<'a>(&'a self, topic: [u8; 32]) -> BoxFuture<'a, ()>;
@@ -100,6 +105,7 @@ impl RendezvousBackend for InMemoryRendezvous {
     fn psi_lookup<'a>(
         &'a self,
         querier_topics: HashSet<[u8; 32]>,
+        wanted: BlobFilter,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Vec<Vec<u8>>, DiscoveryError>> + Send + 'a>,
     > {
@@ -121,7 +127,7 @@ impl RendezvousBackend for InMemoryRendezvous {
                 let ct = ConfidentialTopic::from_bytes(q);
                 let salted = psi_salt_topic(ct.as_bytes(), &salt_alice, &salt_bob);
                 if peer_salted.contains(&salted) {
-                    if let Some(blob) = guard.get(ct.as_bytes()) {
+                    if let Some(blob) = guard.get(ct.as_bytes()).filter(|b| wanted(b)) {
                         results.push(blob.clone());
                     }
                 }
@@ -222,6 +228,7 @@ impl RendezvousBackend for P2pandaNetRendezvous {
     fn psi_lookup<'a>(
         &'a self,
         querier_topics: HashSet<[u8; 32]>,
+        wanted: BlobFilter,
     ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>> {
         Box::pin(async move {
             let node = self
@@ -232,15 +239,13 @@ impl RendezvousBackend for P2pandaNetRendezvous {
             // the others only end by timeout.
             let mut lookups = tokio::task::JoinSet::new();
             for topic in querier_topics {
-                let (node, timeout) = (node.clone(), self.lookup_timeout);
-                lookups.spawn(async move { node.lookup(topic, timeout).await });
+                let (node, timeout, wanted) = (node.clone(), self.lookup_timeout, wanted.clone());
+                lookups.spawn(async move { node.lookup(topic, timeout, |b| wanted(b)).await });
             }
             while let Some(found) = lookups.join_next().await {
                 // Network errors collapse into "no match" (uniform user-facing error).
-                if let Ok(Ok(blobs)) = found {
-                    if !blobs.is_empty() {
-                        return Ok(blobs);
-                    }
+                if let Ok(Ok(Some(blob))) = found {
+                    return Ok(vec![blob]);
                 }
             }
             Ok(Vec::new())
@@ -264,6 +269,8 @@ pub struct DiscoveryService<B: RendezvousBackend> {
     kdf_params: Argon2Params,
     attempt_limiter: AttemptLimiter,
     replay_guard: UsedInvitationTracker,
+    /// Topic and session ID of invitations that were tried and led to no session.
+    failed: HashSet<([u8; 32], String)>,
 }
 
 impl<B: RendezvousBackend> DiscoveryService<B> {
@@ -273,6 +280,7 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
             kdf_params,
             attempt_limiter: AttemptLimiter::new(),
             replay_guard: UsedInvitationTracker::new(),
+            failed: HashSet::new(),
         }
     }
 
@@ -344,9 +352,19 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
             }
         }
 
+        // Whoever could encrypt it knows the code, so an invitation that is expired or
+        // malformed ends the search too.
+        let wanted: BlobFilter = Arc::new({
+            let candidates = candidates.clone();
+            move |blob| {
+                candidates.iter().any(|keys| {
+                    decrypt_invitation(keys, blob, now_ms, None) != Err(PairingError::DecryptFailed)
+                })
+            }
+        });
         let lookup = self
             .backend
-            .psi_lookup(candidates.iter().map(|k| k.topic).collect());
+            .psi_lookup(candidates.iter().map(|k| k.topic).collect(), wanted);
         let blobs = match timeout {
             Some(t) => tokio::time::timeout(t, lookup)
                 .await
@@ -376,6 +394,15 @@ impl<B: RendezvousBackend> DiscoveryService<B> {
         self.replay_guard
             .release(&keys.topic, &invitation.session_id);
         self.attempt_limiter.record_failure(&keys.topic);
+        self.failed
+            .insert((keys.topic, invitation.session_id.clone()));
+    }
+
+    /// Whether this invitation was tried before, see [`Self::connection_failed`]. Only then
+    /// may its session ID be in the log store already.
+    pub fn is_retry(&self, keys: &PairingKeys, invitation: &InvitationPayload) -> bool {
+        self.failed
+            .contains(&(keys.topic, invitation.session_id.clone()))
     }
 
     pub async fn withdraw_invitation(&self, topic: [u8; 32]) {
@@ -681,6 +708,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_from_somebody_else_does_not_end_the_search() {
+        let config = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            ..LiveNodeConfig::default()
+        };
+        let stranger = LiveRendezvousNode::spawn(config.clone()).await.unwrap();
+        let config = LiveNodeConfig {
+            bootstrap: vec![BootstrapPeer {
+                node_id: stranger.node_id(),
+                addr: stranger.bound_addrs().await.unwrap()[0],
+            }],
+            ..config
+        };
+        let t = Duration::from_secs(20);
+        let service = |node| {
+            DiscoveryService::new(
+                Arc::new(P2pandaNetRendezvous::new(node, t)),
+                Argon2Params::TEST_FAST,
+            )
+        };
+        let helper = service(LiveRendezvousNode::spawn(config.clone()).await.unwrap());
+        let mut sharer = service(LiveRendezvousNode::spawn(config).await.unwrap());
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let now = 1_700_000_000_000;
+        stranger
+            .publish(topic_at(&code, now), vec![0xAB; 96])
+            .await
+            .unwrap();
+        // The sharer searches with only the stranger there, then the helper appears.
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let inv = InvitationPayload::new(
+                encode_session_id(&[0x11; 16]),
+                [0x22; 32],
+                [0x33; 32],
+                [0x44; 32],
+                now,
+            );
+            helper.publish_invitation(&code, &inv).await.unwrap();
+            inv
+        };
+        let (found, inv) = tokio::join!(sharer.resolve_code("7K3Q-9F2M", now), later);
+        assert_eq!(found.unwrap().1.session_id, inv.session_id);
+    }
+
+    #[tokio::test]
     async fn discovery_attempt_cap_locks_after_five_failures() {
         let rendezvous = Arc::new(InMemoryRendezvous::new());
         let mut sharer = DiscoveryService::new(rendezvous, Argon2Params::TEST_FAST);
@@ -717,6 +790,7 @@ mod tests {
         fn psi_lookup<'a>(
             &'a self,
             _: HashSet<[u8; 32]>,
+            _: BlobFilter,
         ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, DiscoveryError>> {
             Box::pin(std::future::pending())
         }

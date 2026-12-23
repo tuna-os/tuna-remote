@@ -70,8 +70,9 @@ can test guesses offline. If the topic were a plain hash of the code, all
 an invitation of their own and pose as the helper. With `root` in between,
 every guess costs one Argon2id run.
 
-The hour in the salt makes a precomputed table of all codes useless an hour
-later. The sharer does not know when the code was issued, so for the first
+The hour in the salt makes a precomputed table of codes useful for that one
+hour only. It does not prevent such a table: the salt of a future hour is known
+in advance (see `security-model.md`, "Guessing offline"). The sharer does not know when the code was issued, so for the first
 ten minutes of an hour, and the last 30 seconds (clock skew), it looks up
 two topics.
 
@@ -87,7 +88,9 @@ expiry and the attempt cap is to make online guessing useless.
 When the helper generates a code, it also generates:
 
 - `session_id`: 128 random bits, encoded base32, e.g. `sr-7K3Q9F2M...`.
-  This is the stable identifier for the session in logs and UI.
+  This is the stable identifier for the session in logs and UI. The sharer
+  accepts only this exact format, and no ID that is in its log store already,
+  except to try the same code again after a failed connection.
 - `helper_endpoint`: the helper's iroh endpoint ID (its public key).
 - `helper_identity`: an Ed25519 public key for the session. One key per
   session, generated fresh, discarded at session end. Endpoint and
@@ -131,11 +134,28 @@ discovery) and the encrypted blob cross the network.
    Each side also checks that the endpoint ID in the peer's message is the
    one QUIC authenticated, and the sharer checks that the helper's identity
    is the one in the invitation. The helper keeps listening while strangers
-   connect: each handshake has 10 seconds, and up to 16 run side by side.
+   connect. A handshake has 10 seconds, of which the sharer's message may take
+   3 once the connection is up. Up to 16 run side by side, 4 from one address;
+   after that a new one takes the place of the oldest.
+   Until this step is done, a peer can open the control stream only and leave
+   256 KiB unread. Afterwards the sharer can also have 32 video streams open,
+   and leave 21 MB unread.
 3. On success, both sides open a p2panda group (a two-member session
    group via `p2panda-auth`) and append `session.opened` to the session
    record (section 2). The sharer's portal consent dialog is still to
    come: completing the handshake grants no screen access at all.
+4. Both windows show the same **security code** of 8 digits, which the two
+   people compare by voice:
+
+   ```
+   salt = BLAKE3(domain || "/security-code/" || helper_endpoint || sharer_endpoint)
+   out  = Argon2id(password = session_key, salt = salt, parameters as above)
+   code = first 8 bytes of out, big-endian, modulo 10^8
+   ```
+
+   Somebody who knows the pairing code and sits in between has an endpoint of
+   their own towards each side, so the codes differ. Argon2id makes it slow to
+   make up endpoints until the codes agree.
 
 If the code has expired, the invitation is gone, or the session key
 proof fails, the connection is dropped and the attempt is counted
@@ -332,7 +352,8 @@ daemon is in and what the user sees.
    pinned test vectors.
 3. **Endpoint key rotation (#4).** **Fresh iroh endpoint key per
    session.** A relay cannot link sessions by endpoint ID; it still sees
-   IP addresses (`security-model.md` §3). The UI verifies identity via `session_id` + endpoint fingerprint.
+   IP addresses (`security-model.md` §3). People verify each other with the security code
+   (section 1, step 4).
 4. **Media choice (#5).** **Direct H.264 over iroh QUIC streams +
    compact CBOR input stream** for v1 (avoids IronRDP attack surface
    while clipboard/touch are deferred on `tuna-desktop#358`).

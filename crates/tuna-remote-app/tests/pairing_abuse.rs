@@ -13,7 +13,10 @@ use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
 use tuna_remote_daemon::portal::MockPortalBackend;
 use tuna_remote_daemon::session::now_unix_ms;
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
-use tuna_remote_protocol::{encode_session_id, Argon2Params, InvitationPayload, PairingCode};
+use tuna_remote_protocol::{
+    encode_session_id, Argon2Params, InvitationPayload, PairingCode, SessionEventPayload,
+    SessionIdentityKey, SessionLogBuilder,
+};
 
 async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), rx.recv())
@@ -70,7 +73,10 @@ async fn a_code_is_withdrawn_once_the_sharer_is_connected() {
         next(&mut sev).await,
         SharerEvent::PeerConnected { .. }
     ));
-    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::PeerConnected { .. }
+    ));
     assert!(lookup(&rv, &code).await.is_none());
 }
 
@@ -184,4 +190,31 @@ async fn the_sharer_does_not_use_a_code_twice_even_if_the_helper_leaves_it_publi
     while !matches!(next(&mut sev).await, SharerEvent::Ended { .. }) {}
     sharer.send(SharerCommand::Connect(CODE.into()));
     assert!(matches!(next(&mut sev).await, SharerEvent::CodeRejected(_)));
+}
+
+#[tokio::test]
+async fn an_invitation_cannot_name_a_session_that_is_in_the_log_already() {
+    let (rv, hint) = (Arc::new(InMemoryRendezvous::new()), AddrHint::default());
+    let sid = encode_session_id(&[0x11; 16]);
+    let sharer_deps = deps(&rv, &hint);
+    let store = sharer_deps.store.clone();
+    let mut earlier = SessionLogBuilder::new(sid.clone(), SessionIdentityKey::generate());
+    let event = SessionEventPayload::ControlRequested {
+        session_id: sid.clone(),
+    };
+    store
+        .append_event(&earlier.append(now_unix_ms(), event).unwrap())
+        .unwrap();
+
+    let inv = InvitationPayload::new(sid.clone(), [0x22; 32], IDENTITY, KEY, now_unix_ms());
+    DiscoveryService::new(rv.clone(), Argon2Params::TEST_FAST)
+        .publish_invitation(&PairingCode::parse(CODE).unwrap(), &inv)
+        .await
+        .unwrap();
+    let (sharer, mut sev) = SharerBridge::spawn(&tokio::runtime::Handle::current(), sharer_deps);
+    for _ in 0..2 {
+        sharer.send(SharerCommand::Connect(CODE.into()));
+        assert!(matches!(next(&mut sev).await, SharerEvent::CodeRejected(_)));
+    }
+    assert_eq!(store.load_verified(&sid).unwrap().len(), 1);
 }

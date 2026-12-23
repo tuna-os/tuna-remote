@@ -21,7 +21,6 @@ gtk-ui = ["dep:gtk4", "dep:libadwaita", "media-gst"]
 tuna-remote-protocol = { path = "../tuna-remote-protocol", version = "0.1.0" }
 tuna-remote-daemon = { path = "../tuna-remote-daemon", version = "0.1.0" }
 
-hex.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

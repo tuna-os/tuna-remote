@@ -80,12 +80,14 @@ stops that from mattering:
 - The attempt cap, which each side keeps for itself, and the short expiry.
 - Even a successful handshake grants **no access**: the portal consent
   dialog still stands between the attacker and the screen, and it
-  shows the session identity. The sharer sees "someone wants to see
+  shows the security code. The sharer sees "someone wants to see
   your screen" and can deny it. The code alone must never grant
   control, and the UI must never present a guessed-code connection as
-  if it were the expected helper — the session id and endpoint are
-  shown so the sharer can compare them with what their helper told
-  them out of band.
+  if it were the expected helper. Both windows show a security code
+  that depends on both endpoints and the session key, so that the
+  sharer can compare it with what their helper reads out. Someone who
+  connects to both sides under the same session ID gets two different
+  codes (`protocol-sketch.md` §1).
 - The audit log records the attempt (`discovery.completed`,
   `session.opened`, `consent.view.denied`), so a guessing campaign
   leaves evidence on the target machine.
@@ -95,8 +97,18 @@ rendezvous node, which follows from the topic, and bootstrap nodes also see
 salted hashes of the topic. Both can test guesses against that without talking to
 either computer, so no attempt cap applies to them. Each guess costs one
 Argon2id run, because the topic is derived from its output (see
-`protocol-sketch.md`, section 1). Trying a useful share of 2^40 codes within
-ten minutes is out of reach at that cost. Someone who does guess a code can also
+`protocol-sketch.md`, section 1).
+
+The ten minutes that a code is valid do not limit this work. The salt depends
+only on the hour, so everybody knows the salt of any future hour. Someone can
+choose an hour, compute the topics of many codes for it in advance, and look a
+code up at once when it is issued in that hour. A table of all codes takes 2^40
+Argon2id runs of 64 MiB each and serves one hour. With a smaller table, the
+chance to find a given code is the share of the codes in it. So the protection
+is the cost per guess and that the work must be done anew for every hour. The
+security code and the consent dialog stand behind it.
+
+Someone who does guess a code can also
 answer in the helper's place, which knowing the code always allowed: the
 invitation is encrypted with a key that follows from it.
 
@@ -183,8 +195,8 @@ use this service.
   that two endpoint IDs held a session, and when. Endpoint IDs are
   public keys; if they are stable per device, sessions are correlatable
   across time. **Policy (Q3 resolved):** generate a fresh iroh endpoint
-  key per session, and the UI verifies `session_id` + endpoint fingerprint
-  out of band.
+  key per session. People verify each other with the security code instead
+  of a stable key.
 - **What the fresh keys do not hide.** The relay operator can still link
   sessions by IP address. The rendezvous node's key is new for every issued code
   and every lookup, unless two lookups overlap. The relay

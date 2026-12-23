@@ -17,10 +17,11 @@ pub mod p2panda_boundary;
 pub use pairing::{
     benchmark_argon2id, compute_session_proof, decrypt_invitation, derive_pairing_keys,
     encode_session_id, encrypt_invitation, encrypt_invitation_with_nonce, generate_session_id,
-    pairing_epoch, pairing_epochs_at, verify_session_proof, Argon2Params, AttemptLimiter,
-    InvitationPayload, PairingCode, PairingError, PairingKeys, PeerRole, UsedInvitationTracker,
-    CROCKFORD_ALPHABET, DOMAIN_V1, MAX_CLOCK_SKEW_MS, MAX_FAILED_ATTEMPTS_PER_TOPIC,
-    PAIRING_CODE_LEN, PAIRING_EPOCH_MS, PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
+    is_session_id, pairing_epoch, pairing_epochs_at, security_code, verify_session_proof,
+    Argon2Params, AttemptLimiter, InvitationPayload, PairingCode, PairingError, PairingKeys,
+    PeerRole, UsedInvitationTracker, CROCKFORD_ALPHABET, DOMAIN_V1, MAX_CLOCK_SKEW_MS,
+    MAX_FAILED_ATTEMPTS_PER_TOPIC, PAIRING_CODE_LEN, PAIRING_EPOCH_MS, PAIRING_TTL_MS,
+    USER_FACING_CODE_ERROR,
 };
 pub use record::{
     compare_peer_logs, encode_canonical_cbor, verify_event_chain, verify_single_event,

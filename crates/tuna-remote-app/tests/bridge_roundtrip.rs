@@ -79,10 +79,12 @@ async fn pairing_control_chat_and_revoke_round_trip_through_bridge() {
     assert!(matches!(ev, SharerEvent::PeerConnected { .. }), "{ev:?}");
     apply_sharer_event(&mut sm, &ev);
     assert!(sm.pending_view_prompt);
-    assert!(sm.identity.is_some());
     let ev = next(&mut hev).await;
-    assert!(matches!(ev, HelperEvent::PeerConnected));
+    assert!(matches!(ev, HelperEvent::PeerConnected { .. }));
     apply_helper_event(&mut hm, &ev);
+    // Both windows show the same values to compare.
+    assert!(sm.identity.as_ref().unwrap().security_code.is_some());
+    assert_eq!(hm.identity, sm.identity);
 
     // View consent
     sharer.send(SharerCommand::AllowView);
@@ -175,7 +177,10 @@ async fn helper_input_reaches_sharer_portal_only_while_controlling() {
         next(&mut sev).await,
         SharerEvent::PeerConnected { .. }
     ));
-    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::PeerConnected { .. }
+    ));
     sharer.send(SharerCommand::AllowView);
     assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
     assert!(matches!(next(&mut hev).await, HelperEvent::ViewGranted));
@@ -252,7 +257,10 @@ async fn video_reaches_helper_only_after_view_consent() {
         next(&mut sev).await,
         SharerEvent::PeerConnected { .. }
     ));
-    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::PeerConnected { .. }
+    ));
 
     let pkt = |seq| VideoFramePacket {
         seq,
@@ -305,7 +313,10 @@ async fn sharer_consumes_portal_pipewire_fd_on_allow_view_and_survives_capture_f
         next(&mut sev).await,
         SharerEvent::PeerConnected { .. }
     ));
-    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::PeerConnected { .. }
+    ));
 
     sharer.send(SharerCommand::AllowView);
     assert!(matches!(next(&mut sev).await, SharerEvent::ViewGranted));
@@ -372,7 +383,10 @@ async fn pair_until_prompt(
     let SharerEvent::PeerConnected { session_id, .. } = next(&mut sev).await else {
         panic!("expected peer")
     };
-    assert!(matches!(next(&mut hev).await, HelperEvent::PeerConnected));
+    assert!(matches!(
+        next(&mut hev).await,
+        HelperEvent::PeerConnected { .. }
+    ));
     (sharer, sev, hev, sstore, session_id, helper)
 }
 

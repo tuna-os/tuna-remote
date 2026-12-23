@@ -22,12 +22,12 @@ use tuna_remote_daemon::transport::{
     SessionEndpoint, TransportError,
 };
 use tuna_remote_protocol::{
-    Argon2Params, ControlMessage, ControlReleaseReason, InvitationPayload, PairingCode,
-    SessionEndReason, SessionEvent, SessionEventType, SessionState, VideoFramePacket,
+    security_code, Argon2Params, ControlMessage, ControlReleaseReason, InvitationPayload,
+    PairingCode, SessionEndReason, SessionEvent, SessionEventType, SessionState, VideoFramePacket,
     PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
 };
 
-use crate::controller::{HelperUiModel, PeerIdentity, SharerUiModel};
+use crate::controller::{HelperUiModel, SharerUiModel};
 use tuna_remote_daemon::media::validate_untrusted_video_packet;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,11 +77,12 @@ pub enum HelperCommand {
 pub enum HelperEvent {
     CodeIssued {
         session_id: String,
-        /// This side's endpoint, which the sharer sees too.
-        endpoint: [u8; 32],
         code: PairingCode,
     },
-    PeerConnected,
+    PeerConnected {
+        /// Both sides see the same one, see [`security_code`].
+        security_code: String,
+    },
     ViewGranted,
     ViewDenied,
     /// A validated H.264 access unit from the sharer; only emitted once view
@@ -140,7 +141,7 @@ pub enum SharerEvent {
     Cancelled,
     PeerConnected {
         session_id: String,
-        helper_endpoint: [u8; 32],
+        security_code: String,
     },
     ViewGranted,
     ViewDenied(ViewDenyKind),
@@ -421,6 +422,21 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+/// [`security_code`] off the async threads: it is slow on purpose.
+async fn compute_security_code(
+    kdf: Argon2Params,
+    session_key: [u8; 32],
+    helper_endpoint: [u8; 32],
+    sharer_endpoint: [u8; 32],
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        security_code(&session_key, &helper_endpoint, &sharer_endpoint, kdf)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
 async fn helper_run<P, B>(
     deps: BridgeDeps<P, B>,
     cmds: &mut UnboundedReceiver<HelperCommand>,
@@ -461,7 +477,6 @@ where
     }
     let _ = ev.send(HelperEvent::CodeIssued {
         session_id: sess.session_id.clone(),
-        endpoint: ep.endpoint_id(),
         code,
     });
 
@@ -519,7 +534,9 @@ where
     )
     .map_err(err)?;
     let mut chan = chan;
-    let _ = ev.send(HelperEvent::PeerConnected);
+    let security_code =
+        compute_security_code(deps.kdf, key, ep.endpoint_id(), proof.sender_endpoint).await?;
+    let _ = ev.send(HelperEvent::PeerConnected { security_code });
     let (vtx, mut vrx) = unbounded_channel();
     chan.spawn_video_receiver(vtx);
 
@@ -755,7 +772,7 @@ struct HelperConnection<P: PortalBackend> {
     ep: SessionEndpoint,
     sess: DaemonSession<P>,
     chan: AuthenticatedChannel,
-    helper_endpoint: [u8; 32],
+    security_code: String,
 }
 
 /// Sharer side: connect to the helper from the invitation and open the session group.
@@ -812,8 +829,15 @@ where
         None,
     )
     .map_err(err)?;
+    let security_code = compute_security_code(
+        deps.kdf,
+        invitation.session_key,
+        proof.sender_endpoint,
+        ep.endpoint_id(),
+    )
+    .await?;
     Ok(HelperConnection {
-        helper_endpoint: proof.sender_endpoint,
+        security_code,
         ep,
         sess,
         chan,
@@ -879,6 +903,13 @@ where
                     }
                 };
                 match found {
+                    // The helper chooses the session ID. Another session's would mix the logs.
+                    Some(Ok((keys, inv)))
+                        if !disc.is_retry(&keys, &inv)
+                            && deps.store.has_session(&inv.session_id).unwrap_or(false) =>
+                    {
+                        let _ = ev.send(SharerEvent::CodeRejected(USER_FACING_CODE_ERROR.into()));
+                    }
                     Some(Ok(found)) => break found,
                     Some(Err(_)) => {
                         let _ = ev.send(SharerEvent::CodeRejected(USER_FACING_CODE_ERROR.into()));
@@ -901,7 +932,7 @@ where
         ep,
         mut sess,
         mut chan,
-        helper_endpoint,
+        security_code,
     } = connected?;
     // An approval counts only once the user can see who is connected.
     let mut cancelled = false;
@@ -910,7 +941,7 @@ where
     }
     let _ = ev.send(SharerEvent::PeerConnected {
         session_id: sess.session_id.clone(),
-        helper_endpoint,
+        security_code,
     });
 
     let mut video = chan.spawn_video_sender(pacer);
@@ -1144,12 +1175,8 @@ async fn view_denied(chan: &mut AuthenticatedChannel) -> Goodbye {
 /// Fold a bridge event into the helper UI model.
 pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
     match e {
-        HelperEvent::CodeIssued {
-            session_id,
-            endpoint,
-            code,
-        } => m.on_code_issued(PeerIdentity::new(session_id, endpoint), code),
-        HelperEvent::PeerConnected => m.state = SessionState::Connected,
+        HelperEvent::CodeIssued { session_id, code } => m.on_code_issued(session_id, code),
+        HelperEvent::PeerConnected { security_code } => m.on_peer_connected(security_code),
         HelperEvent::ViewGranted => m.state = SessionState::Viewing,
         HelperEvent::ViewDenied => {
             m.notice = Some("The other person declined to share their screen.".into());
@@ -1184,10 +1211,10 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
         SharerEvent::Cancelled => m.connecting = false,
         SharerEvent::PeerConnected {
             session_id,
-            helper_endpoint,
+            security_code,
         } => {
             m.code_error = None;
-            m.on_peer_connected(session_id, helper_endpoint);
+            m.on_peer_connected(session_id, security_code);
         }
         SharerEvent::ViewGranted => {
             m.state = SessionState::Viewing;
@@ -1361,7 +1388,7 @@ mod tests {
         ));
         assert!(matches!(
             hev.recv().await.unwrap(),
-            HelperEvent::PeerConnected
+            HelperEvent::PeerConnected { .. }
         ));
         assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
 

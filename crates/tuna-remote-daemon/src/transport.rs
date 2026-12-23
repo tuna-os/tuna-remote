@@ -10,13 +10,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{presets, Connection, Incoming, RecvStream, SendStream};
+use iroh::endpoint::{
+    presets, Connection, Incoming, IncomingAddr, QuicTransportConfig, RecvStream, SendStream,
+};
 pub use iroh::EndpointAddr;
 use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use rand::rngs::OsRng;
 use thiserror::Error;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tuna_remote_protocol::{
     compute_session_proof, decode_control_frame, decode_video_frame, encode_control_frame,
     encode_video_frame, verify_session_proof, ControlMessage, HandshakeProofFrame, PeerRole,
@@ -68,8 +70,79 @@ pub enum RelayPolicy {
 /// Time for one incoming connection to prove that it knows the session key.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Incoming connections that may be in the handshake at the same time.
+/// Time for the proof itself, once the connection is up. The sharer sends it right away.
+const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Incoming connections that may be in the handshake at the same time, in total and from
+/// one peer. A new one takes the place of the oldest.
 const MAX_PENDING_HANDSHAKES: usize = 16;
+const MAX_PENDING_HANDSHAKES_PER_PEER: usize = 4;
+
+/// Unread data that a peer may send on one stream. Larger than nearly every video frame,
+/// so that a frame does not have to wait for the other side in between.
+const STREAM_WINDOW: u32 = 640 * 1024;
+
+/// Video frames that may be on their way at once, one stream each. The pacer stops the
+/// capture when a frame takes longer than 200 ms, which is 12 frames at 60 per second. The
+/// rest is for the start of a connection, when frames queue up.
+const VIDEO_STREAMS: u32 = 32;
+
+/// Unread data of a whole connection. This leaves room for the control stream even when
+/// every video stream is full, so that nobody reading the video cannot block it.
+const CONNECTION_WINDOW: u32 = (VIDEO_STREAMS + 1) * STREAM_WINDOW;
+
+/// The same before the peer has proven itself, and for the sharer, who receives no video.
+const CONTROL_ONLY_WINDOW: u32 = 256 * 1024;
+const _: () = assert!(CONTROL_ONLY_WINDOW as usize > 2 * MAX_CONTROL_FRAME_BYTES);
+
+/// What a peer may do at first: open the control stream and send little on it.
+fn transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(1u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .stream_receive_window(STREAM_WINDOW.into())
+        .receive_window(CONTROL_ONLY_WINDOW.into())
+        .datagram_receive_buffer_size(None)
+        .build()
+}
+
+/// Handshakes in progress, oldest first.
+#[derive(Default)]
+struct PendingHandshakes(Vec<(PeerAddr, AbortHandle)>);
+
+/// What counts as one peer while its identity is unproven: an IPv4 address, an IPv6
+/// network, or the endpoint ID that the relay reports.
+type PeerAddr = Vec<u8>;
+
+fn peer_addr(addr: IncomingAddr) -> PeerAddr {
+    match addr {
+        IncomingAddr::Ip(addr) => match addr.ip().to_canonical() {
+            std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+            std::net::IpAddr::V6(ip) => ip.octets()[..8].to_vec(),
+        },
+        IncomingAddr::Relay { endpoint_id, .. } => endpoint_id.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+impl PendingHandshakes {
+    /// Abort the handshake whose place a new one from `peer` takes, if there are too many.
+    fn make_room(&mut self, peer: &PeerAddr) {
+        self.0.retain(|(_, task)| !task.is_finished());
+        let same = |(other, _): &(PeerAddr, AbortHandle)| other == peer;
+        let oldest = if self.0.iter().filter(|p| same(p)).count() >= MAX_PENDING_HANDSHAKES_PER_PEER
+        {
+            self.0.iter().position(same)
+        } else if self.0.len() >= MAX_PENDING_HANDSHAKES {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(i) = oldest {
+            self.0.remove(i).1.abort();
+        }
+    }
+}
 
 /// An authenticated peer: the channel, the peer's proof frame, and whether a relay is used.
 pub type Authenticated = (AuthenticatedChannel, HandshakeProofFrame, bool);
@@ -89,13 +162,18 @@ impl HelperSide {
         let conn = incoming
             .await
             .map_err(|e| TransportError::Accept(e.to_string()))?;
-        let (mut send, mut recv) = conn
-            .accept_bi()
+        let first_frame = async {
+            let (send, mut recv) = conn
+                .accept_bi()
+                .await
+                .map_err(|e| TransportError::StreamIo(e.to_string()))?;
+            let frame: HandshakeProofFrame =
+                read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
+            Ok::<_, TransportError>((send, recv, frame))
+        };
+        let (mut send, recv, peer_frame) = tokio::time::timeout(PROOF_TIMEOUT, first_frame)
             .await
-            .map_err(|e| TransportError::StreamIo(e.to_string()))?;
-
-        let peer_frame: HandshakeProofFrame =
-            read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
+            .map_err(|_| TransportError::Accept("the peer stayed silent".into()))??;
         if peer_frame.version != 1 || peer_frame.session_id != self.session_id {
             conn.close(1u32.into(), b"session mismatch");
             return Err(TransportError::OtherSession);
@@ -132,6 +210,8 @@ impl HelperSide {
             ),
         };
         write_cbor_framed(&mut send, &reply, MAX_CONTROL_FRAME_BYTES).await?;
+        conn.set_receive_window(CONNECTION_WINDOW.into());
+        conn.set_max_concurrent_uni_streams(VIDEO_STREAMS.into());
 
         let relay_used = connection_uses_relay(&conn);
         Ok((
@@ -181,6 +261,7 @@ impl SessionEndpoint {
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(secret)
             .alpns(vec![TUNA_REMOTE_ALPN.to_vec()])
+            .transport_config(transport_config())
             .relay_mode(relay_mode)
             .bind()
             .await
@@ -298,8 +379,8 @@ impl SessionEndpoint {
     /// Helper side: wait up to `timeout` for the sharer, whatever else connects meanwhile.
     ///
     /// The endpoint ID is no secret, so anybody may connect. Handshakes run side by side and
-    /// each has its own time limit: a stranger who connects and stays silent does not keep
-    /// the sharer out. Gives up after [`MAX_FAILED_ATTEMPTS_PER_TOPIC`] wrong proofs. Only
+    /// each has its own time limit, and a new one is always taken on, if need be instead of
+    /// the oldest: strangers who connect and stay silent do not keep the sharer out. Gives up after [`MAX_FAILED_ATTEMPTS_PER_TOPIC`] wrong proofs. Only
     /// a peer that names this session counts: the session ID comes from the invitation.
     pub async fn accept_sharer(
         &self,
@@ -311,20 +392,24 @@ impl SessionEndpoint {
     ) -> Result<Authenticated, TransportError> {
         let me = self.helper_side(session_id, session_key, own_identity, own_x25519);
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut handshakes = tokio::task::JoinSet::new();
+        let mut handshakes = JoinSet::new();
+        let mut pending = PendingHandshakes::default();
         let mut wrong_proofs = 0;
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {
                     return Err(TransportError::Accept("timed out waiting for peer".into()));
                 }
-                incoming = self.endpoint.accept(), if handshakes.len() < MAX_PENDING_HANDSHAKES => {
+                incoming = self.endpoint.accept() => {
                     let incoming = incoming
                         .ok_or_else(|| TransportError::Accept("endpoint closed".into()))?;
+                    let peer = peer_addr(incoming.remote_addr());
+                    pending.make_room(&peer);
                     let me = me.clone();
-                    handshakes.spawn(async move {
+                    let task = handshakes.spawn(async move {
                         tokio::time::timeout(HANDSHAKE_TIMEOUT, me.authenticate(incoming)).await
                     });
+                    pending.0.push((peer, task));
                 }
                 Some(done) = handshakes.join_next() => match done {
                     Ok(Ok(Ok(peer))) => return Ok(peer),
@@ -963,6 +1048,112 @@ mod tests {
         };
         let (accepted, (_silent, _peer)) = tokio::join!(accept, others);
         assert_eq!(accepted.unwrap().1.sender_endpoint, sharer.endpoint_id());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_silent_strangers_do_not_keep_the_sharer_out() {
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let stranger = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let sharer = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let accept = helper.accept_sharer("sr-T", &KEY, [1; 32], [2; 32], TEN);
+        let others = async {
+            let mut silent = JoinSet::new();
+            for _ in 0..4 * MAX_PENDING_HANDSHAKES {
+                let (from, to) = (stranger.inner().clone(), helper.addr());
+                silent.spawn(async move {
+                    let conn = from.connect(to, TUNA_REMOTE_ALPN).await;
+                    tokio::time::sleep(TEN).await;
+                    drop(conn);
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::timeout(PROOF_TIMEOUT / 2, connect(&sharer, &helper, &KEY))
+                .await
+                .expect("not held up by the silent strangers")
+                .unwrap()
+        };
+        let (accepted, _peer) = tokio::join!(accept, others);
+        assert_eq!(accepted.unwrap().1.sender_endpoint, sharer.endpoint_id());
+    }
+
+    #[tokio::test]
+    async fn a_new_handshake_takes_the_place_of_the_oldest() {
+        let mut tasks = JoinSet::new();
+        let mut pending = PendingHandshakes::default();
+        let mut start = |pending: &mut PendingHandshakes, peer: u8| {
+            pending.make_room(&vec![peer]);
+            let task = tasks.spawn(std::future::pending::<()>());
+            pending.0.push((vec![peer], task));
+        };
+        let peers = |p: &PendingHandshakes| p.0.iter().map(|(a, _)| a[0]).collect::<Vec<_>>();
+        start(&mut pending, 1);
+        // One peer competes with itself only.
+        for _ in 0..10 {
+            start(&mut pending, 2);
+        }
+        assert_eq!(peers(&pending), [1, 2, 2, 2, 2]);
+        for peer in 3..=13 {
+            start(&mut pending, peer);
+        }
+        assert_eq!(pending.0.len(), MAX_PENDING_HANDSHAKES);
+        start(&mut pending, 14);
+        assert_eq!(pending.0.len(), MAX_PENDING_HANDSHAKES);
+        assert_eq!(peers(&pending)[..2], [2, 2]);
+        // Those that are over take up no room.
+        pending.0[0].1.abort();
+        tokio::task::yield_now().await;
+        assert!(pending.0[0].1.is_finished());
+        start(&mut pending, 15);
+        assert_eq!(pending.0.len(), MAX_PENDING_HANDSHAKES);
+    }
+
+    /// Bytes that `to` takes in when `from` sends all it can on streams that nobody reads.
+    async fn unread_bytes(from: &Connection, to: &Connection) -> u64 {
+        let mut streams = JoinSet::new();
+        for i in 0..200 {
+            let conn = from.clone();
+            streams.spawn(async move {
+                let mut stream = if i % 2 == 0 {
+                    conn.open_uni().await.unwrap()
+                } else {
+                    conn.open_bi().await.unwrap().0
+                };
+                while stream.write_all(&[0; 16 * 1024]).await.is_ok() {}
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        to.stats().udp_rx.bytes
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_can_leave_only_so_much_unread() {
+        // Before the proof.
+        let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let stranger = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
+        let (held, conn) = tokio::join!(
+            async { helper.inner().accept().await.unwrap().await.unwrap() },
+            stranger.inner().connect(helper.addr(), TUNA_REMOTE_ALPN)
+        );
+        let before = unread_bytes(&conn.unwrap(), &held).await;
+
+        // In a session, from the helper, who has nothing but control messages to send,
+        // and from the sharer.
+        let ((_h, helper), (_s, sharer)) = connected_pair().await;
+        let from_helper = unread_bytes(&helper.conn, &sharer.conn).await;
+        let from_sharer = unread_bytes(&sharer.conn, &helper.conn).await;
+        assert!(before <= 1_000_000, "{before}");
+        assert!(from_helper <= 1_000_000, "{from_helper}");
+        assert!(from_sharer <= 25_000_000, "{from_sharer}");
+
+        // Unread video does not hold up the control stream.
+        let mut control = (helper, sharer);
+        control
+            .1
+            .send_control(&ControlMessage::ViewRequest)
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(TEN, control.0.recv_control()).await;
+        assert_eq!(got.unwrap().unwrap(), ControlMessage::ViewRequest);
     }
 
     #[tokio::test]

@@ -94,11 +94,11 @@ fn property_row(title: &str) -> adw::ActionRow {
         .build()
 }
 
-/// The two values that the sharer compares with the helper.
+/// The session, and the code that both people compare.
 pub(super) struct IdentityRows {
     pub(super) group: adw::PreferencesGroup,
     session: adw::ActionRow,
-    endpoint: adw::ActionRow,
+    security_code: adw::ActionRow,
 }
 
 impl IdentityRows {
@@ -106,16 +106,18 @@ impl IdentityRows {
         let rows = Self {
             group: adw::PreferencesGroup::new(),
             session: property_row("Session ID"),
-            endpoint: property_row("Helper’s Computer"),
+            security_code: property_row("Security Code"),
         };
+        rows.group.add(&rows.security_code);
         rows.group.add(&rows.session);
-        rows.group.add(&rows.endpoint);
         rows
     }
 
     pub(super) fn show(&self, identity: &PeerIdentity) {
         self.session.set_subtitle(&identity.session_id);
-        self.endpoint.set_subtitle(&identity.helper_endpoint);
+        let code = identity.security_code.as_deref();
+        self.security_code.set_visible(code.is_some());
+        self.security_code.set_subtitle(code.unwrap_or_default());
     }
 }
 
@@ -313,7 +315,7 @@ impl SharerPages {
         let connected = status_page(
             "user-available-symbolic",
             "Connected",
-            "Your helper is waiting for you to share your screen. Check that they see the same session ID.",
+            "Your helper is waiting for you to share your screen. Check that they see the same security code.",
         );
         let identity = IdentityRows::new();
         let end_connected = pill("_End Session", Some("destructive-action"));
@@ -492,7 +494,7 @@ impl HelperPages {
 
         let connected = spinner_page(
             "Connected",
-            "Waiting for the other person to share their screen. They may ask you to compare these values.",
+            "Read your security code to the other person. If theirs is different, somebody else is connected: end the session.",
         );
         let end_connected = pill("_End Session", Some("destructive-action"));
         let content = column();

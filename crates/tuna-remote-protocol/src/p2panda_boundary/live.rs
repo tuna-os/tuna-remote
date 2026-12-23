@@ -5,8 +5,8 @@
 //! pairing topic, so the pairing topic itself never leaves the process. Only
 //! AEAD-encrypted invitation blobs travel over the overlay.
 //!
-//! Wire format (one gossip message): `[TAG_REQUEST]` asks holders of the topic to
-//! re-send, `[TAG_BLOB, blob...]` carries an encrypted invitation.
+//! Wire format (one gossip message): `[TAG_REQUEST, random...]` asks holders of the topic
+//! to re-send, `[TAG_BLOB, blob...]` carries an encrypted invitation.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -25,6 +25,8 @@ use p2panda_store::topics::TopicStore;
 use p2panda_store::{SqliteStoreBuilder, Transaction};
 use p2panda_sync::protocols::TopicLogSyncEvent;
 use p2panda_sync::FromSync;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -506,13 +508,14 @@ impl LiveRendezvousNode {
             .map_err(net_err)
     }
 
-    /// Ask the holder of `topic`, and anyone else on its overlay, for blobs until `timeout`
-    /// (returns early once at least one blob arrived).
+    /// Ask the holder of `topic`, and anyone else on its overlay, for a blob that `wanted`
+    /// accepts, until `timeout`. Others are ignored: anyone on the overlay can send one.
     pub async fn lookup(
         &self,
         topic: [u8; 32],
         timeout: Duration,
-    ) -> Result<Vec<Vec<u8>>, BoundaryError> {
+        wanted: impl Fn(&[u8]) -> bool,
+    ) -> Result<Option<Vec<u8>>, BoundaryError> {
         self.add_holder(&topic).await?;
         let handle = self
             .gossip
@@ -520,24 +523,27 @@ impl LiveRendezvousNode {
             .await
             .map_err(net_err)?;
         let mut rx = handle.subscribe();
-        let mut found = Vec::new();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut tick = tokio::time::interval(REQUEST_INTERVAL);
         loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => break,
-                _ = tick.tick() => { let _ = handle.publish(vec![TAG_REQUEST]).await; }
+                _ = tokio::time::sleep_until(deadline) => return Ok(None),
+                _ = tick.tick() => {
+                    // Gossip drops a message with the content of an earlier one, whoever
+                    // sent that, so each request is unique.
+                    let mut request = [TAG_REQUEST; 17];
+                    OsRng.fill_bytes(&mut request[1..]);
+                    let _ = handle.publish(request.to_vec()).await;
+                }
                 m = rx.next() => match m {
-                    Some(Ok(m)) if m.first() == Some(&TAG_BLOB) => {
-                        found.push(m[1..].to_vec());
-                        break;
+                    Some(Ok(m)) if m.first() == Some(&TAG_BLOB) && wanted(&m[1..]) => {
+                        return Ok(Some(m[1..].to_vec()));
                     }
                     Some(_) => {}
-                    None => break,
+                    None => return Ok(None),
                 },
             }
         }
-        Ok(found)
     }
 }
 
@@ -638,15 +644,26 @@ mod tests {
         a.publish(topic, b"sealed".to_vec()).await.unwrap();
         // republish replaces the previous holder
         a.publish(topic, b"sealed".to_vec()).await.unwrap();
-        let got = b.lookup(topic, Duration::from_secs(20)).await.unwrap();
-        assert_eq!(got, vec![b"sealed".to_vec()]);
+        let got = b
+            .lookup(topic, Duration::from_secs(20), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(b"sealed".to_vec()));
+
+        // Anyone on the overlay can answer, and the holder answers everyone who asks.
+        b.publish(topic, b"junk".to_vec()).await.unwrap();
+        let got = c
+            .lookup(topic, Duration::from_secs(20), |blob| blob == b"sealed")
+            .await
+            .unwrap();
+        assert_eq!(got, Some(b"sealed".to_vec()));
 
         a.revoke(&topic).await;
         let none = b
-            .lookup([9u8; 32], Duration::from_millis(600))
+            .lookup([9u8; 32], Duration::from_millis(600), |_| true)
             .await
             .unwrap();
-        assert!(none.is_empty());
+        assert_eq!(none, None);
     }
 
     #[tokio::test]
@@ -952,8 +969,11 @@ mod tests {
         let b = LiveRendezvousNode::spawn(with_hub).await.unwrap();
         let topic = [8u8; 32];
         a.publish(topic, b"sealed".to_vec()).await.unwrap();
-        let got = b.lookup(topic, Duration::from_secs(30)).await.unwrap();
-        assert_eq!(got, vec![b"sealed".to_vec()]);
+        let got = b
+            .lookup(topic, Duration::from_secs(30), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(b"sealed".to_vec()));
     }
 
     #[tokio::test]

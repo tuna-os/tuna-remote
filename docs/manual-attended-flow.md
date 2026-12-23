@@ -69,18 +69,18 @@ Run these steps in order with the **Helper** in the **Give Help** view and the *
 
 1. **Code (`WAITING_FOR_SHARER`)**
    - **Action:** In the Helper's **Give Help** view, click **Create Code**.
-   - **Expected result:** `DaemonSession::new_helper` creates a `session_id` and 8-character Crockford base32 pairing code (e.g. `7K3Q-9F2M`). The UI displays the code, `Expires in 10:00` counting down (`PAIRING_TTL_MS = 600_000` ms), the **Session ID** and **Helper’s Computer** rows, and the buttons **Cancel** and **Copy Code**.
+   - **Expected result:** `DaemonSession::new_helper` creates a `session_id` and 8-character Crockford base32 pairing code (e.g. `7K3Q-9F2M`). The UI displays the code, `Expires in 10:00` counting down (`PAIRING_TTL_MS = 600_000` ms), the **Session ID** row, and the buttons **Cancel** and **Copy Code**.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 2. **Connect (`DISCOVERED` -> `CONNECTED`)**
    - **Action:** Read the 8-character code out of band to the Sharer. In the Sharer's **Get Help** view, enter the code in **Pairing Code** and click **Connect**.
    - **Expected result:** Confidential discovery resolves the invitation (`DISCOVERED`), iroh QUIC completes mutual `session_key` authentication, and both daemons open the 2-member `p2panda-auth` group (`CONNECTED`).
-     - Sharer UI shows the **Session ID** and **Helper’s Computer** rows and opens the **Share Your Screen?** dialog, which repeats them.
-     - Helper UI shows **Connected** with `"Waiting for the other person to share their screen."` and the same two values.
+     - Sharer UI shows the **Security Code** (8 digits) and **Session ID** rows and opens the **Share Your Screen?** dialog, which repeats them.
+     - Helper UI shows **Connected** and the same two values.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 3. **Consent — in-app and real `xdg-desktop-portal` dialog (`CONNECTED` -> `VIEWING`)**
-   - **Action:** Verify out of band that the Sharer's displayed session ID and endpoint match the Helper's. On the Sharer's in-app prompt (**Share Your Screen?**), click **Share Screen**. Then answer the real GNOME / TunaOS `xdg-desktop-portal` system confirmation dialog by selecting a monitor or window and approving the share.
+   - **Action:** Let the Helper read out their security code, and check that the Sharer sees the same. On the Sharer's in-app prompt (**Share Your Screen?**), click **Share Screen**. Then answer the real GNOME / TunaOS `xdg-desktop-portal` system confirmation dialog by selecting a monitor or window and approving the share.
    - **Expected result:** `AshpdPortalBackend::open_view_session` runs `RemoteDesktop` (`CreateSession`, `SelectDevices` for keyboard + pointer with `PersistMode::DoNot`) and `ScreenCast` (`SelectSources` for monitor + window, `CursorMode::EMBEDDED`, `PersistMode::DoNot`, `Start`), opens the PipeWire FD, acquires session idle/suspend inhibition, and shows the `"Screen sharing active"` desktop notification. No restore token is persisted.
    - **Result:** `[ ] Pass  [ ] Fail`
 
