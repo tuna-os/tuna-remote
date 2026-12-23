@@ -4,7 +4,7 @@ This runbook covers the one deferred acceptance criterion for issue #5: running 
 
 > **Ready for a live run:** input delivery, the helper's mouse buttons and scroll, the relays, and pairing without a bootstrap node are on main.
 
-> **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). No node runs until a code is issued or entered. If the stores cannot be opened, the app shows the error in a banner and the session buttons are disabled.
+> **Demo mode:** `--demo` and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). The normal launch, `flatpak run org.tunaos.Remote`, uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). No node runs until a code is issued or entered. If the stores cannot be opened, the app shows the error in a banner and the session buttons are disabled.
 
 ## 1. Prerequisites
 
@@ -45,7 +45,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 3. Launch the app on each machine:
 
    ```sh
-   flatpak run org.tunaos.Remote --live
+   flatpak run org.tunaos.Remote
    ```
 
    (The Flatpak entrypoint is `/app/bin/tuna-remote`. Passing `--smoke-dir <DIR>` runs the automated single-window `MockPortalBackend` screenshot walkthrough instead of an interactive session.)
@@ -56,7 +56,7 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
 - **Bootstrap peers (`TUNA_REMOTE_BOOTSTRAP`):** optional. The code and the relays are enough for the two computers to find each other; see [internet-pairing.md](internet-pairing.md), which also has the standalone two-machine pairing test. To use a node of your own ([bootstrap-node.md](bootstrap-node.md)), pass it into the Flatpak:
 
   ```sh
-  flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote --live
+  flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote
   ```
 
 - If testing on a LAN or behind restrictive NAT/firewalls, note in the results whether the session connected directly or via a public iroh relay (and confirm that the start pages mention the relay and that **Privacy and Limits** explains it).

@@ -37,7 +37,7 @@ clients: TUNA_REMOTE_BOOTSTRAP=<node id>@<public ip>:4433
 Replace `<public ip>` with the real address. To start the app with it:
 
 ```sh
-flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<node id>@<ip>:4433 org.tunaos.Remote --live
+flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<node id>@<ip>:4433 org.tunaos.Remote
 ```
 
 To try it without systemd:

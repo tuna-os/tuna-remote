@@ -39,15 +39,14 @@ the security review has not happened. Checked against the code on 2026-12-22.
 | --- | --- |
 | Pairing codes, encrypted invitations, signed session log, encrypted chat, consent states | Work, with automated tests |
 | Encrypted connection between two computers (iroh) | Works, directly or through a public relay |
-| Pairing, on one network or across isolated ones | Works in `--live` mode, through the public iroh relays. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
+| Pairing, on one network or across isolated ones | Works, through the public iroh relays. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
 | Screen capture through the GNOME portal | Works against a real, headless GNOME 50 session ([test](docs/e2e-harness.md#headless-gnome-lane)). Not tried on a physical desktop or from the Flatpak ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
 | Mouse and keyboard control | Works against the same headless GNOME session. Nobody has used it between two computers |
 | Check that the portal session closed after a revoke | Works: it asks the portal, and waits for the desktop to close the input connection. Otherwise the app reports a failed revoke |
 | Security review | Not done; it blocks any public release ([#14](https://github.com/tuna-os/tuna-remote/issues/14)) |
 
-**The app starts as a demo.** Without `--live`, it uses a simulated desktop and
-an in-memory rendezvous, so it cannot reach another computer. Release v0.1.0
-has only this demo; `--live` came later and is on `main`.
+**`--demo` shows the app without a second computer.** It uses a simulated desktop
+and an in-memory rendezvous. Release v0.1.0 has only this demo.
 
 [#16](https://github.com/tuna-os/tuna-remote/issues/16) tracks the first
 working session.

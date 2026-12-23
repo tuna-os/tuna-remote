@@ -19,9 +19,9 @@ after the review needs a new review.
     [docs/security-review-gate.md](../../../docs/security-review-gate.md)) is signed off
     and closed;
   - the attended test above passes;
-  - `tag` and `commit` in the manifest point at a release that contains `--live` and whose
+  - `tag` and `commit` in the manifest point at a release that is not only a demo and whose
     `release-gate` job passed; the gate script does not check this. `v0.1.0` must not be
-    used: it was tagged before any review and does not contain `--live`.
+    used: it was tagged before any review and contains only the demo.
 
 - Follow [docs/manual-attended-flow.md](../../../docs/manual-attended-flow.md) and launch both
-  Flatpaks with `--live` (or `TUNA_REMOTE_LIVE=1`); without it the app runs on mocks.
+  Flatpaks without `--demo`, which runs on mocks.
