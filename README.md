@@ -33,13 +33,13 @@ make outbound connections, so it works behind home routers.
 
 **Pre-release prototype.** The protocol and the session logic work in tests.
 The parts that touch a real desktop and a real network are not finished, and
-the security review has not happened. Checked against the code on 2026-12-22.
+the security review has not happened. Checked against the code on 2026-12-23.
 
 | Part | State |
 | --- | --- |
 | Pairing codes, encrypted invitations, signed session log, encrypted chat, consent states | Work, with automated tests |
 | Encrypted connection between two computers (iroh) | Works, directly or through a public relay |
-| Pairing, on one network or across isolated ones | Works in `--live` mode, if you supply a bootstrap node. CI tests it between two isolated networks on one machine; nobody has tried two real home networks ([#18](https://github.com/tuna-os/tuna-remote/issues/18)) |
+| Pairing, on one network or across isolated ones | Works in `--live` mode, if you supply a bootstrap node. The `internet-pairing` workflow pairs a helper and a sharer on separate GitHub-hosted machines, with the bootstrap node on a third, through the public iroh relays; it [passed on `main`](https://github.com/tuna-os/tuna-remote/actions/runs/51464158634). It runs an example program, not the installed Flatpak; the `flatpak-lab` workflow covers two installed Flatpaks, on one host. Nobody has tried two real home networks yet ([details](docs/internet-pairing.md)) |
 | Bootstrap node, which pairing needs | None is running. You can [run your own](docs/bootstrap-node.md) |
 | Screen capture through the GNOME portal | Tested automatically between two installed Flatpaks, each on a headless GNOME 50 desktop in a container on one machine ([test](docs/e2e-harness.md#two-flatpak-lane)). Not tried on a physical desktop ([#5](https://github.com/tuna-os/tuna-remote/issues/5), [#22](https://github.com/tuna-os/tuna-remote/issues/22)) |
 | Mouse and keyboard control | Tested automatically in the same two containers. No person has used it between two computers |
