@@ -518,7 +518,11 @@ impl HelperPages {
             .ellipsize(gtk4::pango::EllipsizeMode::End)
             .css_classes(["heading"])
             .build();
-        let request_control = gtk4::Button::builder().use_underline(true).build();
+        // May shorten its label, so that the bar fits a phone with any font.
+        let request_control = gtk4::Button::builder()
+            .use_underline(true)
+            .can_shrink(true)
+            .build();
         let end_viewing = gtk4::Button::builder()
             .label("_End Session")
             .use_underline(true)
