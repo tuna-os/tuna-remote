@@ -30,6 +30,8 @@ pub struct Behaviour {
     /// Portal device types the user allows: 1 keyboard, 2 pointer.
     pub allowed_devices: AtomicU32,
     pub user_cancels: AtomicBool,
+    /// The portal takes a moment to answer that a session was created.
+    pub slow_to_create: AtomicBool,
     /// Nobody answers the dialog.
     pub leave_dialog_open: AtomicBool,
     pub dialogs_shown: AtomicU32,
@@ -345,6 +347,9 @@ impl RemoteDesktop {
             .lock()
             .unwrap()
             .push(session.to_string());
+        if self.0.slow_to_create.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         let results = HashMap::from([("session_handle", Variant::from(session.as_str()))]);
         respond(conn, &header, &options, 0, results).await
     }

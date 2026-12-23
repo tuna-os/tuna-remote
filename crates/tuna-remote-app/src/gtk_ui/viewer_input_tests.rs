@@ -2,17 +2,14 @@
 //! synthetic X input. This is the only coverage of the controller wiring itself;
 //! the pure helpers are tested in `controller.rs`.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, Stdio};
-use std::time::Instant;
 
+use super::test_display::{run_with_display, wait_until};
 use super::*;
 
 const TEST_NAME: &str =
     "gtk_ui::viewer_input_tests::viewer_input_reaches_sink_only_while_controlling";
-/// Set in the child process only: the number of the private X display.
-const DISPLAY_VAR: &str = "TUNA_VIEWER_INPUT_TEST_DISPLAY";
 
 const VIEWER_W: i32 = 400;
 const VIEWER_H: i32 = 300;
@@ -27,61 +24,9 @@ const BTN_RIGHT: u32 = 0x111;
 const KEY_TAB: u32 = 15;
 const KEY_A: u32 = 30;
 
-struct Xvfb(Child);
-
-impl Drop for Xvfb {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// GTK reads its display from the environment, so the checks run in a child process
-/// instead of changing the environment of the other tests.
 #[test]
 fn viewer_input_reaches_sink_only_while_controlling() {
-    if let Ok(display) = std::env::var(DISPLAY_VAR) {
-        return check_viewer_input(&display);
-    }
-
-    let mut xvfb = match Command::new("Xvfb")
-        .args(["-displayfd", "1", "-screen", "0", "800x800x24"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => Xvfb(child),
-        // Never skip silently in CI, where this is the only check of the wiring.
-        Err(e) if std::env::var_os("CI").is_none() => {
-            eprintln!("skipped: cannot start Xvfb: {e}");
-            return;
-        }
-        Err(e) => panic!("cannot start Xvfb: {e}"),
-    };
-    let mut display = String::new();
-    BufReader::new(xvfb.0.stdout.take().unwrap())
-        .read_line(&mut display)
-        .unwrap();
-    let display = display.trim();
-    assert!(!display.is_empty(), "Xvfb exited without a display");
-
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST_NAME, "--nocapture"])
-        .env(DISPLAY_VAR, display)
-        .env("DISPLAY", format!(":{display}"))
-        .env("GDK_BACKEND", "x11")
-        .env("GSK_RENDERER", "cairo")
-        .env("GTK_A11Y", "none")
-        .env("GSETTINGS_BACKEND", "memory")
-        .env_remove("XAUTHORITY")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && stdout.contains("1 passed"),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    run_with_display(TEST_NAME, check_viewer_input);
 }
 
 /// Just enough of an X11 client to send XTEST input.
@@ -154,14 +99,6 @@ impl FakeInput {
 
     fn move_to(&mut self, position: (i16, i16)) {
         self.send(6, 0, position);
-    }
-}
-
-fn wait_until(what: &str, cond: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !cond() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        pump_gtk_events(20);
     }
 }
 

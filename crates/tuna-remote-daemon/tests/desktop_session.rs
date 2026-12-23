@@ -433,3 +433,34 @@ async fn giving_up_while_the_dialog_is_open_leaves_nothing_behind() {
     desktop.behaviour.wait_no_monitors().await;
     assert_nothing_left(&desktop, &portal).await;
 }
+
+#[tokio::test]
+async fn giving_up_while_the_session_is_created_leaves_nothing_behind() {
+    let desktop = Desktop::start(KEYBOARD | POINTER).await;
+    desktop
+        .behaviour
+        .slow_to_create
+        .store(true, Ordering::SeqCst);
+    let portal = portal(&desktop);
+    let created = || {
+        let sessions = desktop.behaviour.created_sessions.lock().unwrap();
+        sessions.first().cloned()
+    };
+    tokio::select! {
+        result = portal.open_view_session(None) => panic!("given up too late: {result:?}"),
+        () = async {
+            while created().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    let session = created().unwrap();
+    for _ in 0..500 {
+        if !desktop.session_exists(&session).await {
+            assert_eq!(desktop.behaviour.dialogs_shown.load(Ordering::SeqCst), 0);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the portal session was left open");
+}

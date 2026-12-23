@@ -93,8 +93,8 @@ Run these steps in order with the **Helper** in the **Give Help** view and the *
    - **Result:** `[ ] Pass  [ ] Fail`
 
 5. **Request and grant control (`VIEWING` -> `CONTROLLING`)**
-   - **Action:** In the Helper's **Give Help** view, click **Request Control**. The Sharer must have turned on **Allow Remote Interaction** in the system dialog of step 3; otherwise granting control fails with a message that says so. On the Sharer's second, distinct prompt (**Allow Control?**), click **Allow Control**.
-   - **Expected result:** Helper cannot control until this second approval completes. On approval, `grant_control_consent` calls `RemoteDesktop::connect_to_eis` to open the `libei` (`reis`) input socket, promotes the `p2panda-auth` group permission to `Write`, logs `control.granted`, sends the `"Remote control granted"` notification, and enters `CONTROLLING`. Helper status changes to **You Have Control**, with a coloured frame around the screen; Sharer status changes to **Your Helper Has Control**.
+   - **Action:** In the Helper's **Give Help** view, click **Request Control**. The Sharer must have turned on **Allow Remote Interaction** in the system dialog of step 3; otherwise granting control fails with a message that says so. On the Sharer's second, distinct prompt (**Allow Control?**), click **Allow Control** (it becomes active after a second).
+   - **Expected result:** Helper cannot control until this second approval completes. On approval, `grant_control_consent` calls `RemoteDesktop::connect_to_eis` to open the `libei` (`reis`) input socket, promotes the `p2panda-auth` group permission to `Write`, logs `control.granted`, sends the `"Remote control granted"` notification, and enters `CONTROLLING`. Helper status changes to **You Have Control**, with a coloured frame around the screen; Sharer status changes to **Your Helper Has Control**. **Stop Control** on the Sharer returns both to view-only without ending the session; the Helper can ask again after 10 seconds.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 6. **Pointer and keyboard input (`CONTROLLING`)**
@@ -134,12 +134,17 @@ Run these steps in order with the **Helper** in the **Give Help** view and the *
    - **Expected result:** The Helper UI withholds input (`can_send_input() == false`), and on the Sharer daemon `DaemonSession::handle_remote_input` enforces the 3-point `ConsentTriad`, drops any incoming `InputEvent` immediately without queuing, increments `dropped_input_attempts`, and logs `"dropped remote input outside authorized CONTROLLING state"` at `WARN` level (for the 1st, 2nd, 4th, 8th… dropped event, with the total). Nothing moves or types on the Sharer's desktop, and nothing replays later if control is subsequently granted.
    - **Result:** `[ ] Pass  [ ] Fail`
 
-4. **Touch, keysym, and clipboard controls are absent (`tuna-desktop#358`)**
+4. **Ending while the system dialog is open**
+   - **Action:** On a fresh session in `CONNECTED`, click **Share Screen**, leave the system dialog unanswered, and click **End Session** in the Sharer's window.
+   - **Expected result:** The system dialog disappears, both sides show that the session ended, and no sharing indicator appears.
+   - **Result:** `[ ] Pass  [ ] Fail`
+
+5. **Touch, keysym, and clipboard controls are absent (`tuna-desktop#358`)**
    - **Action:** Open **Main Menu › Privacy and Limits** and **Main Menu › About Remote › Troubleshooting › Debugging Information**, and look at all controls in **Get Help** and **Give Help**.
    - **Expected result:** The debugging information reports `Touch input: Not supported yet (needs tuna-desktop#358)` and `Clipboard sync: Not supported yet (needs tuna-desktop#358)`, **Privacy and Limits** states that clipboard sync and touch input are not included in this version, and no touch, keysym, or clipboard controls appear anywhere in the UI.
    - **Result:** `[ ] Pass  [ ] Fail`
 
-5. **App killed right after revoke**
+6. **App killed right after revoke**
    - **Action:** While sharing, click **End Session** on the Sharer and right after that run `flatpak kill org.tunaos.Remote` on the Sharer.
    - **Expected result:** GNOME's sharing indicator disappears from the Sharer's top bar, and the Helper can no longer view or control the screen.
    - **Result:** `[ ] Pass  [ ] Fail`
@@ -195,6 +200,7 @@ Verify the output against [`packaging/flatpak/org.tunaos.Remote.yml`](../packagi
 - [ ] Pass / [ ] Fail — Screen locked before or during the system dialog fails loudly
 - [ ] Pass / [ ] Fail — Portal dialog denied fails loudly with no silent retry
 - [ ] Pass / [ ] Fail — Input sent while `VIEWING` has no effect (dropped, not queued)
+- [ ] Pass / [ ] Fail — **End Session** while the system dialog is open withdraws the dialog
 - [ ] Pass / [ ] Fail — Touch, keysym, and clipboard controls absent (`tuna-desktop#358`)
 - [ ] Pass / [ ] Fail — App killed right after **End Session**: GNOME's sharing indicator disappears
 

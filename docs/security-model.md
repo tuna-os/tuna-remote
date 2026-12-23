@@ -262,6 +262,17 @@ event that cannot be delivered is an error or a counted drop, never a silent
 success. When control ends, keys and buttons that the helper still holds are
 released.
 
+The helper also decides when it asks and writes, so the sharer's side limits that.
+Only one control request is put to the user at a time. For 10 seconds after a
+refusal, or after the user stopped control, requests are declined without asking.
+Chat that arrives before view consent goes into the log but is not shown, and a
+message has at most 20 lines. Approving becomes possible one second after a
+question appears, so that a click meant for something else does not count.
+
+The user can take control back without ending the session (**Stop Control**). That
+closes the input path, removes the group permission and logs `control.released`.
+If it fails, the session ends.
+
 Control reaches further than the picture. If the user shares one window, the
 pointer is mapped to that window, but the keyboard goes to whatever has the
 focus on the desktop.
@@ -270,6 +281,11 @@ focus on the desktop.
 
 If the desktop ends the session by itself, for example when the user stops
 sharing from the system menu, the app revokes at once and tells the helper.
+
+Ending works at any time, also while the system dialog is open: the dialog is
+withdrawn, and an answer that comes too late starts nothing and is not sent to
+the helper. The same happens when the helper leaves meanwhile. Closing the window
+during a session asks first, and then ends the session before the window goes.
 
 Ending or revoking a session is a single user action that must:
 

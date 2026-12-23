@@ -23,8 +23,9 @@ flow, rebuilt for Linux and GNOME:
    built-in chat.
 5. If the helper needs to click or type, they ask. The sharer approves,
    and only then does the helper get control.
-6. The sharer can end the session at any time, with one click. Ending it
-   closes everything: the screen share, the connection, and the permission.
+6. The sharer can take control back or end the session at any time, with one
+   click. Ending it closes everything: the screen share, the connection, and the
+   permission.
 
 No account is needed on either side. No ports need opening. Both sides
 make outbound connections, so it works behind home routers.

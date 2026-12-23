@@ -259,7 +259,8 @@ daemon is in and what the user sees.
    granted, not merely unused.
 6. **Request control.** Helper asks. Sharer sees a second, distinct
    prompt ("Let this person control your mouse and keyboard?"). Deny
-   leaves the session in `VIEWING` with `control.denied` logged.
+   leaves the session in `VIEWING` with `control.denied` logged, and
+   further requests are declined without a prompt for 10 seconds.
    Grant opens the libei input path and appends `control.granted`.
    State: `CONTROLLING`.
 7. **End or revoke.** Either side ends the session at any time. The
@@ -267,8 +268,9 @@ daemon is in and what the user sees.
    session, drops the iroh connection, appends `session.revoked` (or
    `session.ended`), and verifies the portal session is actually
    closed. If verification fails, the daemon reports it loudly rather
-   than silently succeeding. Control can also be released back to
-   view-only without ending the session (`control.released`).
+   than silently succeeding. The sharer can also take control back
+   without ending the session: the state is `VIEWING` again, the helper
+   gets a `ControlRelease` message, and `control.released` is logged.
 
 ## 4. Explicitly NOT in v1
 

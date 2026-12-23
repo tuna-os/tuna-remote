@@ -22,8 +22,9 @@ use tuna_remote_daemon::transport::{
     SessionEndpoint, TransportError,
 };
 use tuna_remote_protocol::{
-    Argon2Params, ControlMessage, InvitationPayload, PairingCode, SessionEndReason, SessionEvent,
-    SessionEventType, SessionState, VideoFramePacket, PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
+    Argon2Params, ControlMessage, ControlReleaseReason, InvitationPayload, PairingCode,
+    SessionEndReason, SessionEvent, SessionEventType, SessionState, VideoFramePacket,
+    PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
 };
 
 use crate::controller::{HelperUiModel, PeerIdentity, SharerUiModel};
@@ -87,6 +88,8 @@ pub enum HelperEvent {
     /// consent was granted.
     Video(ReceivedVideoFrame),
     ControlResponse(bool),
+    /// The sharer took control back; the screen stays shared.
+    ControlStopped,
     Chat {
         text: String,
         ts_ms: u64,
@@ -107,7 +110,10 @@ pub enum SharerCommand {
     AllowView,
     DenyView,
     GrantControl,
+    /// Answer to a request. Takes control back if the helper has it.
     DenyControl,
+    /// "Stop Control": back to view-only.
+    StopControl,
     SendChat(String),
     /// One captured H.264 access unit; sent only while VIEWING/CONTROLLING.
     SendVideo(VideoFramePacket),
@@ -141,6 +147,7 @@ pub enum SharerEvent {
     ControlRequested,
     ControlGranted,
     ControlDenied,
+    ControlStopped,
     /// An input message crossed the wire from the helper (before the daemon's
     /// own gating). Lets tests verify the helper side withholds input.
     RemoteInputReceived,
@@ -279,6 +286,47 @@ impl PeerEventLimit {
         } else {
             Err("The other side sent too many messages.".into())
         }
+    }
+}
+
+/// How long the user is left alone after refusing or stopping control. Requests in that time
+/// are declined without asking.
+const CONTROL_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Decides which of the helper's control requests reach the user: one at a time.
+#[derive(Default)]
+struct ControlRequests {
+    asking: bool,
+    quiet_until: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ControlRequestAction {
+    Ask,
+    Decline,
+    /// The user is being asked already; the answer will follow.
+    Ignore,
+}
+
+impl ControlRequests {
+    fn received(&mut self, now: Instant) -> ControlRequestAction {
+        if self.asking {
+            ControlRequestAction::Ignore
+        } else if self.quiet_until.is_some_and(|t| now < t) {
+            ControlRequestAction::Decline
+        } else {
+            self.asking = true;
+            ControlRequestAction::Ask
+        }
+    }
+
+    fn granted(&mut self) {
+        self.asking = false;
+    }
+
+    fn refused(&mut self, now: Instant) {
+        self.asking = false;
+        self.quiet_until = Some(now + CONTROL_COOLDOWN);
     }
 }
 
@@ -527,6 +575,11 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                         sess.state_machine.grant_control().map_err(err)?;
                     }
                     let _ = ev.send(HelperEvent::ControlResponse(granted));
+                }
+                Ok(ControlMessage::ControlRelease { .. }) => {
+                    limit.check()?;
+                    sess.state_machine.release_control().map_err(err)?;
+                    let _ = ev.send(HelperEvent::ControlStopped);
                 }
                 Ok(ControlMessage::ChatSync { event }) => {
                     receive_log(&mut sess, &mut limit, std::slice::from_ref(&event))?;
@@ -864,64 +917,75 @@ where
     let mut limit = PeerEventLimit::new();
     // Separate: moving the mouse is allowed to exceed the rate.
     let mut input_notices = PeerEventLimit::new();
+    let mut requests = ControlRequests::default();
     // Set when the session ends in order: what to tell the helper, after the teardown.
     let mut goodbye = None;
-    let outcome: Result<Result<(), String>, String> = async { Ok(loop {
+    let outcome: Result<Result<(), String>, String> = async {
+        // The system dialog, while it is open. Dropping it withdraws the question, so an
+        // answer that comes after the end of the session has no effect.
+        let mut dialog = None;
+        Ok(loop {
         send_log(&mut sess, &mut chan).await?;
 tokio::select! {
+            // The user's commands go first: nothing may delay "End Session".
+            biased;
             c = async {
                 if cancelled { Some(SharerCommand::Revoke) } else { cmds.recv().await }
             } => match c {
                 Some(SharerCommand::Revoke) | None => {
+                    drop(dialog.take());
                     capture.stop();
                     video.stop();
                     let result = sess.revoke("sharer revoked session").await.map_err(err);
                     goodbye = Some(Goodbye::new(true, "sharer revoked session"));
                     break result;
                 }
-                Some(SharerCommand::AllowView) => match sess.grant_view_consent(None).await {
-                    Ok(grant) => {
-                        chan.send_control(&ControlMessage::ViewConsent {
-                            granted: true, reason: "approved".into(),
-                        }).await.map_err(err)?;
-                        let _ = ev.send(SharerEvent::ViewGranted);
-                        capture.maybe_start(&*portal, grant.pipewire_node_id, ev).await;
+                Some(SharerCommand::AllowView) => {
+                    if dialog.is_none() && sess.state_machine.state() == SessionState::Connected {
+                        dialog = Some(portal.open_view_session(None));
                     }
-                    Err(e) => {
-                        // `grant_view_consent` already logged `consent.view.denied`.
-                        let kind = match &e {
-                            SessionError::Portal(PortalError::ScreenLocked) => ViewDenyKind::ScreenLocked,
-                            SessionError::Portal(PortalError::UserDenied) => ViewDenyKind::PortalDenied,
-                            other => ViewDenyKind::Other(other.to_string()),
-                        };
-                        capture.stop();
-                        video.stop();
-                        let _ = ev.send(SharerEvent::ViewDenied(kind));
-                        let ended = sess.end_cleanly(SessionEndReason::SharerEnded).await;
-                        goodbye = Some(view_denied(&mut chan).await);
-                        break ended.map_err(err);
-                    }
-                },
+                }
                 Some(SharerCommand::DenyView) => {
+                    drop(dialog.take());
                     let logged = sess.deny_view_consent("sharer declined").map_err(err);
                     let _ = ev.send(SharerEvent::ViewDenied(ViewDenyKind::Declined));
                     let ended = sess.end_cleanly(SessionEndReason::SharerEnded).await;
                     goodbye = Some(view_denied(&mut chan).await);
                     break logged.and(ended.map_err(err));
                 }
+                Some(SharerCommand::GrantControl)
+                    if sess.state_machine.state() == SessionState::Controlling => {}
                 Some(SharerCommand::GrantControl) => match sess.grant_control_consent().await {
                     Ok(()) => {
+                        requests.granted();
                         chan.send_control(&ControlMessage::ControlConsent { granted: true })
                             .await.map_err(err)?;
                         let _ = ev.send(SharerEvent::ControlGranted);
                     }
                     Err(e) => {
+                        requests.refused(Instant::now());
                         let _ = chan.send_control(&ControlMessage::ControlConsent { granted: false }).await;
                         let _ = ev.send(SharerEvent::Failed(err(e)));
                         let _ = ev.send(SharerEvent::ControlDenied);
                     }
                 },
+                // The user's last word counts, also when it crosses an earlier approval.
+                Some(SharerCommand::StopControl | SharerCommand::DenyControl)
+                    if sess.state_machine.state() == SessionState::Controlling =>
+                {
+                    requests.refused(Instant::now());
+                    // If this fails, the session ends.
+                    sess.release_control(ControlReleaseReason::SharerRevoked).await.map_err(err)?;
+                    chan.send_control(&ControlMessage::ControlRelease {
+                        reason: "sharer stopped control".into(),
+                    }).await.map_err(err)?;
+                    let _ = ev.send(SharerEvent::ControlStopped);
+                    // Replaces the notification that the helper has control.
+                    sess.notify_view_active().await;
+                }
+                Some(SharerCommand::StopControl) => {}
                 Some(SharerCommand::DenyControl) => {
+                    requests.refused(Instant::now());
                     sess.deny_control_consent().map_err(err)?;
                     chan.send_control(&ControlMessage::ControlConsent { granted: false })
                         .await.map_err(err)?;
@@ -941,6 +1005,38 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                 }
                 Some(SharerCommand::Connect(_)) => {}
             },
+            answer = async {
+                match dialog.as_mut() {
+                    Some(answer) => answer.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                dialog = None;
+                match sess.complete_view_consent(answer) {
+                    Ok(grant) => {
+                        chan.send_control(&ControlMessage::ViewConsent {
+                            granted: true, reason: "approved".into(),
+                        }).await.map_err(err)?;
+                        let _ = ev.send(SharerEvent::ViewGranted);
+                        capture.maybe_start(&*portal, grant.pipewire_node_id, ev).await;
+                        sess.notify_view_active().await;
+                    }
+                    Err(e) => {
+                        // `complete_view_consent` already logged `consent.view.denied`.
+                        let kind = match &e {
+                            SessionError::Portal(PortalError::ScreenLocked) => ViewDenyKind::ScreenLocked,
+                            SessionError::Portal(PortalError::UserDenied) => ViewDenyKind::PortalDenied,
+                            other => ViewDenyKind::Other(other.to_string()),
+                        };
+                        capture.stop();
+                        video.stop();
+                        let _ = ev.send(SharerEvent::ViewDenied(kind));
+                        let ended = sess.end_cleanly(SessionEndReason::SharerEnded).await;
+                        goodbye = Some(view_denied(&mut chan).await);
+                        break ended.map_err(err);
+                    }
+                }
+            }
             () = portal.session_ended(), if sess.portal_grant.is_some() => {
                 capture.stop();
                 let _ = ev.send(SharerEvent::Failed("Screen sharing was stopped by the desktop.".into()));
@@ -961,13 +1057,25 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                 Ok(ControlMessage::ControlRequest) => {
                     limit.check()?;
                     if sess.state_machine.state() == SessionState::Viewing {
-                        let _ = ev.send(SharerEvent::ControlRequested);
+                        match requests.received(Instant::now()) {
+                            ControlRequestAction::Ask => {
+                                let _ = ev.send(SharerEvent::ControlRequested);
+                            }
+                            ControlRequestAction::Decline => {
+                                chan.send_control(&ControlMessage::ControlConsent { granted: false })
+                                    .await.map_err(err)?;
+                            }
+                            ControlRequestAction::Ignore => {}
+                        }
                     }
                 }
                 Ok(ControlMessage::ChatSync { event }) => {
                     receive_log(&mut sess, &mut limit, std::slice::from_ref(&event))?;
-                    if let Ok(text) = sess.decrypt_received_chat(&event) {
-                        let _ = ev.send(SharerEvent::Chat { text, ts_ms: now_unix_ms() });
+                    // It stays in the log, but nobody has agreed to talk before sharing.
+                    if sess.state_machine.allows_media() {
+                        if let Ok(text) = sess.decrypt_received_chat(&event) {
+                            let _ = ev.send(SharerEvent::Chat { text, ts_ms: now_unix_ms() });
+                        }
                     }
                 }
                 // Input is gated by the daemon itself (dropped unless CONTROLLING).
@@ -984,6 +1092,7 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                     }
                 }
                 Ok(ControlMessage::SessionEnd { .. }) => {
+                    drop(dialog.take());
                     capture.stop();
                     video.stop();
                     goodbye = Some(Goodbye::answer(false));
@@ -1048,6 +1157,7 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
         // Frames go straight to the viewer; they do not change the model.
         HelperEvent::Video(_) => {}
         HelperEvent::ControlResponse(granted) => m.on_control_response(*granted),
+        HelperEvent::ControlStopped => m.on_control_response(false),
         HelperEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Sharer", text, *ts_ms),
         HelperEvent::Ended { revoked, error } => {
             m.state = SessionState::Ended { revoked: *revoked };
@@ -1103,6 +1213,10 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
             m.pending_control_prompt = false;
         }
         SharerEvent::ControlDenied => m.pending_control_prompt = false,
+        SharerEvent::ControlStopped => {
+            m.state = SessionState::Viewing;
+            m.pending_control_prompt = false;
+        }
         SharerEvent::RemoteInputReceived => {}
         SharerEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Helper", text, *ts_ms),
         SharerEvent::Ended { result } => {
@@ -1119,6 +1233,25 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
         }
         SharerEvent::Failed(msg) => m.failure_notice = Some(msg.clone()),
         SharerEvent::LogComplete => {}
+    }
+}
+
+#[cfg(test)]
+mod control_request_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_silences_requests_for_a_while_and_an_approval_does_not() {
+        use ControlRequestAction::{Ask, Decline, Ignore};
+        let start = Instant::now();
+        let mut requests = ControlRequests::default();
+        assert_eq!(requests.received(start), Ask);
+        assert_eq!(requests.received(start), Ignore);
+        requests.granted();
+        assert_eq!(requests.received(start), Ask);
+        requests.refused(start);
+        assert_eq!(requests.received(start), Decline);
+        assert_eq!(requests.received(start + CONTROL_COOLDOWN), Ask);
     }
 }
 
