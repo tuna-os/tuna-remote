@@ -38,7 +38,7 @@ fn main() -> std::process::ExitCode {
         let code = tuna_remote_app::gtk_ui::run_gtk_app(
             runtime.handle().clone(),
             smoke_dir,
-            tuna_remote_app::launch::live_from_process(),
+            !tuna_remote_app::launch::demo_requested(std::env::args_os().skip(1)),
         );
         std::process::ExitCode::from(code as u8)
     }
