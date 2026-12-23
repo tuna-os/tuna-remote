@@ -183,23 +183,25 @@ bad_reviewer() {
   edit "s|^(- $1:).*|\\1 $2|"
   expect_fail "$1: $2" "$repo" "$3"
 }
-for name in Claude claude ANTHROPIC 'Anthropic Claude' Gemini Google 'google gemini'; do
-  bad_reviewer 'Agent reviewer family' "$name" 'wrote the code'
-done
-for name in claude-opus-5 opus-b agy-gemini google/gemini-3; do
-  bad_reviewer 'Agent reviewer model' "$name" 'wrote the code'
-done
 for field in 'Agent reviewer model' 'Agent reviewer family'; do
   for value in ________ TBD tbd. 'TODO: fill in' N/A none unknown '<name>' '?' - xxx; do
     bad_reviewer "$field" "$value" 'placeholder'
   done
 done
 
-# Names that only look like a refused value.
+# Any family may review, including those that wrote code here.
+for reviewer in 'claude-opus-5-6 Claude' 'gemini-3 Gemini'; do
+  new_repo "reviewer-$((++n))"
+  sign "$sha"
+  edit "s/^(- Agent reviewer model:).*/\\1 ${reviewer% *}/; s/^(- Agent reviewer family:).*/\\1 ${reviewer#* }/"
+  expect_pass "reviewer from an author's family: $reviewer" "$repo"
+done
+
+# A name that only looks like a placeholder.
 new_repo reviewer-lookalike
 sign "$sha"
 edit 's/^(- Agent reviewer model:).*/\1 octopus-nonesuch-3.1/'
-expect_pass 'reviewer name that contains a refused word' "$repo"
+expect_pass 'reviewer name that contains a placeholder word' "$repo"
 
 new_repo date-tomorrow
 sign "$sha"

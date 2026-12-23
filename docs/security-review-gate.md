@@ -5,31 +5,24 @@ may be cut until this gate closes.
 
 ## Review method & ownership
 
-- **Decision (2026-12-20, maintainer decision relayed by the operator):** an
-  independent agent security review, run by a model from a different model
-  family than the one that wrote the code under review. It works through the
-  checklist below against the feature-complete MVP commit.
+- **Decision (2026-12-22, maintainer):** an independent agent security review.
+  The reviewer may be any model, including one from a family that wrote code
+  here. It works through the checklist below against the feature-complete MVP
+  commit. This replaces the 2026-12-20 rule that asked for a different model
+  family.
+- **Independence:** the reviewer runs in a fresh session that wrote none of the
+  code under review, and gets the code and this document, not the authors'
+  conclusions.
 - **Final approver:** `hanthor` approves every release. No GNOME security
   contact and no external reviewer is required.
-- **Why:** this is the smallest policy that keeps independence (a different
-  model family from the author) and a human gate (the maintainer approves the
-  release) without waiting on an outside party or paid engagement.
+- **Why:** a fresh session and a human gate (the maintainer approves the
+  release) do not depend on an outside party, a paid engagement or one vendor's
+  usage limits. The cost: a reviewer from the authors' family may share their
+  blind spots.
 - **Future item (non-blocking):** revisit an external reviewer before a 1.0 or
   Flathub stable release.
 - **Timing:** the review runs against the feature-complete MVP defined in the
   MVP meta issue, before any tag, package or image inclusion.
-
-### Code authorship
-
-The `Hive-Lite-Agent` commit trailers show that agents from two model families
-wrote code in `crates/`: Claude (`claude-b`) and Gemini (`agy-gemini`). Both
-worked on some of the same files, for example
-`crates/tuna-remote-daemon/src/session.rs`. A reviewer for the whole MVP
-therefore has to come from a family that is neither Claude nor Gemini.
-
-The reviewer rechecks this at the reviewed commit with
-`git log --format=%b -- <path>`. Some commits, including the first MVP commit
-(`e36914f`), have no such trailer.
 
 ### Status of v0.1.0
 
@@ -151,8 +144,8 @@ every reason, unless all of these hold:
 
 - the checklist has at least 9 ticked items, and every list item that starts
   with a bracket is ticked as exactly `- [x] `;
-- the reviewer model and family are filled in, are not a placeholder such as
-  `TBD`, and do not name Claude, Gemini or their vendors;
+- the reviewer model and family are filled in and are not a placeholder such as
+  `TBD`;
 - the final approver is `hanthor`;
 - the approval date is a `YYYY-MM-DD` date, not in the future and not before
   the reviewed commit was made (UTC, with one day of slack);
@@ -163,9 +156,6 @@ every reason, unless all of these hold:
   - the `tag` and `commit` values in
     `packaging/flatpak/flathub/org.tunaos.Remote.yml`. Any other change to that
     manifest, such as a sandbox permission, needs a new review commit.
-
-If another model family writes code here, add it to `authors` in the script and
-to "Code authorship" above.
 
 So the version bump in `Cargo.toml` and `Cargo.lock`, and a regenerated
 `packaging/flatpak/cargo-sources.json`, must land before the reviewed commit.
