@@ -90,8 +90,9 @@ via [`.github/workflows/screenshots.yml`](.github/workflows/screenshots.yml):
 ## Relay policy
 
 **First release: iroh's public relays.** Sessions that cannot connect
-directly are relayed through iroh's public relay network, and an open app
-stays in contact with a relay so that the other computer can find it. A Tuna-hosted
+directly are relayed through iroh's public relay network. The app
+contacts a relay when you issue or enter a code, not before, and stays in
+contact until the session ends, so that the other computer can find it. A Tuna-hosted
 relay is deferred: it follows later if sessions need it. The relay only
 ever sees encrypted traffic and connection metadata (who connected to
 whom, from which IP address, when, for how long) — never screen content. A LAN-only mode that

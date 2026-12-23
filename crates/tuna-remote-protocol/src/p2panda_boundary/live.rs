@@ -164,7 +164,7 @@ impl LiveRendezvousNode {
     }
 
     /// Start a node with a stable identity. Only bootstrap nodes need this; the app
-    /// uses [`Self::spawn`] so that it cannot be recognised from one start to the next.
+    /// uses [`Self::spawn`] so that it cannot be recognised from one pairing to the next.
     pub async fn spawn_with_key(
         config: LiveNodeConfig,
         secret: &[u8; 32],

@@ -18,18 +18,14 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use tuna_remote_daemon::audit::{LocalAuditStore, DEFAULT_RETENTION_DAYS};
-use tuna_remote_daemon::discovery::{
-    DiscoveryService, InMemoryRendezvous, P2pandaNetRendezvous, RendezvousBackend,
-};
-use tuna_remote_daemon::portal::{AshpdPortalBackend, MockPortalBackend, PortalBackend};
+use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous, RendezvousBackend};
+use tuna_remote_daemon::portal::{MockPortalBackend, PortalBackend};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession};
 use tuna_remote_daemon::transport::{
     AuthenticatedChannel, ReceivedVideoFrame, RelayPolicy, SessionEndpoint,
 };
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
-use tuna_remote_daemon::{
-    default_bootstrap, default_relays, require_bootstrap, LiveNodeConfig, LiveRendezvousNode,
-};
+use tuna_remote_daemon::{default_bootstrap, default_relays, require_bootstrap};
 use tuna_remote_protocol::{
     compare_peer_logs, Argon2Params, InputEvent, InvitationPayload, LogComparison, SessionState,
     VideoFramePacket, RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
@@ -47,6 +43,7 @@ use crate::controller::{
     CONTROL_CONSENT_TITLE, VIEW_CONSENT_BODY, VIEW_CONSENT_TITLE,
 };
 use crate::held_keys::HeldKeys;
+use crate::live::live_deps;
 
 pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live: bool) -> i32 {
     if smoke_dir.is_some() && std::env::var_os("GSK_RENDERER").is_none() {
@@ -474,7 +471,14 @@ fn wire_live_session(
         return;
     }
 
-    match build_live_deps(rt) {
+    let live = default_bootstrap()
+        .and_then(require_bootstrap)
+        .map_err(|e| e.to_string())
+        .and_then(|bootstrap| {
+            let dir = gtk4::glib::user_data_dir().join("tuna-remote");
+            live_deps(bootstrap, default_relays(), &dir)
+        });
+    match live {
         Ok((hdeps, sdeps)) => {
             let (hstore, sstore) = (hdeps.store.clone(), sdeps.store.clone());
             populate_audit_group(
@@ -504,46 +508,6 @@ fn wire_live_session(
             c.sharer_connect_btn.set_sensitive(false);
         }
     }
-}
-
-/// Opens the per-role on-disk audit stores (helper, sharer) under `dir`.
-fn open_live_stores(
-    dir: &std::path::Path,
-) -> Result<(Arc<LocalAuditStore>, Arc<LocalAuditStore>), String> {
-    let open = |name: &str| {
-        LocalAuditStore::open_path(&dir.join(name))
-            .map(Arc::new)
-            .map_err(|e| format!("audit store {name}: {e}"))
-    };
-    Ok((open("audit-helper.db")?, open("audit-sharer.db")?))
-}
-
-type LiveDeps = BridgeDeps<AshpdPortalBackend, P2pandaNetRendezvous>;
-
-/// Production wiring: real portals, p2panda rendezvous, relays, on-disk audit stores.
-fn build_live_deps(rt: &tokio::runtime::Handle) -> Result<(LiveDeps, LiveDeps), String> {
-    let bootstrap = default_bootstrap()
-        .and_then(require_bootstrap)
-        .map_err(|e| e.to_string())?;
-    let node = rt
-        .block_on(LiveRendezvousNode::spawn(LiveNodeConfig {
-            bootstrap,
-            relays: default_relays(),
-            ..LiveNodeConfig::default()
-        }))
-        .map_err(|e| format!("rendezvous node failed to start: {e}"))?;
-    let rv = Arc::new(P2pandaNetRendezvous::new(node, Duration::from_secs(20)));
-    let dir = gtk4::glib::user_data_dir().join("tuna-remote");
-    let (hstore, sstore) = open_live_stores(&dir)?;
-    let mk = |store: Arc<LocalAuditStore>| BridgeDeps {
-        portal: Arc::new(AshpdPortalBackend::new()),
-        store,
-        rendezvous: rv.clone(),
-        kdf: Argon2Params::default(),
-        relay: RelayPolicy::PublicDefault,
-        addr_hint: None,
-    };
-    Ok((mk(hstore), mk(sstore)))
 }
 
 /// Attach the viewer's pointer, scroll and keyboard controllers.
@@ -1800,24 +1764,3 @@ fn run_smoke_walkthrough(
 
 #[cfg(test)]
 mod viewer_input_tests;
-
-#[cfg(test)]
-mod live_store_tests {
-    use super::*;
-
-    #[test]
-    fn live_stores_are_separate_files_on_disk() {
-        let dir = std::env::temp_dir().join(format!("tuna-live-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(open_live_stores(&dir).is_ok());
-        assert!(dir.join("audit-helper.db").exists());
-        assert!(dir.join("audit-sharer.db").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn unwritable_store_dir_is_an_error_not_a_panic() {
-        let missing = std::path::Path::new("/nonexistent-tuna-dir/x");
-        assert!(open_live_stores(missing).is_err());
-    }
-}

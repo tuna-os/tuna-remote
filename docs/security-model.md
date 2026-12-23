@@ -143,13 +143,20 @@ against that decision.
 
 - Both endpoints' public keys (endpoint IDs), their IP addresses, and that
   they connected, when, for how long, and how much data flowed.
-- The **rendezvous node** of every running app in live mode. This is a
-  second endpoint, separate from the session endpoint. It registers with a
-  relay when the app starts, before any code is entered and before any
-  consent, because two computers behind different routers cannot find each
-  other otherwise (#18). The relay sees its node ID, its IP address, how
-  long it is online, and which node IDs it exchanges relayed traffic with,
+- The **rendezvous node** of an app that is pairing. This is a second
+  endpoint, separate from the session endpoint. It registers with a relay
+  because two computers behind different routers cannot find each other
+  otherwise (#18). The relay sees its node ID, its IP address, how long it
+  is online, and which node IDs it exchanges relayed traffic with,
   including the bootstrap peer.
+- **Nothing before the user starts pairing.** Opening the app contacts
+  neither a relay nor a bootstrap peer nor the lookup service below. The
+  helper's node runs from the moment a code is issued until the sharer is
+  connected, or the code is cancelled or expires. The sharer's runs while an
+  entered code is looked up, at most 20 seconds. The session endpoint takes
+  over from there and closes with the session. The test
+  `live_mode_contacts_nobody_until_the_user_starts_pairing` checks this with
+  the wiring that the app uses in live mode.
 - It does **not** see: screen content, input, chat text, the pairing
   code, the pairing topic, or the session key. All session content is
   QUIC-encrypted end to end; the relay forwards encrypted datagrams.
@@ -174,9 +181,9 @@ use this service.
   key per session, and the UI verifies `session_id` + endpoint fingerprint
   out of band.
 - **What the fresh keys do not hide.** The relay operator can still link
-  sessions by IP address. The rendezvous node's key is fresh per app start,
-  not per session, so all pairings of one app run share that ID. The relay
-  can also match a rendezvous node to a session endpoint by IP and time.
+  sessions by IP address. The rendezvous node's key is new for every issued code
+  and every lookup, unless two of them overlap. The relay
+  can still match a rendezvous node to a session endpoint by IP and time.
 - **Denial of service.** A relay can refuse to forward. Mitigation:
   direct connection first (hole punching), relay only as fallback,
   and more than one relay in the default set so no single relay is a

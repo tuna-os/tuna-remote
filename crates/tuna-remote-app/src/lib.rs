@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod controller;
 pub mod held_keys;
 pub mod launch;
+pub mod live;
 
 #[cfg(feature = "gtk-ui")]
 pub mod gtk_ui;
