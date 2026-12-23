@@ -86,7 +86,14 @@ done
 installed=0
 for pid in "${pids[@]}"; do wait "$pid" || installed=1; done
 cat "$out"/install-*.log
-[[ $installed == 0 ]] || { echo "FAIL: cannot install the bundle"; exit 1; }
+if [[ $installed != 0 ]]; then
+  for c in helper sharer; do
+    echo "--- $c: system log"
+    podman exec "$name-$c" journalctl --no-pager --lines 200 | tee "$out/system-$c.log" || true
+  done
+  echo "FAIL: cannot install the bundle"
+  exit 1
+fi
 
 python3 -u scripts/gnome-lab/flatpak_lab.py \
   "$name-helper" "$name-sharer" "$node_id@$address:$port" "$out"

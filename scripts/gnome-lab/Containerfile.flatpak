@@ -2,3 +2,9 @@
 FROM localhost/tuna-remote-gnome-lab
 
 RUN dnf -y install --setopt=install_weak_deps=False at-spi2-core flatpak && dnf clean all
+
+# Before it installs or runs an app, flatpak asks accountsservice for the parental controls of
+# the user. accountsservice asks polkit, and says no whenever polkit gives no answer. Without
+# this file there are no parental controls to ask for, as on a desktop where they are not
+# installed. They are not part of the Flatpak sandbox or of its permissions.
+RUN rm /usr/share/accountsservice/interfaces/com.endlessm.ParentalControls.AppFilter.xml
