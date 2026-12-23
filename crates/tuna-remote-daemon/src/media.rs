@@ -1,7 +1,7 @@
 //! Media capture and decoding pipeline (Q4: direct H.264 over iroh QUIC).
 //!
 //! Under `media-gst`, captures from the portal PipeWire FD via GStreamer
-//! (`pipewiresrc`) with VA-API / NVENC hardware encoding and `x264enc` fallback,
+//! (`pipewiresrc`) with VA-API / NVENC hardware encoding and a software fallback,
 //! and decodes incoming H.264 access units with strict bounded frame validation.
 
 use thiserror::Error;
@@ -44,19 +44,33 @@ pub fn validate_untrusted_video_packet(pkt: &VideoFramePacket) -> Result<(), Med
     Ok(())
 }
 
-/// Select the preferred H.264 encoder pipeline string for GStreamer (VA-API -> NVENC -> x264).
+/// H.264 encoders with their pipeline, the best first: the GPU, x264, then OpenH264, which
+/// distributions such as Fedora ship where they leave x264 out.
 ///
 /// The desktop delivers RGB. Without the NV12 step x264 keeps full colour resolution and
-/// makes a "High 4:4:4" stream, which hardware decoders and OpenH264 cannot play. NV12
-/// needs even sizes, and a shared window can have any size.
-pub fn select_h264_encoder_description(has_vaapi: bool, has_nvenc: bool) -> &'static str {
-    if has_vaapi {
-        "vapostproc ! vah264enc rate-control=cbr bitrate=6000 target-usage=7"
-    } else if has_nvenc {
-        "videoconvert ! video/x-raw,format=NV12 ! nvh264enc preset=low-latency-hq bitrate=6000 zerolatency=true"
-    } else {
-        "videoconvert ! videoscale add-borders=false ! video/x-raw,format=NV12,pixel-aspect-ratio=1/1,width=[2,16384,2],height=[2,16384,2] ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=4500 key-int-max=60"
-    }
+/// makes a "High 4:4:4" stream, which hardware decoders and OpenH264 cannot play. The
+/// software encoders need even sizes, and a shared window can have any size.
+const H264_ENCODERS: [(&str, &str); 4] = [
+    ("vah264enc", "vapostproc ! vah264enc rate-control=cbr bitrate=6000 target-usage=7"),
+    ("nvh264enc", "videoconvert ! video/x-raw,format=NV12 ! nvh264enc preset=low-latency-hq bitrate=6000 zerolatency=true"),
+    ("x264enc", "videoconvert ! videoscale add-borders=false ! video/x-raw,format=NV12,pixel-aspect-ratio=1/1,width=[2,16384,2],height=[2,16384,2] ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=4500 key-int-max=60"),
+    ("openh264enc", "videoconvert ! videoscale add-borders=false ! video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=[2,16384,2],height=[2,16384,2] ! openh264enc complexity=low rate-control=bitrate bitrate=4500000 gop-size=60"),
+];
+
+/// H.264 decoders, the best first.
+const H264_DECODERS: [&str; 3] = ["vah264dec", "avdec_h264", "openh264dec"];
+
+/// The pipeline of the best H.264 encoder that `installed` knows.
+pub fn select_h264_encoder_description(installed: impl Fn(&str) -> bool) -> Option<&'static str> {
+    H264_ENCODERS
+        .iter()
+        .find(|(name, _)| installed(name))
+        .map(|(_, pipeline)| *pipeline)
+}
+
+/// The name of the best H.264 decoder that `installed` knows.
+pub fn select_h264_decoder(installed: impl Fn(&str) -> bool) -> Option<&'static str> {
+    H264_DECODERS.into_iter().find(|name| installed(name))
 }
 
 #[cfg(feature = "media-gst")]
@@ -66,12 +80,35 @@ pub mod gst_pipeline {
     use gstreamer_app::{AppSink, AppSrc};
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use tuna_remote_protocol::{VideoFramePacket, MAX_VIDEO_FRAME_BYTES};
 
+    use crate::pacing::FramePacer;
+
     use super::{
-        select_h264_encoder_description, validate_untrusted_video_packet, DecodedFrame, MediaError,
+        select_h264_decoder, select_h264_encoder_description, validate_untrusted_video_packet,
+        DecodedFrame, MediaError,
     };
+
+    /// Holds the newest picture while the capture waits for the connection.
+    pub(super) const PACED_QUEUE: &str =
+        "queue name=pace leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0";
+
+    /// Let a picture leave the queue only when the connection has room for it.
+    fn pace(pipeline: &gst::Pipeline, pacer: Arc<FramePacer>) {
+        let pad = pipeline.by_name("pace").and_then(|q| q.static_pad("src"));
+        if let Some(pad) = pad {
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                pacer.wait_for_room();
+                gst::PadProbeReturn::Ok
+            });
+        }
+    }
+
+    fn installed(element: &str) -> bool {
+        gst::ElementFactory::find(element).is_some()
+    }
 
     pub fn init_gstreamer() -> Result<(), MediaError> {
         gst::init().map_err(|e| MediaError::Pipeline(e.to_string()))
@@ -83,11 +120,10 @@ pub mod gst_pipeline {
         node_id: u32,
     ) -> Result<(gst::Pipeline, AppSink), MediaError> {
         init_gstreamer()?;
-        let has_vaapi = gst::ElementFactory::find("vah264enc").is_some();
-        let has_nvenc = gst::ElementFactory::find("nvh264enc").is_some();
-        let enc = select_h264_encoder_description(has_vaapi, has_nvenc);
+        let enc = select_h264_encoder_description(installed)
+            .ok_or_else(|| MediaError::Pipeline("no H.264 encoder is installed".into()))?;
         let desc = format!(
-            "pipewiresrc fd={} path={} do-timestamp=true ! video/x-raw,max-framerate=60/1 ! {} ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false max-buffers=2 drop=true",
+            "pipewiresrc fd={} path={} do-timestamp=true ! video/x-raw,max-framerate=60/1 ! {PACED_QUEUE} ! {} ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false max-buffers=2 drop=true",
             pipewire_fd.as_raw_fd(),
             node_id,
             enc
@@ -105,18 +141,22 @@ pub mod gst_pipeline {
 
     /// Build a GStreamer H.264 decoder pipeline producing RGBA frames for GTK4.
     ///
+    /// Each buffer must hold one whole access unit. The caps say so, or the parser would hold
+    /// a frame back until the next one: on a desktop that stands still, the last change would
+    /// not show.
+    ///
     /// The size limit applies to what the stream itself says, before anything is decoded:
     /// the size in [`VideoFramePacket`] is only the sender's claim.
-    ///
-    /// Every buffer is a whole access unit, and the parser must know. Otherwise it waits for
-    /// the next one to see where this one ends, and a desktop that stands still sends none.
     pub fn build_h264_decode_pipeline() -> Result<(gst::Pipeline, AppSrc, AppSink), MediaError> {
         init_gstreamer()?;
-        let decoder = if gst::ElementFactory::find("vah264dec").is_some() {
-            "vah264dec"
-        } else {
-            "avdec_h264"
-        };
+        let decoder = select_h264_decoder(installed)
+            .ok_or_else(|| MediaError::Pipeline("no H.264 decoder is installed".into()))?;
+        decode_pipeline_with(decoder)
+    }
+
+    pub(super) fn decode_pipeline_with(
+        decoder: &str,
+    ) -> Result<(gst::Pipeline, AppSrc, AppSink), MediaError> {
         let desc = format!(
             "appsrc name=src is-live=true format=time caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! video/x-h264,width=[1,7680],height=[1,4320] ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=false max-buffers=2 drop=true",
             decoder
@@ -189,6 +229,7 @@ pub mod gst_pipeline {
     /// tear down immediately when a session ends or is revoked.
     pub struct VideoCapturePipeline {
         pipeline: gst::Pipeline,
+        pacer: Arc<FramePacer>,
     }
 
     impl VideoCapturePipeline {
@@ -196,7 +237,9 @@ pub mod gst_pipeline {
         pub fn start_from_pipeline(
             pipeline: gst::Pipeline,
             sink: &AppSink,
+            pacer: Arc<FramePacer>,
         ) -> Result<(Self, UnboundedReceiver<VideoFramePacket>), MediaError> {
+            pace(&pipeline, pacer.clone());
             let (tx, rx) = unbounded_channel();
             let seq = AtomicU64::new(0);
             sink.set_callbacks(
@@ -217,21 +260,24 @@ pub mod gst_pipeline {
                 let _ = pipeline.set_state(gst::State::Null);
                 return Err(MediaError::Pipeline(e.to_string()));
             }
-            Ok((Self { pipeline }, rx))
+            Ok((Self { pipeline, pacer }, rx))
         }
 
         /// Capture H.264 access units from a portal-supplied PipeWire FD.
         pub fn start_pipewire(
             pipewire_fd: &std::os::fd::OwnedFd,
             node_id: u32,
+            pacer: Arc<FramePacer>,
         ) -> Result<(Self, UnboundedReceiver<VideoFramePacket>), MediaError> {
             let (pipeline, sink) = build_pipewire_capture_pipeline(pipewire_fd, node_id)?;
-            Self::start_from_pipeline(pipeline, &sink)
+            Self::start_from_pipeline(pipeline, &sink, pacer)
         }
     }
 
     impl Drop for VideoCapturePipeline {
         fn drop(&mut self) {
+            // The pipeline stops only when none of its threads waits.
+            self.pacer.stop();
             let _ = self.pipeline.set_state(gst::State::Null);
         }
     }
@@ -242,7 +288,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_video_packets_and_prefers_hw_encoders_with_sw_fallback() {
+    fn validates_video_packets() {
         let ok = VideoFramePacket {
             seq: 1,
             pts_us: 16_666,
@@ -267,11 +313,75 @@ mod tests {
             validate_untrusted_video_packet(&too_huge),
             Err(MediaError::PacketTooLarge)
         ));
+    }
 
-        assert!(select_h264_encoder_description(true, false).contains("vah264enc"));
-        assert!(select_h264_encoder_description(false, true).contains("nvh264enc"));
-        assert!(select_h264_encoder_description(false, false).contains("x264enc"));
-        assert!(select_h264_encoder_description(false, false).contains("format=NV12"));
+    #[test]
+    fn prefers_hardware_codecs_and_falls_back_to_software() {
+        let encoder = |have: &'static [&'static str]| {
+            select_h264_encoder_description(move |name| have.contains(&name))
+        };
+        assert!(
+            encoder(&["openh264enc", "x264enc", "nvh264enc", "vah264enc"])
+                .unwrap()
+                .contains("! vah264enc")
+        );
+        assert!(encoder(&["x264enc", "nvh264enc"])
+            .unwrap()
+            .contains("! nvh264enc"));
+        let x264 = encoder(&["openh264enc", "x264enc"]).unwrap();
+        assert!(x264.contains("! x264enc") && x264.contains("format=NV12"));
+        assert!(encoder(&["openh264enc"]).unwrap().contains("! openh264enc"));
+        assert_eq!(encoder(&[]), None);
+
+        let decoder =
+            |have: &'static [&'static str]| select_h264_decoder(move |name| have.contains(&name));
+        assert_eq!(
+            decoder(&["openh264dec", "avdec_h264", "vah264dec"]),
+            Some("vah264dec")
+        );
+        assert_eq!(decoder(&["openh264dec", "avdec_h264"]), Some("avdec_h264"));
+        assert_eq!(decoder(&["openh264dec"]), Some("openh264dec"));
+        assert_eq!(decoder(&[]), None);
+    }
+
+    /// Every software encoder must make a stream that every software decoder can play,
+    /// also when the shared window has odd sizes.
+    #[cfg(feature = "media-gst")]
+    #[test]
+    fn software_encoders_and_decoders_work_together() {
+        use gstreamer::prelude::*;
+        gst_pipeline::init_gstreamer().unwrap();
+        for (encoder, pipeline) in &H264_ENCODERS[2..] {
+            for decoder in &H264_DECODERS[1..] {
+                if [*encoder, *decoder, "videotestsrc", "h264parse"]
+                    .iter()
+                    .any(|e| gstreamer::ElementFactory::find(e).is_none())
+                {
+                    eprintln!("skipping: {encoder} or {decoder} unavailable");
+                    continue;
+                }
+                let p = gstreamer::parse::launch(&format!(
+                    "videotestsrc num-buffers=5 ! video/x-raw,format=BGRx,width=801,height=601 \
+                     ! {pipeline} ! h264parse ! {decoder} ! videoconvert \
+                     ! video/x-raw,format=RGBA ! appsink name=sink sync=false"
+                ))
+                .unwrap()
+                .downcast::<gstreamer::Pipeline>()
+                .unwrap();
+                let sink = p.by_name("sink").unwrap();
+                let sink = sink.downcast::<gstreamer_app::AppSink>().unwrap();
+                p.set_state(gstreamer::State::Playing).unwrap();
+                let mut frames = 0;
+                while sink
+                    .try_pull_sample(gstreamer::ClockTime::from_seconds(20))
+                    .is_some()
+                {
+                    frames += 1;
+                }
+                p.set_state(gstreamer::State::Null).unwrap();
+                assert_eq!(frames, 5, "{encoder} to {decoder}");
+            }
+        }
     }
 
     #[cfg(feature = "media-gst")]
@@ -337,9 +447,12 @@ mod tests {
             .build();
         src.set_caps(Some(&caps));
 
-        let (capture, mut rx) =
-            gst_pipeline::VideoCapturePipeline::start_from_pipeline(pipeline.clone(), &sink)
-                .unwrap();
+        let (capture, mut rx) = gst_pipeline::VideoCapturePipeline::start_from_pipeline(
+            pipeline.clone(),
+            &sink,
+            Default::default(),
+        )
+        .unwrap();
 
         let mut key_buf = gstreamer::Buffer::from_slice(vec![0, 0, 0, 1, 0x65, 0x88]);
         key_buf
@@ -378,6 +491,65 @@ mod tests {
         drop(capture);
         let (_, cur, _) = pipeline.state(gstreamer::ClockTime::from_mseconds(500));
         assert_eq!(cur, gstreamer::State::Null);
+    }
+
+    #[cfg(feature = "media-gst")]
+    #[tokio::test]
+    async fn a_waiting_capture_skips_to_the_newest_picture_and_can_be_stopped() {
+        use gst_pipeline::{init_gstreamer, VideoCapturePipeline, PACED_QUEUE};
+        use gstreamer::prelude::*;
+        use std::{sync::Arc, time::Duration};
+        init_gstreamer().unwrap();
+        for e in ["appsrc", "appsink", "queue"] {
+            if gstreamer::ElementFactory::find(e).is_none() {
+                eprintln!("skipping: GStreamer element {e} unavailable");
+                return;
+            }
+        }
+        let pipeline = gstreamer::parse::launch(&format!(
+            "appsrc name=src is-live=true format=time ! video/x-h264,width=64,height=64 \
+             ! {PACED_QUEUE} ! appsink name=sink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+        let get = |name| pipeline.by_name(name).unwrap();
+        let sink = get("sink").downcast::<gstreamer_app::AppSink>().unwrap();
+        let src = get("src").downcast::<gstreamer_app::AppSrc>().unwrap();
+        let pacer = Arc::<crate::pacing::FramePacer>::default();
+        let (capture, mut rx) =
+            VideoCapturePipeline::start_from_pipeline(pipeline.clone(), &sink, pacer.clone())
+                .unwrap();
+        let push = |n: u8| {
+            src.push_buffer(gstreamer::Buffer::from_slice([n])).unwrap();
+        };
+        let pause = || tokio::time::sleep(Duration::from_millis(300));
+
+        let late = pacer.frame_sent();
+        pause().await;
+        for n in 1..=9 {
+            push(n);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rx.try_recv().is_err(), "the connection has no room");
+        drop(late);
+        pause().await;
+        let mut got = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            got.push(pkt.h264_au[0]);
+        }
+        // The picture that was already waiting, then the newest.
+        assert_eq!(got, [1, 9]);
+
+        let _late = pacer.frame_sent();
+        pause().await;
+        push(10);
+        pause().await;
+        let stopped = tokio::task::spawn_blocking(move || drop(capture));
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("a waiting capture stops at once")
+            .unwrap();
     }
 
     /// Encode a few test frames of the given size and count what the decoder returns.
@@ -428,46 +600,50 @@ mod tests {
         Some(frames)
     }
 
-    /// A desktop on which nothing moves sends one frame and then no more.
+    /// A desktop that stands still sends nothing more, so a frame must not wait for the next.
     #[cfg(feature = "media-gst")]
     #[test]
-    fn a_single_frame_is_shown_without_waiting_for_the_next() {
-        use gst_pipeline::{build_h264_decode_pipeline, init_gstreamer};
+    fn every_frame_is_shown_without_waiting_for_the_next_one() {
         use gstreamer::prelude::*;
-        init_gstreamer().unwrap();
-        for e in ["videotestsrc", "x264enc", "h264parse", "avdec_h264"] {
-            if gstreamer::ElementFactory::find(e).is_none() {
-                eprintln!("skipping: GStreamer element {e} unavailable");
-                return;
+        gst_pipeline::init_gstreamer().unwrap();
+        for (encoder, pipeline) in &H264_ENCODERS[2..] {
+            for decoder in &H264_DECODERS[1..] {
+                if [*encoder, *decoder, "videotestsrc", "h264parse"]
+                    .iter()
+                    .any(|e| gstreamer::ElementFactory::find(e).is_none())
+                {
+                    eprintln!("skipping: {encoder} or {decoder} unavailable");
+                    continue;
+                }
+                let enc = gstreamer::parse::launch(&format!(
+                    "videotestsrc num-buffers=3 ! video/x-raw,format=BGRx,width=800,height=600 \
+                     ! {pipeline} ! h264parse \
+                     ! video/x-h264,stream-format=byte-stream,alignment=au \
+                     ! appsink name=sink sync=false"
+                ))
+                .unwrap()
+                .downcast::<gstreamer::Pipeline>()
+                .unwrap();
+                let enc_sink = enc.by_name("sink").unwrap();
+                let enc_sink = enc_sink.downcast::<gstreamer_app::AppSink>().unwrap();
+                enc.set_state(gstreamer::State::Playing).unwrap();
+                let (dec, src, sink) = gst_pipeline::decode_pipeline_with(decoder).unwrap();
+                dec.set_state(gstreamer::State::Playing).unwrap();
+                let wait = gstreamer::ClockTime::from_seconds(5);
+                for frame in 1..=3 {
+                    let sample = enc_sink.try_pull_sample(wait).unwrap();
+                    let bytes = sample.buffer().unwrap().map_readable().unwrap().to_vec();
+                    src.push_buffer(gstreamer::Buffer::from_slice(bytes))
+                        .unwrap();
+                    assert!(
+                        sink.try_pull_sample(wait).is_some(),
+                        "frame {frame} is held back, {encoder} to {decoder}"
+                    );
+                }
+                enc.set_state(gstreamer::State::Null).unwrap();
+                dec.set_state(gstreamer::State::Null).unwrap();
             }
         }
-        let wait = gstreamer::ClockTime::from_seconds(5);
-        let enc = gstreamer::parse::launch(&format!(
-            "videotestsrc num-buffers=1 ! video/x-raw,width=800,height=600 ! {} ! h264parse \
-             ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false",
-            select_h264_encoder_description(false, false)
-        ))
-        .unwrap()
-        .downcast::<gstreamer::Pipeline>()
-        .unwrap();
-        let enc_sink = enc
-            .by_name("sink")
-            .unwrap()
-            .downcast::<gstreamer_app::AppSink>()
-            .unwrap();
-        enc.set_state(gstreamer::State::Playing).unwrap();
-        let sample = enc_sink.try_pull_sample(wait).expect("one encoded frame");
-        let bytes = sample.buffer().unwrap().map_readable().unwrap().to_vec();
-
-        let (dec, src, sink) = build_h264_decode_pipeline().unwrap();
-        dec.set_state(gstreamer::State::Playing).unwrap();
-        let mut frame = gstreamer::Buffer::from_slice(bytes);
-        frame.get_mut().unwrap().set_pts(gstreamer::ClockTime::ZERO);
-        src.push_buffer(frame).unwrap();
-        let shown = sink.try_pull_sample(wait).is_some();
-        enc.set_state(gstreamer::State::Null).unwrap();
-        dec.set_state(gstreamer::State::Null).unwrap();
-        assert!(shown, "the decoder holds the frame back");
     }
 
     #[cfg(feature = "media-gst")]

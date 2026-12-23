@@ -76,7 +76,8 @@ async fn share(
 ) -> Result<(), Error> {
     let node = node.ok_or("the portal returned no stream")?;
     let fd = portal.take_pipewire_fd().await.ok_or("no PipeWire fd")?;
-    let (_capture, mut frames) = VideoCapturePipeline::start_pipewire(&fd, node)?;
+    let (_capture, mut frames) =
+        VideoCapturePipeline::start_pipewire(&fd, node, Default::default())?;
     if session.handle_remote_input(key(true)).await? {
         return Err("input was accepted before control was granted".into());
     }
