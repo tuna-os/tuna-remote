@@ -1,4 +1,4 @@
-# cargo-deny configuration for Tuna Remote (#13)
+# cargo-deny configuration for Remote (#13)
 #
 # Dual-licensed Apache-2.0 OR MIT. Note that p2panda crates follow REUSE
 # licensing (MIT OR Apache-2.0); explicit license allow-listing prevents

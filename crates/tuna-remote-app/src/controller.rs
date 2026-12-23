@@ -12,14 +12,14 @@ use tuna_remote_daemon::audit::StoredSessionSummary;
 use tuna_remote_daemon::tuna_desktop::DesktopCapabilities;
 use tuna_remote_protocol::{
     InputEvent, PairingCode, SessionState, MAX_CHAT_TEXT_BYTES, PAIRING_TTL_MS,
-    RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
+    USER_FACING_CODE_ERROR,
 };
 
-pub const VIEW_CONSENT_TITLE: &str = "Let this person see your screen?";
-pub const VIEW_CONSENT_BODY: &str = "They will only see your screen and chat with you. They cannot move your mouse or type unless you approve a second request.\n\nThe system asks next what to share. Turn on “Allow Remote Interaction” there if you may want to give control later.";
+pub const VIEW_CONSENT_TITLE: &str = "Share Your Screen?";
+pub const VIEW_CONSENT_BODY: &str = "Check that the session ID is the one your helper sees. They can only watch and chat; using your mouse and keyboard needs a second approval.\n\nThe system then asks what to share. Turn on “Allow Remote Interaction” there if you may want to give control later.";
 
-pub const CONTROL_CONSENT_TITLE: &str = "Let this person control your mouse and keyboard?";
-pub const CONTROL_CONSENT_BODY: &str = "They will be able to click and type on your desktop. You can click End Session at any time to stop immediately.";
+pub const CONTROL_CONSENT_TITLE: &str = "Allow Control?";
+pub const CONTROL_CONSENT_BODY: &str = "Your helper asks to use your mouse and keyboard. They will be able to click and type on your desktop. You can stop them at any time with End Session.";
 
 pub const MAX_CHAT_HISTORY: usize = 200;
 
@@ -47,11 +47,22 @@ pub fn sanitize_untrusted_chat(raw: &str) -> String {
     out
 }
 
-/// Format an out-of-band identity verification line for the sharer consent screen (`#8`).
-pub fn format_identity_verification_line(session_id: &str, helper_endpoint: &[u8; 32]) -> String {
-    let fp = hex::encode(&helper_endpoint[..8]);
-    let grouped = format!("{}:{}:{}:{}", &fp[0..4], &fp[4..8], &fp[8..12], &fp[12..16]);
-    format!("Session {session_id} • Helper endpoint {grouped}")
+/// What the sharer compares with the helper, out of band, before sharing (`#8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub session_id: String,
+    /// The start of the helper's endpoint ID, grouped for reading aloud.
+    pub helper_endpoint: String,
+}
+
+impl PeerIdentity {
+    pub fn new(session_id: &str, helper_endpoint: &[u8; 32]) -> Self {
+        let fp = hex::encode(&helper_endpoint[..8]);
+        Self {
+            session_id: session_id.to_owned(),
+            helper_endpoint: format!("{}:{}:{}:{}", &fp[0..4], &fp[4..8], &fp[8..12], &fp[12..16]),
+        }
+    }
 }
 
 /// Format remaining pairing TTL in `MM:SS`.
@@ -136,50 +147,80 @@ pub fn scroll_to_axis(dx: f64, dy: f64, unit: ScrollDeltaUnit) -> Option<(f64, f
     Some((px(dx), px(dy)))
 }
 
+/// Stages of a session as the helper sees them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperPage {
+    Start,
+    Creating,
+    Code,
+    Connected,
+    Viewer,
+}
+
+/// Stages of a session as the sharer sees them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharerPage {
+    Start,
+    Connecting,
+    Connected,
+    Sharing,
+}
+
 /// Helper-side UI state machine (`#7`).
 #[derive(Clone, Debug)]
 pub struct HelperUiModel {
-    pub session_id: Option<String>,
+    /// What the helper tells the sharer to compare.
+    pub identity: Option<PeerIdentity>,
     pub pairing_code_display: Option<String>,
     pub remaining_ms: u64,
     pub expired: bool,
     pub state: SessionState,
     pub control_pending: bool,
-    pub control_denied_notice: Option<String>,
-    pub status_banner: Option<String>,
+    /// Something the user should read, shown until dismissed or the next session.
+    pub notice: Option<String>,
+    /// A session is being prepared; there is no code yet.
+    pub creating: bool,
     pub chat: VecDeque<UiChatMessage>,
-    pub relay_notice: &'static str,
-    pub limits_notice: &'static str,
 }
 
 impl Default for HelperUiModel {
     fn default() -> Self {
         Self {
-            session_id: None,
+            identity: None,
             pairing_code_display: None,
             remaining_ms: PAIRING_TTL_MS,
             expired: false,
             state: SessionState::WaitingForSharer,
             control_pending: false,
-            control_denied_notice: None,
-            status_banner: None,
+            notice: None,
+            creating: false,
             chat: VecDeque::new(),
-            relay_notice: RELAY_CONSENT_NOTICE,
-            limits_notice: V1_LIMITS_NOTICE,
         }
     }
 }
 
 impl HelperUiModel {
-    pub fn on_code_issued(&mut self, session_id: String, code: &PairingCode) {
-        self.session_id = Some(session_id);
+    pub fn on_code_issued(&mut self, identity: PeerIdentity, code: &PairingCode) {
+        self.identity = Some(identity);
         self.pairing_code_display = Some(code.formatted());
         self.remaining_ms = PAIRING_TTL_MS;
         self.expired = false;
         self.state = SessionState::WaitingForSharer;
         self.control_pending = false;
-        self.control_denied_notice = None;
-        self.status_banner = Some("Read this code to the person you are helping.".into());
+        self.creating = false;
+        self.notice = None;
+        self.chat.clear();
+    }
+
+    /// The stage of the session that the window shows.
+    pub fn page(&self) -> HelperPage {
+        match self.state {
+            _ if self.creating => HelperPage::Creating,
+            SessionState::WaitingForSharer if self.identity.is_some() => HelperPage::Code,
+            SessionState::WaitingForSharer | SessionState::Ended { .. } => HelperPage::Start,
+            SessionState::Discovered | SessionState::Connected => HelperPage::Connected,
+            SessionState::Viewing | SessionState::Controlling => HelperPage::Viewer,
+        }
     }
 
     pub fn tick_ms(&mut self, elapsed_ms: u64) {
@@ -187,7 +228,6 @@ impl HelperUiModel {
             self.remaining_ms = self.remaining_ms.saturating_sub(elapsed_ms);
             if self.remaining_ms == 0 {
                 self.expired = true;
-                self.status_banner = Some("Code expired. Generate a new code to try again.".into());
             }
         }
     }
@@ -203,20 +243,16 @@ impl HelperUiModel {
     pub fn on_control_requested(&mut self) {
         if self.can_request_control() {
             self.control_pending = true;
-            self.control_denied_notice = None;
         }
     }
 
     pub fn on_control_response(&mut self, granted: bool) {
         self.control_pending = false;
-        if granted {
-            self.state = SessionState::Controlling;
-            self.control_denied_notice = None;
+        self.state = if granted {
+            SessionState::Controlling
         } else {
-            self.state = SessionState::Viewing;
-            self.control_denied_notice =
-                Some("Control request declined — staying in view-only mode.".into());
-        }
+            SessionState::Viewing
+        };
     }
 
     pub fn push_untrusted_chat(&mut self, sender_label: &str, raw_text: &str, ts_ms: u64) {
@@ -289,16 +325,15 @@ impl HeldInput {
 pub struct SharerUiModel {
     pub state: SessionState,
     pub code_error: Option<String>,
-    pub identity_line: Option<String>,
-    pub identity_mismatch_warning: Option<String>,
+    /// Session ID and helper endpoint, for the sharer to compare with the helper.
+    pub identity: Option<PeerIdentity>,
+    /// A code was sent off to be looked up.
+    pub connecting: bool,
     pub pending_view_prompt: bool,
     pub pending_control_prompt: bool,
     pub failure_notice: Option<String>,
     pub revoke_error_loud: Option<String>,
     pub chat: VecDeque<UiChatMessage>,
-    pub relay_notice: &'static str,
-    pub limits_notice: &'static str,
-    pub capabilities: DesktopCapabilities,
 }
 
 impl Default for SharerUiModel {
@@ -306,16 +341,13 @@ impl Default for SharerUiModel {
         Self {
             state: SessionState::WaitingForSharer,
             code_error: None,
-            identity_line: None,
-            identity_mismatch_warning: None,
+            identity: None,
+            connecting: false,
             pending_view_prompt: false,
             pending_control_prompt: false,
             failure_notice: None,
             revoke_error_loud: None,
             chat: VecDeque::new(),
-            relay_notice: RELAY_CONSENT_NOTICE,
-            limits_notice: V1_LIMITS_NOTICE,
-            capabilities: DesktopCapabilities::default(),
         }
     }
 }
@@ -335,27 +367,41 @@ impl SharerUiModel {
         }
     }
 
-    /// Surface the prominent out-of-band identity verification line before any consent prompt.
-    pub fn on_peer_connected(
-        &mut self,
-        session_id: &str,
-        helper_endpoint: &[u8; 32],
-        expected_session_id: Option<&str>,
-    ) {
-        self.state = SessionState::Connected;
-        self.identity_line = Some(format_identity_verification_line(
-            session_id,
-            helper_endpoint,
-        ));
-        if let Some(expected) = expected_session_id {
-            if expected != session_id {
-                self.identity_mismatch_warning = Some(
-                    "Warning: this connection does not match the session ID you expected. Deny unless your helper confirms it.".into(),
-                );
-            } else {
-                self.identity_mismatch_warning = None;
-            }
+    /// A code was accepted locally and is being looked up. Clears what the last session left.
+    pub fn on_connecting(&mut self) {
+        *self = Self {
+            connecting: true,
+            ..Self::default()
+        };
+    }
+
+    /// The stage of the session that the window shows.
+    pub fn page(&self) -> SharerPage {
+        match self.state {
+            _ if self.connecting => SharerPage::Connecting,
+            SessionState::WaitingForSharer | SessionState::Ended { .. } => SharerPage::Start,
+            SessionState::Discovered | SessionState::Connected => SharerPage::Connected,
+            SessionState::Viewing | SessionState::Controlling => SharerPage::Sharing,
         }
+    }
+
+    /// What the user should read, most serious first.
+    pub fn notice(&self) -> Option<&str> {
+        self.revoke_error_loud
+            .as_deref()
+            .or(self.failure_notice.as_deref())
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.revoke_error_loud = None;
+        self.failure_notice = None;
+    }
+
+    /// Keep the identity for the out-of-band comparison, before any consent prompt.
+    pub fn on_peer_connected(&mut self, session_id: &str, helper_endpoint: &[u8; 32]) {
+        self.state = SessionState::Connected;
+        self.connecting = false;
+        self.identity = Some(PeerIdentity::new(session_id, helper_endpoint));
         self.pending_view_prompt = true;
     }
 
@@ -397,24 +443,17 @@ impl SharerUiModel {
     }
 }
 
-/// Audit log viewer model (`#9`, Q5).
-#[derive(Clone, Debug, Default)]
-pub struct AuditLogUiModel {
-    pub sessions: Vec<StoredSessionSummary>,
-    pub retention_notice: String,
-    pub last_action_note: Option<String>,
-}
-
-impl AuditLogUiModel {
-    pub fn new(retention_days: u64) -> Self {
-        Self {
-            sessions: Vec::new(),
-            retention_notice: format!(
-                "Session logs are stored only on your device and automatically deleted after {retention_days} days. Deleting your local copy never deletes the other person's copy."
-            ),
-            last_action_note: None,
-        }
-    }
+/// The line under a past session in the history.
+pub fn history_subtitle(role: &str, s: &StoredSessionSummary) -> String {
+    let check = if s.verified {
+        "signatures verified"
+    } else {
+        "signature check failed"
+    };
+    format!(
+        "{role} · {} · {} events, {check}",
+        s.session_id, s.event_count
+    )
 }
 
 /// Plain-language rows `(title, subtitle)` describing probed desktop capabilities.
@@ -503,7 +542,7 @@ mod tests {
     fn helper_model_enforces_expiry_view_only_and_bounded_chat() {
         let mut ui = HelperUiModel::default();
         let code = PairingCode::parse("7K3Q-9F2M").unwrap();
-        ui.on_code_issued("sr-UI001".into(), &code);
+        ui.on_code_issued(PeerIdentity::new("sr-UI001", &[1; 32]), &code);
         assert_eq!(ui.pairing_code_display.as_deref(), Some("7K3Q-9F2M"));
         assert!(!ui.can_request_control());
         assert!(!ui.can_send_input());
@@ -520,7 +559,7 @@ mod tests {
         assert!(ui.control_pending);
         ui.on_control_response(false);
         assert!(!ui.can_send_input());
-        assert!(ui.control_denied_notice.is_some());
+        assert_eq!(ui.page(), HelperPage::Viewer);
 
         ui.on_control_requested();
         ui.on_control_response(true);
@@ -544,9 +583,13 @@ mod tests {
         assert!(ui.validate_code_input("7k3q 9f2m").is_some());
         assert!(ui.code_error.is_none());
 
-        ui.on_peer_connected("sr-WRONG", &[0xAB; 32], Some("sr-EXPECTED"));
-        assert!(ui.identity_line.as_ref().unwrap().contains("sr-WRONG"));
-        assert!(ui.identity_mismatch_warning.is_some());
+        ui.on_connecting();
+        assert_eq!(ui.page(), SharerPage::Connecting);
+        ui.on_peer_connected("sr-UI001", &[0xAB; 32]);
+        assert_eq!(ui.page(), SharerPage::Connected);
+        let identity = ui.identity.as_ref().unwrap();
+        assert_eq!(identity.session_id, "sr-UI001");
+        assert_eq!(identity.helper_endpoint, "abab:abab:abab:abab");
 
         ui.on_revoke_result(Err("portal still open".into()));
         assert!(ui
@@ -554,6 +597,32 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("portal closure could not be verified"));
+        // Outranks other failures, and the next session starts clean.
+        ui.failure_notice = Some("other".into());
+        assert_eq!(ui.notice(), ui.revoke_error_loud.as_deref());
+        ui.on_connecting();
+        assert_eq!(ui.notice(), None);
+        assert!(ui.identity.is_none());
+    }
+
+    #[test]
+    fn helper_pages_follow_the_session_and_chat_does_not_outlive_it() {
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let mut ui = HelperUiModel::default();
+        assert_eq!(ui.page(), HelperPage::Start);
+        ui.creating = true;
+        assert_eq!(ui.page(), HelperPage::Creating);
+        ui.on_code_issued(PeerIdentity::new("sr-1", &[1; 32]), &code);
+        assert_eq!(ui.page(), HelperPage::Code);
+        ui.state = SessionState::Connected;
+        assert_eq!(ui.page(), HelperPage::Connected);
+        ui.state = SessionState::Controlling;
+        assert_eq!(ui.page(), HelperPage::Viewer);
+        ui.push_untrusted_chat("Sharer", "secret", 1);
+        ui.state = SessionState::Ended { revoked: true };
+        assert_eq!(ui.page(), HelperPage::Start);
+        ui.on_code_issued(PeerIdentity::new("sr-2", &[1; 32]), &code);
+        assert!(ui.chat.is_empty());
     }
 
     #[test]

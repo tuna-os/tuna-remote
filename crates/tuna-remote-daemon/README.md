@@ -1,6 +1,6 @@
 # tuna-remote-daemon
 
-In-sandbox daemon owned by the Tuna Remote GTK4/libadwaita app
+In-sandbox daemon owned by the Remote GTK4/libadwaita app
 (`org.tunaos.Remote` on Flathub): portal sessions (`RemoteDesktop` +
 `ScreenCast`), PipeWire/GStreamer capture, `libei` (`reis`) input,
 fresh-per-session `iroh` endpoint, 3-point consent/revocation, and

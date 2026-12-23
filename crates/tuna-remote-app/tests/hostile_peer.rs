@@ -1,5 +1,5 @@
 //! A connected helper that misbehaves must not be able to delay or prevent the sharer's
-//! "End & Revoke Session", nor make either side use memory without limit.
+//! "End Session", nor make either side use memory without limit.
 
 mod common;
 
@@ -11,7 +11,7 @@ use tuna_remote_app::bridge::{SharerBridge, SharerCommand, SharerEvent};
 use tuna_remote_daemon::portal::MockPortalBackend;
 use tuna_remote_protocol::{ControlMessage, InputEvent, SessionEventType, VideoFramePacket};
 
-/// Time until the portal session is closed after "End & Revoke Session".
+/// Time until the portal session is closed after "End Session".
 async fn revoke_and_time(sharer: &SharerBridge, portal: &MockPortalBackend) -> Duration {
     assert!(portal.view_open.load(Ordering::SeqCst));
     let start = Instant::now();

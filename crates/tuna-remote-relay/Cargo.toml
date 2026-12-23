@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Tuna Remote bootstrap node: the fixed point where a helper and a sharer find each other"
+description = "Remote bootstrap node: the fixed point where a helper and a sharer find each other"
 
 [[bin]]
 name = "tuna-remote-bootstrap"

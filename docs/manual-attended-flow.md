@@ -4,7 +4,7 @@ This runbook covers the one deferred acceptance criterion for issue #5: running 
 
 > **Ready for a live run:** input delivery, the helper's mouse buttons and scroll, the relays, and pairing without a bootstrap node are on main.
 
-> **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). No node runs until a code is issued or entered. If the stores cannot be opened, the status labels show the error and the session buttons are disabled.
+> **Live mode:** the default launch and `--smoke-dir <DIR>` use `MockPortalBackend`, `InMemoryRendezvous` and in-memory audit stores (CI smoke runs and screenshots). To exercise the real portals, launch with `flatpak run org.tunaos.Remote --live` (or set `TUNA_REMOTE_LIVE=1`). Live mode uses `AshpdPortalBackend`, `P2pandaNetRendezvous` (extra bootstrap peers via `TUNA_REMOTE_BOOTSTRAP`, see [internet-pairing.md](internet-pairing.md)), `RelayPolicy::PublicDefault`, and audit stores at `~/.local/share/tuna-remote/audit-{helper,sharer}.db` (inside the Flatpak: `~/.var/app/org.tunaos.Remote/data/tuna-remote/`). No node runs until a code is issued or entered. If the stores cannot be opened, the app shows the error in a banner and the session buttons are disabled.
 
 ## 1. Prerequisites
 
@@ -42,10 +42,10 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
    flatpak install --user -y TunaOS-Remote-Linux-x86_64.flatpak
    ```
 
-3. Launch the app on each machine, with the address of the bootstrap node (live mode disables pairing without it):
+3. Launch the app on each machine:
 
    ```sh
-   flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex node id>@<ip:port> org.tunaos.Remote --live
+   flatpak run org.tunaos.Remote --live
    ```
 
    (The Flatpak entrypoint is `/app/bin/tuna-remote`. Passing `--smoke-dir <DIR>` runs the automated single-window `MockPortalBackend` screenshot walkthrough instead of an interactive session.)
@@ -59,56 +59,56 @@ Use the local development manifest [`packaging/flatpak/org.tunaos.Remote.yml`](.
   flatpak run --env=TUNA_REMOTE_BOOTSTRAP=<64-hex-node-id>@<ip:port> org.tunaos.Remote --live
   ```
 
-- If testing on a LAN or behind restrictive NAT/firewalls, note in the results whether the session connected directly or via a public iroh relay (and confirm the relay notice banner appears at the top of the window with its **Details** dialog).
+- If testing on a LAN or behind restrictive NAT/firewalls, note in the results whether the session connected directly or via a public iroh relay (and confirm that the start pages mention the relay and that **Privacy and Limits** explains it).
 
 ---
 
 ## 2. Live Attended Flow Checklist
 
-Run these steps in order with the **Helper** on the **Give Help** tab and the **Sharer** on the **Get Help** tab.
+Run these steps in order with the **Helper** in the **Give Help** view and the **Sharer** in the **Get Help** view.
 
 1. **Code (`WAITING_FOR_SHARER`)**
-   - **Action:** On the Helper's **Give Help** tab, click **New Support Session**.
-   - **Expected result:** `DaemonSession::new_helper` creates a `session_id` and 8-character Crockford base32 pairing code (e.g. `7K3Q-9F2M`). The UI displays the code, `Expires in 10:00` counting down (`PAIRING_TTL_MS = 600_000` ms), `Session ID (verify out of band): <session_id>`, status `"Read this code to the person you are helping."`, and enables **End Session**.
+   - **Action:** In the Helper's **Give Help** view, click **Create Code**.
+   - **Expected result:** `DaemonSession::new_helper` creates a `session_id` and 8-character Crockford base32 pairing code (e.g. `7K3Q-9F2M`). The UI displays the code, `Expires in 10:00` counting down (`PAIRING_TTL_MS = 600_000` ms), the **Session ID** and **Helper’s Computer** rows, and the buttons **Cancel** and **Copy Code**.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 2. **Connect (`DISCOVERED` -> `CONNECTED`)**
-   - **Action:** Read the 8-character code out of band to the Sharer. On the Sharer's **Get Help** tab, enter the code in **Code (e.g. 7K3Q-9F2M)** and click **Connect**.
+   - **Action:** Read the 8-character code out of band to the Sharer. In the Sharer's **Get Help** view, enter the code in **Pairing Code** and click **Connect**.
    - **Expected result:** Confidential discovery resolves the invitation (`DISCOVERED`), iroh QUIC completes mutual `session_key` authentication, and both daemons open the 2-member `p2panda-auth` group (`CONNECTED`).
-     - Sharer UI shows `"Connected — verify session ID with your helper before sharing."`, the out-of-band verification line (`Session <session_id> • Helper endpoint <grouped_hex>`), and reveals **End & Revoke Session**.
-     - Helper UI shows `"Connected — waiting for the sharer to approve viewing."`.
+     - Sharer UI shows the **Session ID** and **Helper’s Computer** rows and opens the **Share Your Screen?** dialog, which repeats them.
+     - Helper UI shows **Connected** with `"Waiting for the other person to share their screen."` and the same two values.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 3. **Consent — in-app and real `xdg-desktop-portal` dialog (`CONNECTED` -> `VIEWING`)**
-   - **Action:** Verify out of band that the Sharer's displayed session ID and endpoint match the Helper's. On the Sharer's in-app prompt (**"Let this person see your screen?"**), click **Allow View-Only**. Then answer the real GNOME / TunaOS `xdg-desktop-portal` system confirmation dialog by selecting a monitor or window and approving the share.
+   - **Action:** Verify out of band that the Sharer's displayed session ID and endpoint match the Helper's. On the Sharer's in-app prompt (**Share Your Screen?**), click **Share Screen**. Then answer the real GNOME / TunaOS `xdg-desktop-portal` system confirmation dialog by selecting a monitor or window and approving the share.
    - **Expected result:** `AshpdPortalBackend::open_view_session` runs `RemoteDesktop` (`CreateSession`, `SelectDevices` for keyboard + pointer with `PersistMode::DoNot`) and `ScreenCast` (`SelectSources` for monitor + window, `CursorMode::EMBEDDED`, `PersistMode::DoNot`, `Start`), opens the PipeWire FD, acquires session idle/suspend inhibition, and shows the `"Screen sharing active"` desktop notification. No restore token is persisted.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 4. **View (`VIEWING`)**
-   - **Action:** Observe the Helper's viewer (`gtk4::Picture`), status banners, and encrypted chat on both sides while the Sharer moves a window on their desktop. Do **not** grant control yet.
+   - **Action:** Observe the Helper's viewer (`gtk4::Picture`), session bar, and encrypted chat on both sides while the Sharer moves a window on their desktop. Do **not** grant control yet.
    - **Expected result:**
-     - Sharer status reads `"Sharing your screen (view-only)."`; system top bar shows an active screen-sharing indicator.
-     - Helper status reads `"Connected — view-only."`, live H.264 frames from PipeWire render smoothly in the viewer, and **Request Mouse & Keyboard Control** becomes sensitive.
-     - Sending a message via `"Type an encrypted chat message…"` works in both directions.
+     - Sharer status reads **Sharing Your Screen**; system top bar shows an active screen-sharing indicator.
+     - Helper status reads **View Only**, live H.264 frames from PipeWire render smoothly in the viewer, and **Request Control** becomes sensitive.
+     - Sending a message works in both directions. The Helper opens the chat with the **Chat** button; it also opens when a message arrives.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 5. **Request and grant control (`VIEWING` -> `CONTROLLING`)**
-   - **Action:** On the Helper's **Give Help** tab, click **Request Mouse & Keyboard Control**. The Sharer must have turned on **Allow Remote Interaction** in the system dialog of step 3; otherwise granting control fails with a message that says so. On the Sharer's second, distinct prompt (**"Let this person control your mouse and keyboard?"**), click **Allow Control**.
-   - **Expected result:** Helper cannot control until this second approval completes. On approval, `grant_control_consent` calls `RemoteDesktop::connect_to_eis` to open the `libei` (`reis`) input socket, promotes the `p2panda-auth` group permission to `Write`, logs `control.granted`, sends the `"Remote control granted"` notification, and enters `CONTROLLING`. Helper status changes to `"Controlling — pointer & keyboard active (click End Session to stop)"`.
+   - **Action:** In the Helper's **Give Help** view, click **Request Control**. The Sharer must have turned on **Allow Remote Interaction** in the system dialog of step 3; otherwise granting control fails with a message that says so. On the Sharer's second, distinct prompt (**Allow Control?**), click **Allow Control**.
+   - **Expected result:** Helper cannot control until this second approval completes. On approval, `grant_control_consent` calls `RemoteDesktop::connect_to_eis` to open the `libei` (`reis`) input socket, promotes the `p2panda-auth` group permission to `Write`, logs `control.granted`, sends the `"Remote control granted"` notification, and enters `CONTROLLING`. Helper status changes to **You Have Control**, with a coloured frame around the screen; Sharer status changes to **Your Helper Has Control**.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 6. **Pointer and keyboard input (`CONTROLLING`)**
-   - **Action:** Click inside the Helper's remote screen viewer, move the cursor, left/right-click, scroll, and type text into an open window on the Sharer's screen.
-   - **Expected result:** Pointer motion (`PointerMotionAbsolute`), clicks (`PointerButton`), scroll (`PointerAxis`), and keyboard keys (`KeyboardKey`) reach the Sharer's desktop via `libei` and produce the expected actions.
+   - **Action:** Click inside the Helper's viewer, move the cursor, left/right-click, scroll, and type text into an open window on the Sharer's screen. Press `F10` and `Ctrl+Q` too.
+   - **Expected result:** Pointer motion (`PointerMotionAbsolute`), clicks (`PointerButton`), scroll (`PointerAxis`), and keyboard keys (`KeyboardKey`) reach the Sharer's desktop via `libei` and produce the expected actions. `F10` and `Ctrl+Q` act there and not on the Helper's app.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 7. **End / Revoke (`ENDED`)**
-   - **Action:** On the Sharer's **Get Help** tab, click **End & Revoke Session** (and in a second quick pass, verify Helper's **End Session** also ends cleanly).
+   - **Action:** In the Sharer's **Get Help** view, click **End Session** (and in a second quick pass, verify Helper's **End Session** also ends cleanly).
    - **Expected result:**
-     - `DaemonSession::revoke` transitions to `ENDED` (`revoked: true`), revokes the `p2panda-auth` group, drops the iroh QUIC connection, zeroizes `session_key` and ephemeral chat/identity keys, closes the portal session (`session.close()`) and `libei` context, verifies closure (`verify_session_closed`), appends `session.revoked`, and displays `"Session ended and portal access revoked."` plus the `"Support session ended"` notification.
+     - `DaemonSession::revoke` transitions to `ENDED` (`revoked: true`), revokes the `p2panda-auth` group, drops the iroh QUIC connection, zeroizes `session_key` and ephemeral chat/identity keys, closes the portal session (`session.close()`) and `libei` context, verifies closure (`verify_session_closed`), appends `session.revoked`, and shows a **Session Ended** toast plus the `"Support session ended"` notification.
      - The system screen-share/remote-desktop indicator disappears from the Sharer's top bar.
      - Helper receives `Ended` and can no longer view frames or send input.
-     - Opening the **Session Log** tab shows the session under **Recorded Sessions** as `"Verified Ed25519 + BLAKE3 chain"` (and **Delete Local Copy** removes only the local device's copy).
+     - The **History** view lists the session with `signatures verified` (and **Delete Log** removes only the local device's copy).
    - **Result:** `[ ] Pass  [ ] Fail`
 
 ---
@@ -117,30 +117,30 @@ Run these steps in order with the **Helper** on the **Give Help** tab and the **
 
 1. **Screen locked during consent**
    - **Action:** Do this twice, each time from a fresh session in `CONNECTED`.
-     1. *Locked first:* run `sleep 5; loginctl lock-session` in a terminal on the Sharer, and click **Allow View-Only** just as the screen locks. This is a matter of timing: if the system dialog opens first, it counts as the second case.
-     2. *Locked while the dialog is open:* click **Allow View-Only**, leave the system dialog unanswered, and lock the screen (e.g. `Super+L`).
+     1. *Locked first:* run `sleep 5; loginctl lock-session` in a terminal on the Sharer, and click **Share Screen** just as the screen locks. This is a matter of timing: if the system dialog opens first, it counts as the second case.
+     2. *Locked while the dialog is open:* click **Share Screen**, leave the system dialog unanswered, and lock the screen (e.g. `Super+L`).
 
      Unlock after the Helper shows that sharing did not start.
    - **Expected result:** `AshpdPortalBackend` learns of the lock from the portal's `Inhibit` monitor and returns `PortalError::ScreenLocked` (`"screen sharing blocked because the screen is locked"`). In the first case the system dialog never appears; in the second the wait ends at once and the dialog is gone after unlocking. `consent.view.denied` is appended to the audit log, and the Sharer UI fails loudly with `"Your screen is locked. Unlock your screen before sharing it with a helper."` — it does **not** hang or retry silently.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 2. **Portal dialog denied**
-   - **Action:** On a fresh session in `CONNECTED`, click **Allow View-Only** in the Sharer's in-app prompt, then click **Cancel** / **Deny** in the `xdg-desktop-portal` system confirmation dialog.
-   - **Expected result:** `AshpdPortalBackend` returns `PortalError::UserDenied`, `consent.view.denied` is logged, the Sharer UI shows `"Screen sharing was not started because permission was declined in the system dialog."`, and the Helper UI shows `"The person declined screen sharing."`. No video stream starts and there is no silent retry. (Also verify clicking **Deny** in the in-app dialog ends view consent cleanly with `"You declined screen sharing."`.)
+   - **Action:** On a fresh session in `CONNECTED`, click **Share Screen** in the Sharer's in-app prompt, then click **Cancel** / **Deny** in the `xdg-desktop-portal` system confirmation dialog.
+   - **Expected result:** `AshpdPortalBackend` returns `PortalError::UserDenied`, `consent.view.denied` is logged, the Sharer UI shows `"Screen sharing was not started because permission was declined in the system dialog."`, and the Helper UI shows `"The other person declined to share their screen."`. No video stream starts and there is no silent retry. (Also verify clicking **Decline** in the in-app dialog ends the session with `"You declined screen sharing. The session has ended."`.)
    - **Result:** `[ ] Pass  [ ] Fail`
 
 3. **Input sent while `VIEWING` has no effect**
-   - **Action:** In `VIEWING` (before clicking **Request Mouse & Keyboard Control**, and again after the Sharer clicks **Keep View-Only** on a control request), move the mouse, click, and press keys inside the Helper's viewer.
+   - **Action:** In `VIEWING` (before clicking **Request Control**, and again after the Sharer clicks **Keep View Only** on a control request), move the mouse, click, and press keys inside the Helper's viewer.
    - **Expected result:** The Helper UI withholds input (`can_send_input() == false`), and on the Sharer daemon `DaemonSession::handle_remote_input` enforces the 3-point `ConsentTriad`, drops any incoming `InputEvent` immediately without queuing, increments `dropped_input_attempts`, and logs `"dropped remote input outside authorized CONTROLLING state"` at `WARN` level (for the 1st, 2nd, 4th, 8th… dropped event, with the total). Nothing moves or types on the Sharer's desktop, and nothing replays later if control is subsequently granted.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 4. **Touch, keysym, and clipboard controls are absent (`tuna-desktop#358`)**
-   - **Action:** Inspect the **System Capabilities** group and the **V1_LIMITS_NOTICE** text on the **Get Help** tab, plus all controls on both **Get Help** and **Give Help** tabs.
-   - **Expected result:** **System Capabilities** reports `Touch input: Not supported yet (needs tuna-desktop#358)` and `Clipboard sync: Not supported yet (needs tuna-desktop#358)`, the notice states clipboard sync and touch input are not included in this version, and no touch, keysym, or clipboard controls appear anywhere in the UI.
+   - **Action:** Open **Main Menu › Privacy and Limits** and **Main Menu › About Remote › Troubleshooting › Debugging Information**, and look at all controls in **Get Help** and **Give Help**.
+   - **Expected result:** The debugging information reports `Touch input: Not supported yet (needs tuna-desktop#358)` and `Clipboard sync: Not supported yet (needs tuna-desktop#358)`, **Privacy and Limits** states that clipboard sync and touch input are not included in this version, and no touch, keysym, or clipboard controls appear anywhere in the UI.
    - **Result:** `[ ] Pass  [ ] Fail`
 
 5. **App killed right after revoke**
-   - **Action:** While sharing, click **End & Revoke Session** on the Sharer and right after that run `flatpak kill org.tunaos.Remote` on the Sharer.
+   - **Action:** While sharing, click **End Session** on the Sharer and right after that run `flatpak kill org.tunaos.Remote` on the Sharer.
    - **Expected result:** GNOME's sharing indicator disappears from the Sharer's top bar, and the Helper can no longer view or control the screen.
    - **Result:** `[ ] Pass  [ ] Fail`
 
@@ -196,7 +196,7 @@ Verify the output against [`packaging/flatpak/org.tunaos.Remote.yml`](../packagi
 - [ ] Pass / [ ] Fail — Portal dialog denied fails loudly with no silent retry
 - [ ] Pass / [ ] Fail — Input sent while `VIEWING` has no effect (dropped, not queued)
 - [ ] Pass / [ ] Fail — Touch, keysym, and clipboard controls absent (`tuna-desktop#358`)
-- [ ] Pass / [ ] Fail — App killed right after **End & Revoke Session**: GNOME's sharing indicator disappears
+- [ ] Pass / [ ] Fail — App killed right after **End Session**: GNOME's sharing indicator disappears
 
 #### Sandbox Check
 - [ ] Pass / [ ] Fail — `flatpak info --show-permissions org.tunaos.Remote` matches manifest (no system-bus, no PipeWire socket, no `/dev/uinput`)

@@ -16,6 +16,7 @@ use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use rand::rngs::OsRng;
 use thiserror::Error;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tuna_remote_protocol::{
     compute_session_proof, decode_control_frame, decode_video_frame, encode_control_frame,
     encode_video_frame, verify_session_proof, ControlMessage, HandshakeProofFrame, PeerRole,
@@ -23,6 +24,8 @@ use tuna_remote_protocol::{
     MAX_FAILED_ATTEMPTS_PER_TOPIC, MAX_VIDEO_FRAME_BYTES, TUNA_REMOTE_ALPN,
 };
 use zeroize::Zeroizing;
+
+use crate::pacing::{FrameOnTheWay, FramePacer};
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -402,7 +405,7 @@ const _: () = assert!(VIDEO_RECEIVE_BUDGET_KIB as usize * 1024 > MAX_VIDEO_FRAME
 /// Authenticated QUIC channel carrying bounded CBOR control messages and H.264 media streams.
 ///
 /// Sending never waits for the peer: a peer that stops reading must not be able to hold up
-/// the session loop, which also handles "End & Revoke Session".
+/// the session loop, which also handles "End Session".
 pub struct AuthenticatedChannel {
     conn: Connection,
     control_send: mpsc::Sender<Vec<u8>>,
@@ -437,7 +440,8 @@ impl AsRef<[u8]> for ReceivedVideoFrame {
 /// Sends video from its own task. Dropping it stops sending at once, including frames
 /// still in the queue.
 pub struct VideoSender {
-    tx: mpsc::Sender<VideoFramePacket>,
+    tx: mpsc::Sender<(VideoFramePacket, FrameOnTheWay)>,
+    pacer: Arc<FramePacer>,
     task: tokio::task::JoinHandle<()>,
     needs_keyframe: bool,
 }
@@ -450,7 +454,7 @@ impl VideoSender {
         if self.needs_keyframe && !pkt.keyframe {
             return false;
         }
-        let queued = self.tx.try_send(pkt).is_ok();
+        let queued = self.tx.try_send((pkt, self.pacer.frame_sent())).is_ok();
         self.needs_keyframe = !queued;
         queued
     }
@@ -571,18 +575,26 @@ impl AuthenticatedChannel {
         }));
     }
 
-    /// Start a task that sends video frames, one QUIC stream per frame.
-    pub fn spawn_video_sender(&self) -> VideoSender {
+    /// Start a task that sends video frames, one QUIC stream per frame. `pacer` learns which
+    /// frames the peer has not received yet.
+    pub fn spawn_video_sender(&self, pacer: Arc<FramePacer>) -> VideoSender {
         let conn = self.conn.clone();
-        let (tx, mut queue) = mpsc::channel(VIDEO_SEND_QUEUE_FRAMES);
+        let (tx, mut queue) =
+            mpsc::channel::<(VideoFramePacket, FrameOnTheWay)>(VIDEO_SEND_QUEUE_FRAMES);
         let task = tokio::spawn(async move {
-            while let Some(pkt) = queue.recv().await {
+            let mut unacknowledged = JoinSet::new();
+            while let Some((pkt, on_the_way)) = queue.recv().await {
+                while unacknowledged.try_join_next().is_some() {}
                 let Ok(mut stream) = conn.open_uni().await else {
                     return;
                 };
                 match Self::send_video_packet(&mut stream, &pkt).await {
                     Ok(()) => {
                         let _ = stream.finish();
+                        unacknowledged.spawn(async move {
+                            let _ = stream.stopped().await;
+                            drop(on_the_way);
+                        });
                     }
                     // This frame is too large to send; the connection is fine.
                     Err(TransportError::Wire(_)) => {}
@@ -592,6 +604,7 @@ impl AuthenticatedChannel {
         });
         VideoSender {
             tx,
+            pacer,
             task,
             needs_keyframe: false,
         }
@@ -820,12 +833,12 @@ mod tests {
             }
             sharer
         });
-        // Hold every frame until no more arrive.
-        let mut held = Vec::new();
+        // Hold every frame until no more arrive. The first one may take long on a busy machine.
+        let first = tokio::time::timeout(Duration::from_secs(20), rx.recv());
+        let mut held = vec![first.await.expect("video arrives").unwrap()];
         while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
             held.push(f);
         }
-        assert!(!held.is_empty());
         assert!(
             held.len() * FRAME <= VIDEO_RECEIVE_BUDGET_KIB as usize * 1024,
             "holds {} MiB",
@@ -847,7 +860,7 @@ mod tests {
     #[tokio::test]
     async fn video_sender_never_waits_and_resumes_with_a_keyframe() {
         let ((_h, helper), (_s, sharer)) = connected_pair().await;
-        let mut video = sharer.spawn_video_sender();
+        let mut video = sharer.spawn_video_sender(Arc::default());
         // Nobody reads. Every call returns at once, and after a dropped frame only a
         // keyframe is accepted again.
         let mut dropped = false;
@@ -865,6 +878,33 @@ mod tests {
         assert!(video.send(frame(1002, false, 10)));
         assert_eq!(rx.recv().await.unwrap().seq, 1001);
         assert_eq!(rx.recv().await.unwrap().seq, 1002);
+    }
+
+    #[tokio::test]
+    async fn the_capture_waits_while_the_peer_does_not_take_the_video() {
+        let ((_h, helper), (_s, sharer)) = connected_pair().await;
+        let pacer = Arc::<FramePacer>::default();
+        let mut video = sharer.spawn_video_sender(pacer.clone());
+        let wait = |pacer: &Arc<FramePacer>| {
+            let pacer = pacer.clone();
+            tokio::task::spawn_blocking(move || pacer.wait_for_room())
+        };
+        // Nobody reads, so what the connection does not hold stays on its way.
+        for seq in 0..500 {
+            video.send(frame(seq, true, 64 * 1024));
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waiting = wait(&pacer);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        helper.spawn_video_receiver(tx);
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {}
+        waiting.await.unwrap();
+        // Everything has arrived: no wait, however much time passes.
+        wait(&pacer).await.unwrap();
     }
 
     #[tokio::test]

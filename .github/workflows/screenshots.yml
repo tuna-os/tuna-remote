@@ -47,11 +47,11 @@ jobs:
         run: |
           set -euo pipefail
           cat > README.md <<'EOF'
-          # Tuna Remote CI Screenshots & Demo
+          # Remote CI Screenshots & Demo
 
           Automatically captured from the Flatpak build under `xvfb-run` + `ffmpeg`.
 
-          ![Tuna Remote Demo](tuna-remote-demo.gif)
+          ![Remote Demo](tuna-remote-demo.gif)
 
           - [Full MP4 Demo](tuna-remote-demo.mp4)
           - [01 Sharer Home](01-sharer-home.png)

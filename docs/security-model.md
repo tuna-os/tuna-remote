@@ -7,7 +7,7 @@ that sketch is judged against.
 
 ## 1. What this tool is, security-wise
 
-Tuna Remote opens a remote-control channel into a person's machine, to
+Remote opens a remote-control channel into a person's machine, to
 a stranger, over the internet. That is the most attacked surface a
 desktop ships. RustDesk's history (two unauthenticated remote-code
 execution CVEs in three years) is the cautionary tale for this whole
@@ -321,7 +321,7 @@ What it does **not** guarantee:
 
 ## 6. Wayland and portal constraints inherited from GNOME
 
-Tuna Remote builds on the portal and inherits its limits. These are
+Remote builds on the portal and inherits its limits. These are
 not this project's bugs to fix, but they shape the MVP and must be
 stated in the UI rather than failing mysteriously:
 
@@ -342,7 +342,7 @@ stated in the UI rather than failing mysteriously:
   there is no direct host D-Bus, PipeWire, or `uinput` access. This
   guarantees clean teardown when the app exits or is killed.
 - **Tuna Desktop & GNOME integration.** On GNOME and `tuna-desktop`,
-  Tuna Remote integrates with `org.freedesktop.portal.Inhibit`,
+  Remote integrates with `org.freedesktop.portal.Inhibit`,
   desktop notifications, and GNOME/libadwaita portal capability checks
   (surfacing honest UI notices for `tuna-desktop#358` limits). Support
   for other Wayland desktops with `xdg-desktop-portal` works through

@@ -1,5 +1,5 @@
 //! Session record schema, pairing derivation, control-channel messages,
-//! audit events, and p2panda isolation boundary for Tuna Remote.
+//! audit events, and p2panda isolation boundary for Remote.
 //!
 //! No crate outside `tuna-remote-protocol` imports `p2panda-*` directly.
 

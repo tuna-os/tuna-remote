@@ -1,4 +1,4 @@
-//! Tuna Remote Flatpak entrypoint (`org.tunaos.Remote`).
+//! Remote Flatpak entrypoint (`org.tunaos.Remote`).
 //!
 //! Runs the daemon as an in-process multi-threaded Tokio runtime inside the
 //! Flatpak sandbox so all desktop access goes through portals and exits cleanly

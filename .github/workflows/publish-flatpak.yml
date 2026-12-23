@@ -1,4 +1,4 @@
-name: Publish Tuna Remote Flatpak
+name: Publish Remote Flatpak
 
 # Builds the Flatpak bundle and `tuna-remote-<arch>.tar.gz` (/app tree) on `v*`
 # release tags so FlatPark (https://flatpark.org) can repackage the official

@@ -313,7 +313,7 @@ async fn read_events(
     mut stop: oneshot::Receiver<()>,
     changed: watch::Sender<()>,
 ) -> bool {
-    let handshake = context.handshake_tokio("Tuna Remote", ei::handshake::ContextType::Sender);
+    let handshake = context.handshake_tokio("Remote", ei::handshake::ContextType::Sender);
     let (connection, mut events) = tokio::select! {
         _ = &mut stop => return false,
         r = handshake => match r {

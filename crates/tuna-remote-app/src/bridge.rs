@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tuna_remote_daemon::audit::{AuditError, LocalAuditStore};
 use tuna_remote_daemon::discovery::{DiscoveryService, RendezvousBackend};
+use tuna_remote_daemon::pacing::FramePacer;
 use tuna_remote_daemon::portal::{PortalBackend, PortalError};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession, SessionError};
 use tuna_remote_daemon::transport::{
@@ -25,7 +26,7 @@ use tuna_remote_protocol::{
     SessionEventType, SessionState, VideoFramePacket, PAIRING_TTL_MS, USER_FACING_CODE_ERROR,
 };
 
-use crate::controller::{HelperUiModel, SharerUiModel};
+use crate::controller::{HelperUiModel, PeerIdentity, SharerUiModel};
 use tuna_remote_daemon::media::validate_untrusted_video_packet;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -60,14 +61,14 @@ impl<P, B> Clone for BridgeDeps<P, B> {
 
 #[derive(Debug)]
 pub enum HelperCommand {
-    /// "New Support Session".
+    /// "Create Code".
     NewSession,
-    /// "Request Mouse & Keyboard Control".
+    /// "Request Control".
     RequestControl,
     SendChat(String),
     /// Pointer/keyboard event from the viewer; forwarded only while CONTROLLING.
     Input(tuna_remote_protocol::InputEvent),
-    /// "End & Revoke Session".
+    /// "End Session".
     End,
 }
 
@@ -75,6 +76,8 @@ pub enum HelperCommand {
 pub enum HelperEvent {
     CodeIssued {
         session_id: String,
+        /// This side's endpoint, which the sharer sees too.
+        endpoint: [u8; 32],
         code: PairingCode,
     },
     PeerConnected,
@@ -108,14 +111,14 @@ pub enum SharerCommand {
     SendChat(String),
     /// One captured H.264 access unit; sent only while VIEWING/CONTROLLING.
     SendVideo(VideoFramePacket),
-    /// "End & Revoke Session".
+    /// "End Session", or "Cancel" while the code is being looked up.
     Revoke,
 }
 
 /// Why view consent did not start; the session is ended in every case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewDenyKind {
-    /// The sharer pressed "Don't share" in the app.
+    /// The sharer pressed "Decline" in the app.
     Declined,
     /// The system portal dialog was declined.
     PortalDenied,
@@ -127,6 +130,8 @@ pub enum ViewDenyKind {
 #[derive(Debug)]
 pub enum SharerEvent {
     CodeRejected(String),
+    /// The user gave up before the helper was found.
+    Cancelled,
     PeerConnected {
         session_id: String,
         helper_endpoint: [u8; 32],
@@ -176,6 +181,10 @@ impl HelperBridge {
                     Ok(false) => break,
                     Err(e) => {
                         let _ = ev_tx.send(HelperEvent::Failed(e));
+                        let _ = ev_tx.send(HelperEvent::Ended {
+                            revoked: false,
+                            error: None,
+                        });
                     }
                 }
             }
@@ -215,6 +224,7 @@ impl SharerBridge {
                     Ok(false) => break,
                     Err(e) => {
                         let _ = ev_tx.send(SharerEvent::Failed(e));
+                        let _ = ev_tx.send(SharerEvent::Ended { result: Ok(()) });
                     }
                 }
             }
@@ -403,6 +413,7 @@ where
     }
     let _ = ev.send(HelperEvent::CodeIssued {
         session_id: sess.session_id.clone(),
+        endpoint: ep.endpoint_id(),
         code,
     });
 
@@ -536,7 +547,10 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                     receive_log(&mut sess, &mut limit, &events)?;
                 }
                 Ok(_) => {}
-                Err(e) => return Err(format!("Connection lost: {e}")),
+                Err(e) => {
+ tracing::warn!("connection lost: {e}");
+ return Err("The connection to the other person was lost.".into());
+ }
             },
         }
     }) }
@@ -763,13 +777,21 @@ where
     P: PortalBackend + 'static,
     B: RendezvousBackend + 'static,
 {
+    let pacer = Arc::<FramePacer>::default();
     #[cfg(feature = "media-gst")]
-    let capture = capture_slot::CaptureSlot::new(
-        tuna_remote_daemon::media::gst_pipeline::VideoCapturePipeline::start_pipewire,
-    );
+    let capture = {
+        let pacer = pacer.clone();
+        capture_slot::CaptureSlot::new(move |fd: &std::os::fd::OwnedFd, node_id: u32| {
+            tuna_remote_daemon::media::gst_pipeline::VideoCapturePipeline::start_pipewire(
+                fd,
+                node_id,
+                pacer.clone(),
+            )
+        })
+    };
     #[cfg(not(feature = "media-gst"))]
     let capture = capture_slot::CaptureSlot::default_slot();
-    sharer_run_with_capture(deps, disc, cmds, ev, capture).await
+    sharer_run_with_capture(deps, disc, cmds, ev, capture, pacer).await
 }
 
 async fn sharer_run_with_capture<P, B, C>(
@@ -778,6 +800,7 @@ async fn sharer_run_with_capture<P, B, C>(
     cmds: &mut UnboundedReceiver<SharerCommand>,
     ev: &UnboundedSender<SharerEvent>,
     mut capture: C,
+    pacer: Arc<FramePacer>,
 ) -> Result<bool, String>
 where
     P: PortalBackend + 'static,
@@ -788,10 +811,27 @@ where
     let (keys, invitation) = loop {
         match cmds.recv().await {
             Some(SharerCommand::Connect(raw)) => {
-                match disc.resolve_code(&raw, now_unix_ms()).await {
-                    Ok(found) => break found,
-                    Err(_) => {
+                let found = {
+                    let lookup = disc.resolve_code(&raw, now_unix_ms());
+                    tokio::pin!(lookup);
+                    loop {
+                        tokio::select! {
+                            found = &mut lookup => break Some(found),
+                            c = cmds.recv() => match c {
+                                Some(SharerCommand::Revoke) => break None,
+                                Some(_) => {}
+                                None => return Ok(false),
+                            },
+                        }
+                    }
+                };
+                match found {
+                    Some(Ok(found)) => break found,
+                    Some(Err(_)) => {
                         let _ = ev.send(SharerEvent::CodeRejected(USER_FACING_CODE_ERROR.into()));
+                    }
+                    None => {
+                        let _ = ev.send(SharerEvent::Cancelled);
                     }
                 }
             }
@@ -810,12 +850,17 @@ where
         mut chan,
         helper_endpoint,
     } = connected?;
+    // An approval counts only once the user can see who is connected.
+    let mut cancelled = false;
+    while let Ok(c) = cmds.try_recv() {
+        cancelled |= matches!(c, SharerCommand::Revoke);
+    }
     let _ = ev.send(SharerEvent::PeerConnected {
         session_id: sess.session_id.clone(),
         helper_endpoint,
     });
 
-    let mut video = chan.spawn_video_sender();
+    let mut video = chan.spawn_video_sender(pacer);
     let mut limit = PeerEventLimit::new();
     // Separate: moving the mouse is allowed to exceed the rate.
     let mut input_notices = PeerEventLimit::new();
@@ -824,7 +869,9 @@ where
     let outcome: Result<Result<(), String>, String> = async { Ok(loop {
         send_log(&mut sess, &mut chan).await?;
 tokio::select! {
-            c = cmds.recv() => match c {
+            c = async {
+                if cancelled { Some(SharerCommand::Revoke) } else { cmds.recv().await }
+            } => match c {
                 Some(SharerCommand::Revoke) | None => {
                     capture.stop();
                     video.stop();
@@ -946,7 +993,10 @@ sess.send_encrypted_chat(&text).map_err(err)?;
                     receive_log(&mut sess, &mut limit, &events)?;
                 }
                 Ok(_) => {}
-                Err(e) => return Err(format!("Connection lost: {e}")),
+                Err(e) => {
+ tracing::warn!("connection lost: {e}");
+ return Err("The connection to the other person was lost.".into());
+ }
             },
         }
     }) }
@@ -985,17 +1035,15 @@ async fn view_denied(chan: &mut AuthenticatedChannel) -> Goodbye {
 /// Fold a bridge event into the helper UI model.
 pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
     match e {
-        HelperEvent::CodeIssued { session_id, code } => m.on_code_issued(session_id.clone(), code),
-        HelperEvent::PeerConnected => {
-            m.state = SessionState::Connected;
-            m.status_banner = Some("Connected — waiting for the sharer to approve viewing.".into());
-        }
-        HelperEvent::ViewGranted => {
-            m.state = SessionState::Viewing;
-            m.status_banner = Some("Connected — view-only.".into());
-        }
+        HelperEvent::CodeIssued {
+            session_id,
+            endpoint,
+            code,
+        } => m.on_code_issued(PeerIdentity::new(session_id, endpoint), code),
+        HelperEvent::PeerConnected => m.state = SessionState::Connected,
+        HelperEvent::ViewGranted => m.state = SessionState::Viewing,
         HelperEvent::ViewDenied => {
-            m.status_banner = Some("The person declined screen sharing.".into());
+            m.notice = Some("The other person declined to share their screen.".into());
         }
         // Frames go straight to the viewer; they do not change the model.
         HelperEvent::Video(_) => {}
@@ -1003,13 +1051,15 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
         HelperEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Sharer", text, *ts_ms),
         HelperEvent::Ended { revoked, error } => {
             m.state = SessionState::Ended { revoked: *revoked };
+            m.creating = false;
             m.control_pending = false;
-            m.status_banner = Some(match error {
-                Some(e) => format!("Session ended, but cleanup could not be verified ({e})."),
-                None => "Session ended.".into(),
-            });
+            if let Some(e) = error {
+                m.notice = Some(format!(
+                    "Session ended, but cleanup could not be verified ({e})."
+                ));
+            }
         }
-        HelperEvent::Failed(msg) => m.status_banner = Some(msg.clone()),
+        HelperEvent::Failed(msg) => m.notice = Some(msg.clone()),
         HelperEvent::LogComplete => {}
     }
 }
@@ -1017,13 +1067,17 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
 /// Fold a bridge event into the sharer UI model.
 pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
     match e {
-        SharerEvent::CodeRejected(msg) => m.code_error = Some(msg.clone()),
+        SharerEvent::CodeRejected(msg) => {
+            m.connecting = false;
+            m.code_error = Some(msg.clone());
+        }
+        SharerEvent::Cancelled => m.connecting = false,
         SharerEvent::PeerConnected {
             session_id,
             helper_endpoint,
         } => {
             m.code_error = None;
-            m.on_peer_connected(session_id, helper_endpoint, None);
+            m.on_peer_connected(session_id, helper_endpoint);
         }
         SharerEvent::ViewGranted => {
             m.state = SessionState::Viewing;
@@ -1052,6 +1106,7 @@ pub fn apply_sharer_event(m: &mut SharerUiModel, e: &SharerEvent) {
         SharerEvent::RemoteInputReceived => {}
         SharerEvent::Chat { text, ts_ms } => m.push_untrusted_chat("Helper", text, *ts_ms),
         SharerEvent::Ended { result } => {
+            m.connecting = false;
             if m.state == (SessionState::Ended { revoked: false }) {
                 if let Err(e) = result {
                     m.failure_notice = Some(format!(
@@ -1139,7 +1194,7 @@ mod tests {
                 assert_eq!(node_id, 42);
                 started_c.store(true, std::sync::atomic::Ordering::SeqCst);
                 let (p, s) = starter_opt.take().expect("capture started once");
-                VideoCapturePipeline::start_from_pipeline(p, &s)
+                VideoCapturePipeline::start_from_pipeline(p, &s, Default::default())
             });
         let sdeps = BridgeDeps {
             portal: sharer_portal,
@@ -1151,7 +1206,15 @@ mod tests {
         };
         let sharer_task = rt.spawn(async move {
             let mut disc = DiscoveryService::new(sdeps.rendezvous.clone(), sdeps.kdf);
-            let _ = sharer_run_with_capture(sdeps, &mut disc, &mut cmd_rx, &ev_tx, capture).await;
+            let _ = sharer_run_with_capture(
+                sdeps,
+                &mut disc,
+                &mut cmd_rx,
+                &ev_tx,
+                capture,
+                Default::default(),
+            )
+            .await;
         });
 
         helper.send(HelperCommand::NewSession);

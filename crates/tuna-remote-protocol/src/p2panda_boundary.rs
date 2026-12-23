@@ -338,7 +338,7 @@ impl ConfidentialTopic {
         self.0.as_bytes()
     }
 
-    /// Network identifier isolating Tuna Remote traffic inside `p2panda-net`.
+    /// Network identifier isolating Remote traffic inside `p2panda-net`.
     pub fn network_id() -> [u8; 32] {
         let nid: NetworkId = *blake3::hash(b"tuna-remote/v1/p2panda-net").as_bytes();
         nid
