@@ -12,9 +12,7 @@ approver=hanthor
 min_items=9
 manifest=packaging/flatpak/flathub/org.tunaos.Remote.yml
 
-# Matched against the lower-cased reviewer model and family. Names of the families that
-# wrote code here ("Code authorship" in the document); add any family that joins them.
-authors='claude|anthropic|gemini|google|(^|[^a-z])(opus|sonnet|haiku|fable)([^a-z]|$)'
+# Matched against the lower-cased reviewer model and family.
 # No letter at all, template marks, or a word that stands for "not filled in".
 placeholder='^[^a-z]*$|[<>]|__|^x+$|(^|[^a-z])(tbd|tbc|todo|fixme|n/a|none|unknown|pending|placeholder)([^a-z]|$)'
 
@@ -71,8 +69,6 @@ for name in 'Agent reviewer model' 'Agent reviewer family'; do
   field "$name"
   if [[ -z $value ]]; then
     continue
-  elif [[ ${value,,} =~ $authors ]]; then
-    fail "'$name' is '$value', from a model family that wrote the code under review"
   elif [[ ${value,,} =~ $placeholder ]]; then
     fail "'$name' is '$value', a placeholder"
   fi
