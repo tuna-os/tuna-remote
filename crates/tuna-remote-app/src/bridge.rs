@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tuna_remote_daemon::audit::{AuditError, LocalAuditStore};
 use tuna_remote_daemon::discovery::{DiscoveryService, RendezvousBackend};
+use tuna_remote_daemon::pacing::FramePacer;
 use tuna_remote_daemon::portal::{PortalBackend, PortalError};
 use tuna_remote_daemon::session::{now_unix_ms, DaemonSession, SessionError};
 use tuna_remote_daemon::transport::{
@@ -763,13 +764,21 @@ where
     P: PortalBackend + 'static,
     B: RendezvousBackend + 'static,
 {
+    let pacer = Arc::<FramePacer>::default();
     #[cfg(feature = "media-gst")]
-    let capture = capture_slot::CaptureSlot::new(
-        tuna_remote_daemon::media::gst_pipeline::VideoCapturePipeline::start_pipewire,
-    );
+    let capture = {
+        let pacer = pacer.clone();
+        capture_slot::CaptureSlot::new(move |fd: &std::os::fd::OwnedFd, node_id: u32| {
+            tuna_remote_daemon::media::gst_pipeline::VideoCapturePipeline::start_pipewire(
+                fd,
+                node_id,
+                pacer.clone(),
+            )
+        })
+    };
     #[cfg(not(feature = "media-gst"))]
     let capture = capture_slot::CaptureSlot::default_slot();
-    sharer_run_with_capture(deps, disc, cmds, ev, capture).await
+    sharer_run_with_capture(deps, disc, cmds, ev, capture, pacer).await
 }
 
 async fn sharer_run_with_capture<P, B, C>(
@@ -778,6 +787,7 @@ async fn sharer_run_with_capture<P, B, C>(
     cmds: &mut UnboundedReceiver<SharerCommand>,
     ev: &UnboundedSender<SharerEvent>,
     mut capture: C,
+    pacer: Arc<FramePacer>,
 ) -> Result<bool, String>
 where
     P: PortalBackend + 'static,
@@ -815,7 +825,7 @@ where
         helper_endpoint,
     });
 
-    let mut video = chan.spawn_video_sender();
+    let mut video = chan.spawn_video_sender(pacer);
     let mut limit = PeerEventLimit::new();
     // Separate: moving the mouse is allowed to exceed the rate.
     let mut input_notices = PeerEventLimit::new();
@@ -1139,7 +1149,7 @@ mod tests {
                 assert_eq!(node_id, 42);
                 started_c.store(true, std::sync::atomic::Ordering::SeqCst);
                 let (p, s) = starter_opt.take().expect("capture started once");
-                VideoCapturePipeline::start_from_pipeline(p, &s)
+                VideoCapturePipeline::start_from_pipeline(p, &s, Default::default())
             });
         let sdeps = BridgeDeps {
             portal: sharer_portal,
@@ -1151,7 +1161,15 @@ mod tests {
         };
         let sharer_task = rt.spawn(async move {
             let mut disc = DiscoveryService::new(sdeps.rendezvous.clone(), sdeps.kdf);
-            let _ = sharer_run_with_capture(sdeps, &mut disc, &mut cmd_rx, &ev_tx, capture).await;
+            let _ = sharer_run_with_capture(
+                sdeps,
+                &mut disc,
+                &mut cmd_rx,
+                &ev_tx,
+                capture,
+                Default::default(),
+            )
+            .await;
         });
 
         helper.send(HelperCommand::NewSession);

@@ -309,12 +309,13 @@ struct FrameDecoder {
 }
 
 impl FrameDecoder {
-    fn new() -> Result<(Self, tokio::sync::mpsc::Receiver<DecodedFrame>), String> {
+    fn new() -> Result<(Self, tokio::sync::watch::Receiver<Option<DecodedFrame>>), String> {
         use gstreamer::prelude::*;
         let (pipeline, src, sink) =
             gst_pipeline::build_h264_decode_pipeline().map_err(|e| e.to_string())?;
-        // Decoded frames are large. If the UI falls behind, skip some.
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        // Decoded frames are large, so only the newest is kept. If the UI falls behind it
+        // skips older ones: the newest may be the last for as long as the screen stands still.
+        let (tx, rx) = tokio::sync::watch::channel(None);
         sink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
@@ -339,14 +340,12 @@ impl FrameDecoder {
                     if map.len() < w * h * 4 {
                         return Err(gstreamer::FlowError::Error);
                     }
-                    if let Ok(slot) = tx.try_reserve() {
-                        slot.send(DecodedFrame {
-                            width: w as u32,
-                            height: h as u32,
-                            stride: w * 4,
-                            rgba: map.as_slice().to_vec(),
-                        });
-                    }
+                    tx.send_replace(Some(DecodedFrame {
+                        width: w as u32,
+                        height: h as u32,
+                        stride: w * 4,
+                        rgba: map.as_slice().to_vec(),
+                    }));
                     Ok(gstreamer::FlowSuccess::Ok)
                 })
                 .build(),
@@ -826,8 +825,10 @@ fn wire_bridges<P, B>(
                                     *decoder.borrow_mut() = Some(d);
                                     let viewer = w.helper_viewer.clone();
                                     gtk4::glib::spawn_future_local(async move {
-                                        while let Some(f) = frames.recv().await {
-                                            paint_frame(&viewer, &f);
+                                        while frames.changed().await.is_ok() {
+                                            if let Some(f) = &*frames.borrow_and_update() {
+                                                paint_frame(&viewer, f);
+                                            }
                                         }
                                     });
                                 }
