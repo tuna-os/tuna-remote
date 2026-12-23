@@ -1,0 +1,87 @@
+name: flatpak-lab
+
+# A session between two installed Flatpaks on two headless GNOME desktops. It takes long, so
+# it runs only when the code it exercises changes, and weekly because GNOME, Flathub and the
+# relays change too.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/flatpak-lab.yml
+      - scripts/flatpak-lab.sh
+      - scripts/gnome-lab.sh
+      - scripts/gnome-lab/**
+      - packaging/flatpak/org.tunaos.Remote.yml
+      - crates/tuna-remote-app/src/**
+      - crates/tuna-remote-daemon/src/eis_input.rs
+      - crates/tuna-remote-daemon/src/media.rs
+      - crates/tuna-remote-daemon/src/portal.rs
+      - crates/tuna-remote-daemon/src/session.rs
+  schedule:
+    - cron: "47 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The same as the job `flatpak` in ci.yml, whose build cache it shares.
+  bundle:
+    name: bundle for the lab
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+      - name: Move preinstalled Flatpak installations into writable layer
+        working-directory: /
+        run: |
+          for dir in $(flatpak --installations) "$HOME/.local/share/flatpak"; do
+            [ -d "$dir" ] || continue
+            cp -a "$dir" "$dir.upper"
+            rm -rf "$dir"
+            mv "$dir.upper" "$dir"
+          done
+      - name: Ensure rust-stable SDK extension is installed
+        run: |
+          flatpak install --system -y --noninteractive flathub org.freedesktop.Sdk.Extension.rust-stable//25.08 || true
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6
+        with:
+          manifest-path: packaging/flatpak/org.tunaos.Remote.yml
+          bundle: TunaOS-Remote-Linux-x86_64.flatpak
+          arch: x86_64
+          cache-key: tuna-remote-flatpak-x86_64-${{ hashFiles('Cargo.lock') }}
+          upload-artifact: false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak-lab-bundle
+          path: TunaOS-Remote-Linux-x86_64.flatpak
+          if-no-files-found: error
+
+  flatpak-lab:
+    name: two Flatpaks, headless GNOME
+    needs: bundle
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/download-artifact@v8
+        with:
+          name: flatpak-lab-bundle
+      - name: Test the checks of the lab
+        run: python3 scripts/gnome-lab/test_flatpak_lab.py
+      # Ubuntu lets only programs with an AppArmor profile make user namespaces. The Flatpak
+      # sandbox inside the containers is made of them. This setting is about the runner.
+      - name: Allow sandboxes inside containers
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: scripts/flatpak-lab.sh TunaOS-Remote-Linux-x86_64.flatpak
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: flatpak-lab-logs
+          path: target/flatpak-lab
+          if-no-files-found: warn

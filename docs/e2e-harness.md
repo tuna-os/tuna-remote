@@ -20,7 +20,7 @@ actually covered today):
    - *Cons:* Uses a mock portal rather than a live Wayland compositor; live portal dialogs are verified manually using [manual-attended-flow.md](manual-attended-flow.md).
 3. **Sandboxed Flatpak lane.**
    - *What CI runs today:* the `flatpak (x86_64)` job builds `org.tunaos.Remote` with `flatpak-builder` and uploads the bundle. The `verify & capture screenshots/video` job installs that bundle and runs a **single instance** UI smoke walkthrough (`--smoke-dir`) under Xvfb with an ffmpeg screen recording. It does not pair two instances, run a portal, or use a relay.
-   - *Target lane (does not exist yet):* two sandboxed instances under a headless compositor (`weston --backend=headless` / `gnome-shell --headless`) with `xdg-desktop-portal` and a local `iroh-relay`, driven through a scripted consent dialog. See "Known blocker and alternative lane".
+   - *Two sandboxed instances:* the workflow `flatpak-lab` installs the bundle on two headless GNOME desktops and runs sessions between them. See "Two-Flatpak lane".
 
 ## Headless GNOME lane
 
@@ -43,9 +43,62 @@ same portal, input, capture and session code as the app.
 After each session the shell must stop showing its sharing indicator. The
 workflow `gnome-lab` runs this on pull requests that touch the desktop code, and weekly.
 
-It does **not** cover the GTK app and its dialogs, the Flatpak sandbox, a
-helper on another computer, hardware video encoders, a locked screen, or other
+It does **not** cover the GTK app and its dialogs or the Flatpak sandbox (the
+next lane does), a helper on another computer, hardware video encoders, a locked screen, or other
 GNOME versions. For those, use [manual-attended-flow.md](manual-attended-flow.md).
+
+## Two-Flatpak lane
+
+`scripts/flatpak-lab.sh <bundle.flatpak>` starts two containers on one podman
+network, a helper and a sharer. Each has its own systemd, session bus, PipeWire
+and headless GNOME Shell, and installs the bundle with its GNOME 51 runtime
+from Flathub. A third container runs `tuna-remote-bootstrap`. Both apps run as
+`flatpak run … org.tunaos.Remote --live`.
+
+The app has no test hook for this. The driver, `scripts/gnome-lab/flatpak_lab.py`,
+finds buttons and texts through the accessibility bus, as a screen reader
+does. It uses a virtual pointer and keyboard in the helper's viewer and in the
+real portal dialog.
+
+| Scenario | What must happen |
+|---|---|
+| Sandbox | The installed permissions are exactly the `finish-args` of the manifest. The sandbox has the video elements that the app needs |
+| Full session | The code pairs the two apps. After both consents the helper's viewer shows the four colours of a window on the shared screen, each in its place. A click and a key before control do not arrive. After **Allow Control** they arrive once, in the right place. **End & Revoke Session** ends the sharing indicator and the helper's session |
+| Portal dialog cancelled | Nothing is shared, and the helper reads that sharing was declined |
+| Sharer killed during control (`flatpak kill`) | The sharing indicator goes away, and the helper loses the session |
+
+The workflow `flatpak-lab` runs this on pull requests that touch the app, the
+desktop code, the manifest or the lab, and weekly. Logs and screenshots are in
+its artifact `flatpak-lab-logs`.
+
+**Video in the sandbox:** without a GPU, the app encodes with `x264enc` and
+decodes with `avdec_h264`. The GNOME 51 runtime itself has neither, and no
+other H.264 software codec. Both come from its extension
+`org.freedesktop.Platform.codecs-extra`, which Flatpak installs with the
+runtime unless the user prevents it. Without the extension and without a GPU,
+there is no video.
+
+**Known problem, a still screen:** GNOME sends a new frame only when something
+on the screen changes. The first and only frame of a motionless screen can get
+lost while `pipewiresrc` starts the stream, mostly on a busy computer. The
+helper then sees an empty viewer until something moves, for example the
+sharer's pointer. When the driver meets this, it prints a `NOTE` and moves that
+pointer; the scenario still fails if no picture follows.
+
+**Pairing uses public servers:** the sharer finds the helper's address through
+iroh's public address lookup, where it appears some seconds after the code. The
+app keeps looking for up to 20 seconds. The driver enters the code up to three
+times and prints why an attempt failed.
+
+It does **not** cover:
+
+- physical desktops, or a person using the app
+- two computers, or two separate home networks (both containers are on one machine)
+- forced use of a relay: the containers can reach each other directly
+- hardware video encoders and decoders
+- a real lock screen
+- VM timing
+- GNOME versions other than the one in the lab image
 
 ## Per-step assertions
 
@@ -59,7 +112,8 @@ GNOME versions. For those, use [manual-attended-flow.md](manual-attended-flow.md
 
 The headless suite exercises the assertions above with `MockPortalBackend`.
 The headless GNOME lane exercises consent, frames, input and revocation
-against a live portal.
+against a live portal, and the two-Flatpak lane does so between two installed
+apps.
 
 ## Relay choice
 
@@ -75,23 +129,20 @@ asserts `relay_used == false`. Peers connect directly over local QUIC.
 | Criterion | Status | Covered by |
 |---|---|---|
 | Harness design written down, with alternatives | Covered | This document |
-| Full two-guest session with per-step assertions (frames, input) | Partially covered | `full_attended_two_daemon_session_with_three_point_consent_and_revoke` (`cargo test --workspace`, job `fmt, clippy & test`). Two daemons in one process; portal consent, frames and input come from `MockPortalBackend`. The headless GNOME lane covers those three against a live portal, but with one side only. |
+| Full two-guest session with per-step assertions (frames, input) | Partially covered | `full_attended_two_daemon_session_with_three_point_consent_and_revoke` (`cargo test --workspace`, job `fmt, clippy & test`). Two daemons in one process; portal consent, frames and input come from `MockPortalBackend`. The headless GNOME lane covers those three against a live portal with one side only; the two-Flatpak lane covers them with both. |
 | Failure cases (denied consent, locked screen, failed revoke) | Partially covered | `portal_denied_fails_loudly_and_never_opens_session`, `locked_screen_fails_loudly_and_never_opens_session`, `fault_injected_portal_failure_during_revoke_drops_connection_keys_and_fails_loudly` (mock portal). `a_locked_screen_is_reported_without_showing_the_dialog` and `locking_the_screen_while_the_dialog_is_open_stops_the_wait` run the real portal backend against a simulated desktop. A real GNOME lock screen is not covered. |
 | Kill daemon mid-revoke, nothing survives | Covered for the portal | `drop_mid_revoke_leaves_no_active_portal_or_control` aborts the revoke task inside the test process and checks the mock portal and QUIC channel are closed. The headless GNOME lane kills a separate process in the middle of a revoke and checks that the desktop ends the session. |
 | Harness runs in CI | Covered (headless suite only) | Job `fmt, clippy & test` in `.github/workflows/ci.yml` |
-| Flatpak build, plus portal-mediated session between two sandboxed instances | Partially covered | Build and install: jobs `flatpak (x86_64)` and `verify & capture screenshots/video`, which run a single-instance Xvfb UI smoke test. The two-instance portal session is not covered. |
+| Flatpak build, plus portal-mediated session between two sandboxed instances | Covered (headless, one machine) | Build and install: jobs `flatpak (x86_64)` and `verify & capture screenshots/video`, which run a single-instance Xvfb UI smoke test. Session between two sandboxed instances: workflow `flatpak-lab`. |
 | Empirical nested-VM feasibility and timing | Not covered | Tracked in #22 |
 
-## Known blocker and alternative lane
+## What is still missing
 
-The headless GNOME lane shows that a scripted consent dialog works without a
-VM. What is still missing is a live portal session between two sandboxed
-Flatpak instances.
+A live portal session between two sandboxed instances was the known blocker
+here. The two-Flatpak lane now runs one without a VM.
 
-Alternative lane: a scheduled or manual VM lane on the cluster (KubeVirt or
-corral, following `tuna-desktop`'s VM proof lanes) running two sandboxed
-Flatpak instances against a local `iroh-relay`. Until it exists, the manual
-check is [manual-attended-flow.md](manual-attended-flow.md).
-
-The live two-Flatpak portal session and the empirical VM timing are tracked
-in issue #22.
+Still open in issue #22: a person running
+[manual-attended-flow.md](manual-attended-flow.md) on two real desktops, and
+the empirical VM timing. A VM lane on the cluster (KubeVirt or corral,
+following `tuna-desktop`'s VM proof lanes) would add a real login session and
+lock screen.

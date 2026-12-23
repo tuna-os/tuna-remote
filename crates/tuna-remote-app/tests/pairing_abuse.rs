@@ -12,7 +12,9 @@ use tuna_remote_daemon::audit::LocalAuditStore;
 use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
 use tuna_remote_daemon::portal::MockPortalBackend;
 use tuna_remote_daemon::session::now_unix_ms;
-use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
+use tuna_remote_daemon::transport::{
+    endpoint_addr_from_bytes, AuthenticatedChannel, RelayPolicy, SessionEndpoint,
+};
 use tuna_remote_protocol::{encode_session_id, Argon2Params, InvitationPayload, PairingCode};
 
 async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
@@ -180,4 +182,28 @@ async fn the_sharer_does_not_use_a_code_twice_even_if_the_helper_leaves_it_publi
     while !matches!(next(&mut sev).await, SharerEvent::Ended { .. }) {}
     sharer.send(SharerCommand::Connect(CODE.into()));
     assert!(matches!(next(&mut sev).await, SharerEvent::CodeRejected(_)));
+}
+
+/// The helper's address becomes public only after its code, so the first look may miss it.
+#[tokio::test]
+async fn the_sharer_waits_for_the_address_of_the_helper() {
+    let rv = Arc::new(InMemoryRendezvous::new());
+    let (published, seen) = (AddrHint::default(), AddrHint::default());
+    let rt = tokio::runtime::Handle::current();
+    let (helper, mut hev) = HelperBridge::spawn(&rt, deps(&rv, &published));
+    let (sharer, mut sev) = SharerBridge::spawn(&rt, deps(&rv, &seen));
+    let code = issue_code(&helper, &mut hev).await;
+
+    // Known by its id only: a connection attempt fails without an address.
+    let addr = published.lock().unwrap().clone().unwrap();
+    *seen.lock().unwrap() = Some(endpoint_addr_from_bytes(*addr.id.as_bytes()).unwrap());
+    sharer.send(SharerCommand::Connect(code.formatted()));
+    let early = tokio::time::timeout(Duration::from_secs(8), sev.recv()).await;
+    assert!(early.is_err(), "gave up early: {early:?}");
+
+    *seen.lock().unwrap() = Some(addr);
+    assert!(matches!(
+        next(&mut sev).await,
+        SharerEvent::PeerConnected { .. }
+    ));
 }

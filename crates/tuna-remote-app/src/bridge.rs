@@ -29,7 +29,11 @@ use tuna_remote_protocol::{
 use crate::controller::{HelperUiModel, SharerUiModel};
 use tuna_remote_daemon::media::validate_untrusted_video_packet;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for the sharer to find the helper's address, connect and check the proof. The
+/// address becomes public some seconds after the code, once the helper has a relay.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Pause before looking for the address again.
+const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Direct address of the helper endpoint, shared in-process when relays and
 /// address discovery are unavailable (tests, local harness, smoke mode).
@@ -713,23 +717,35 @@ where
     )
     .map_err(err)?;
     let own_id = sess.log_builder.author_public_bytes();
-    let hinted = deps
-        .addr_hint
-        .as_ref()
-        .and_then(|h| h.lock().expect("addr hint poisoned").clone());
-    let helper_addr = match hinted {
-        Some(a) => a,
-        None => endpoint_addr_from_bytes(invitation.helper_endpoint).map_err(err)?,
+    let connect = async {
+        loop {
+            let hinted = deps
+                .addr_hint
+                .as_ref()
+                .and_then(|h| h.lock().expect("addr hint poisoned").clone());
+            let helper_addr = match hinted {
+                Some(a) => a,
+                None => endpoint_addr_from_bytes(invitation.helper_endpoint)?,
+            };
+            let connected = ep
+                .connect_and_authenticate(
+                    helper_addr,
+                    &sess.session_id,
+                    sess.session_key(),
+                    own_id,
+                    sess.chat_cipher.own_public_bytes(),
+                    invitation.helper_endpoint,
+                )
+                .await;
+            match connected {
+                // Nobody was reached, so no proof was sent. The address may not be public yet.
+                Err(TransportError::Connect(e)) => tracing::info!("no connection yet: {e}"),
+                other => break other,
+            }
+            tokio::time::sleep(CONNECT_RETRY_INTERVAL).await;
+        }
     };
-    let connect = ep.connect_and_authenticate(
-        helper_addr,
-        &sess.session_id,
-        sess.session_key(),
-        own_id,
-        sess.chat_cipher.own_public_bytes(),
-        invitation.helper_endpoint,
-    );
-    let (chan, proof, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
+    let (chan, proof, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| USER_FACING_CODE_ERROR.to_owned())?
         .map_err(err)?;
@@ -1005,7 +1021,9 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
             m.status_banner = Some("Connected — view-only.".into());
         }
         HelperEvent::ViewDenied => {
-            m.status_banner = Some("The person declined screen sharing.".into());
+            let reason = "The person declined screen sharing.";
+            m.end_reason = Some(reason.into());
+            m.status_banner = Some(reason.into());
         }
         // Frames go straight to the viewer; they do not change the model.
         HelperEvent::Video(_) => {}
@@ -1014,12 +1032,17 @@ pub fn apply_helper_event(m: &mut HelperUiModel, e: &HelperEvent) {
         HelperEvent::Ended { revoked, error } => {
             m.state = SessionState::Ended { revoked: *revoked };
             m.control_pending = false;
-            m.status_banner = Some(match error {
-                Some(e) => format!("Session ended, but cleanup could not be verified ({e})."),
-                None => "Session ended.".into(),
+            let reason = m.end_reason.take();
+            m.status_banner = Some(match (error, reason) {
+                (Some(e), _) => format!("Session ended, but cleanup could not be verified ({e})."),
+                (None, Some(reason)) => reason,
+                (None, None) => "Session ended.".into(),
             });
         }
-        HelperEvent::Failed(msg) => m.status_banner = Some(msg.clone()),
+        HelperEvent::Failed(msg) => {
+            m.end_reason = Some(msg.clone());
+            m.status_banner = Some(msg.clone());
+        }
         HelperEvent::LogComplete => {}
     }
 }

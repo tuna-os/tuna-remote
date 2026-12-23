@@ -15,7 +15,9 @@ use tuna_remote_daemon::audit::LocalAuditStore;
 use tuna_remote_daemon::discovery::InMemoryRendezvous;
 use tuna_remote_daemon::portal::MockPortalBackend;
 use tuna_remote_daemon::transport::RelayPolicy;
-use tuna_remote_protocol::{Argon2Params, SessionEventType, SessionState, USER_FACING_CODE_ERROR};
+use tuna_remote_protocol::{
+    Argon2Params, PairingCode, SessionEventType, SessionState, USER_FACING_CODE_ERROR,
+};
 
 async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
     tokio::time::timeout(Duration::from_secs(15), rx.recv())
@@ -474,4 +476,53 @@ async fn stopping_from_the_desktop_revokes_and_tells_both_sides() {
         .unwrap()
         .iter()
         .any(|e| e.event_type == SessionEventType::SessionRevoked));
+}
+
+/// `Ended` follows the reason at once, so it must not replace it on the screen.
+#[test]
+fn the_helper_still_sees_why_a_session_ended() {
+    let ended = |error: Option<&str>| HelperEvent::Ended {
+        revoked: false,
+        error: error.map(Into::into),
+    };
+    let banner_after = |m: &mut HelperUiModel, events: &[HelperEvent]| {
+        for e in events {
+            apply_helper_event(m, e);
+        }
+        m.status_banner.clone().unwrap()
+    };
+
+    let mut m = HelperUiModel::default();
+    let text = banner_after(&mut m, &[HelperEvent::ViewDenied, ended(None)]);
+    assert!(text.contains("declined screen sharing"), "{text}");
+
+    // The next session starts without the old reason.
+    let code = PairingCode::generate();
+    let issued = HelperEvent::CodeIssued {
+        session_id: "s".into(),
+        code,
+    };
+    assert_eq!(
+        banner_after(&mut m, &[issued, ended(None)]),
+        "Session ended."
+    );
+
+    let lost = HelperEvent::Failed("Connection lost: timed out".into());
+    let text = banner_after(&mut HelperUiModel::default(), &[lost, ended(None)]);
+    assert!(text.contains("Connection lost"), "{text}");
+
+    // A failed cleanup matters more than the reason.
+    let mut m = HelperUiModel::default();
+    let text = banner_after(&mut m, &[HelperEvent::ViewDenied, ended(Some("x"))]);
+    assert!(text.contains("could not be verified"), "{text}");
+}
+
+/// The page shows the failure first, so an old one would hide everything that follows.
+#[test]
+fn a_new_attempt_to_connect_forgets_the_last_failure() {
+    let mut m = SharerUiModel::default();
+    apply_sharer_event(&mut m, &SharerEvent::Failed("connection failed".into()));
+    assert!(m.failure_notice.is_some());
+    assert!(m.validate_code_input("7K3Q-9F2M").is_some());
+    assert_eq!(m.failure_notice, None);
 }
