@@ -19,9 +19,12 @@ pub const VIEW_CONSENT_TITLE: &str = "Share Your Screen?";
 pub const VIEW_CONSENT_BODY: &str = "Check that the session ID is the one your helper sees. They can only watch and chat; using your mouse and keyboard needs a second approval.\n\nThe system then asks what to share. Turn on “Allow Remote Interaction” there if you may want to give control later.";
 
 pub const CONTROL_CONSENT_TITLE: &str = "Allow Control?";
-pub const CONTROL_CONSENT_BODY: &str = "Your helper asks to use your mouse and keyboard. They will be able to click and type on your desktop. You can stop them at any time with End Session.";
+pub const CONTROL_CONSENT_BODY: &str = "Your helper asks to use your mouse and keyboard. They will be able to click and type on your desktop. You can take control back at any time with Stop Control, or stop everything with End Session.";
 
 pub const MAX_CHAT_HISTORY: usize = 200;
+
+/// Lines that one message may start. Further line breaks become spaces.
+pub const MAX_CHAT_LINES: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiChatMessage {
@@ -32,11 +35,21 @@ pub struct UiChatMessage {
 
 /// Sanitize and bound untrusted peer chat text before rendering in GTK/Pango (`#7`, `#8`).
 ///
-/// Enforces `MAX_CHAT_TEXT_BYTES` and strips ASCII control characters other than newline/tab
+/// Enforces `MAX_CHAT_TEXT_BYTES` and `MAX_CHAT_LINES`, and strips ASCII control characters other than newline/tab
 /// so peer data cannot inject control sequences or cause unbounded allocations.
 pub fn sanitize_untrusted_chat(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_CHAT_TEXT_BYTES));
+    let mut lines = 1;
     for ch in raw.chars() {
+        // Pango also breaks lines at the Unicode line and paragraph separators.
+        let ch = match ch {
+            '\n' | '\u{2028}' | '\u{2029}' if lines < MAX_CHAT_LINES => {
+                lines += 1;
+                '\n'
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        };
         if out.len() + ch.len_utf8() > MAX_CHAT_TEXT_BYTES {
             break;
         }
@@ -572,6 +585,16 @@ mod tests {
         assert!(!msg.text.contains('\x07'));
         assert!(!msg.text.contains('\x1b'));
         assert!(msg.text.len() <= MAX_CHAT_TEXT_BYTES);
+    }
+
+    #[test]
+    fn a_chat_message_has_a_limited_number_of_lines() {
+        for line_break in ["\n", "\u{2028}", "\u{2029}", "\r\n"] {
+            let text = sanitize_untrusted_chat(&(line_break.repeat(1_000) + "end"));
+            assert_eq!(text.lines().count(), MAX_CHAT_LINES, "{line_break:?}");
+            assert!(text.ends_with("end") && !text.contains(['\u{2028}', '\u{2029}']));
+        }
+        assert_eq!(sanitize_untrusted_chat("one\ntwo"), "one\ntwo");
     }
 
     #[test]

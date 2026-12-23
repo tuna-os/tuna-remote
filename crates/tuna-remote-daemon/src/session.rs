@@ -248,7 +248,19 @@ impl<P: PortalBackend> DaemonSession<P> {
         &mut self,
         window_identifier: Option<&str>,
     ) -> Result<PortalGrant, SessionError> {
-        match self.portal.open_view_session(window_identifier).await {
+        let answer = self.portal.open_view_session(window_identifier).await;
+        let grant = self.complete_view_consent(answer)?;
+        self.notify_view_active().await;
+        Ok(grant)
+    }
+
+    /// The second half of [`Self::grant_view_consent`], for a caller that waits for the
+    /// portal dialog itself so that it can react to other things meanwhile.
+    pub fn complete_view_consent(
+        &mut self,
+        answer: Result<PortalGrant, PortalError>,
+    ) -> Result<PortalGrant, SessionError> {
+        match answer {
             Ok(grant) => {
                 self.state_machine.grant_view()?;
                 let ev = self
@@ -276,13 +288,6 @@ impl<P: PortalBackend> DaemonSession<P> {
                 self.audit_store.append_event(&media_ev)?;
 
                 self.portal_grant = Some(grant.clone());
-                self.portal
-                    .notify(
-                        &self.session_id,
-                        "Screen sharing active",
-                        "Helper can see your screen (view-only). Click End Session anytime to stop.",
-                    )
-                    .await;
                 Ok(grant)
             }
             Err(err) => {
@@ -301,6 +306,17 @@ impl<P: PortalBackend> DaemonSession<P> {
                 Err(SessionError::Portal(err))
             }
         }
+    }
+
+    /// Tell the user on the desktop that the screen is shared now.
+    pub async fn notify_view_active(&self) {
+        self.portal
+            .notify(
+                &self.session_id,
+                "Screen sharing active",
+                "Helper can see your screen (view-only). Click End Session anytime to stop.",
+            )
+            .await;
     }
 
     /// Sharer declines view consent in the app: logs `consent.view.denied`. The caller then ends the session.

@@ -7,9 +7,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tuna_remote_app::bridge::{AddrHint, BridgeDeps, SharerBridge, SharerCommand, SharerEvent};
 use tuna_remote_daemon::audit::LocalAuditStore;
 use tuna_remote_daemon::discovery::{DiscoveryService, InMemoryRendezvous};
-use tuna_remote_daemon::portal::MockPortalBackend;
+use tuna_remote_daemon::portal::{MockPortalBackend, PortalBackend};
 use tuna_remote_daemon::session::now_unix_ms;
 use tuna_remote_daemon::transport::{AuthenticatedChannel, RelayPolicy, SessionEndpoint};
+use tuna_remote_protocol::p2panda_boundary::ChatGroupCipher;
 use tuna_remote_protocol::{
     encode_session_id, Argon2Params, InvitationPayload, PairingCode, SessionIdentityKey,
 };
@@ -26,19 +27,35 @@ pub async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
 }
 
 #[allow(dead_code)] // Not every test file uses every field.
-pub struct TestSession {
+pub struct TestSession<P = MockPortalBackend> {
     pub sharer: SharerBridge,
     pub events: UnboundedReceiver<SharerEvent>,
-    pub portal: MockPortalBackend,
+    pub portal: P,
     pub store: Arc<LocalAuditStore>,
     pub session_id: String,
     pub helper: SessionEndpoint,
     pub helper_chan: AuthenticatedChannel,
+    pub helper_chat: ChatGroupCipher,
 }
 
 /// A sharer that is viewing, connected to a helper that completed the handshake and then
 /// does nothing: it never reads a message or a video stream.
+#[allow(dead_code)]
 pub async fn viewing_with_test_helper() -> TestSession {
+    let mut t = connected_with_test_helper(MockPortalBackend::new()).await;
+    t.sharer.send(SharerCommand::AllowView);
+    assert!(matches!(
+        next(&mut t.events).await,
+        SharerEvent::ViewGranted
+    ));
+    t
+}
+
+/// The same before the user has answered anything.
+pub async fn connected_with_test_helper<P>(portal: P) -> TestSession<P>
+where
+    P: PortalBackend + Clone + 'static,
+{
     let identity = SessionIdentityKey::from_bytes(HELPER_KEY).public_bytes();
     let rv = Arc::new(InMemoryRendezvous::new());
     let helper = SessionEndpoint::bind(RelayPolicy::Disabled).await.unwrap();
@@ -58,7 +75,6 @@ pub async fn viewing_with_test_helper() -> TestSession {
         .await
         .unwrap();
 
-    let portal = MockPortalBackend::new();
     let store = Arc::new(LocalAuditStore::open_in_memory().unwrap());
     let (sharer, mut events) = SharerBridge::spawn(
         &tokio::runtime::Handle::current(),
@@ -72,19 +88,19 @@ pub async fn viewing_with_test_helper() -> TestSession {
         },
     );
     sharer.send(SharerCommand::Connect(code.formatted()));
-    let x25519 = tuna_remote_protocol::p2panda_boundary::ChatGroupCipher::generate()
-        .unwrap()
-        .own_public_bytes();
-    let (helper_chan, _, _) = helper
+    let mut helper_chat = ChatGroupCipher::generate().unwrap();
+    let x25519 = helper_chat.own_public_bytes();
+    let (helper_chan, proof, _) = helper
         .accept_and_authenticate(&session_id, &KEY, identity, x25519, Duration::from_secs(10))
         .await
+        .unwrap();
+    helper_chat
+        .set_peer_public_bytes(proof.sender_x25519)
         .unwrap();
     assert!(matches!(
         next(&mut events).await,
         SharerEvent::PeerConnected { .. }
     ));
-    sharer.send(SharerCommand::AllowView);
-    assert!(matches!(next(&mut events).await, SharerEvent::ViewGranted));
     TestSession {
         sharer,
         events,
@@ -93,5 +109,6 @@ pub async fn viewing_with_test_helper() -> TestSession {
         session_id,
         helper,
         helper_chan,
+        helper_chat,
     }
 }

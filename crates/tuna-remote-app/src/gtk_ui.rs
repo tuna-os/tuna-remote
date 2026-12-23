@@ -64,16 +64,23 @@ pub fn run_gtk_app(rt: tokio::runtime::Handle, smoke_dir: Option<PathBuf>, live:
 
     let smoke_cell = Rc::new(RefCell::new(smoke_dir));
     app.connect_activate(move |app| {
-        // Launching it again, or a click on a notification, shows the window that is there.
-        if let Some(window) = app.active_window() {
-            window.present();
-            return;
-        }
-        let smoke = smoke_cell.borrow_mut().take();
-        build_main_window(app, rt.clone(), smoke, live);
+        activate(app, &rt, smoke_cell.borrow_mut().take(), live);
     });
 
     i32::from(app.run_with_args::<&str>(&[]))
+}
+
+fn activate(
+    app: &adw::Application,
+    rt: &tokio::runtime::Handle,
+    smoke_dir: Option<PathBuf>,
+    live: bool,
+) {
+    // Launching it again, or a click on a notification, shows the window that is there.
+    match app.windows().first() {
+        Some(window) => window.present(),
+        None => build_main_window(app, rt.clone(), smoke_dir, live),
+    }
 }
 
 /// Shortcuts of the app, with their names in the shortcuts dialog.
@@ -148,7 +155,25 @@ fn build_main_window(
 ) {
     let helper_model = Rc::new(RefCell::new(HelperUiModel::default()));
     let sharer_model = Rc::new(RefCell::new(SharerUiModel::default()));
+    let widgets = build_widgets(app, &rt, !live && smoke_dir.is_none());
+    widgets.helper.render(&helper_model.borrow());
+    widgets.sharer.render(&sharer_model.borrow());
 
+    if let Some(out_dir) = smoke_dir {
+        gtk4::glib::idle_add_local_once(move || {
+            run_smoke_walkthrough(&rt, &widgets, &helper_model, &sharer_model, &out_dir);
+        });
+    } else {
+        wire_live_session(&rt, &widgets, &helper_model, &sharer_model, live);
+    }
+}
+
+/// Build and show the window. Nothing in it does anything yet.
+fn build_widgets(
+    app: &adw::Application,
+    rt: &tokio::runtime::Handle,
+    demo: bool,
+) -> Rc<AppWidgets> {
     let sharer = SharerPages::new();
     let helper = HelperPages::new();
     let history = HistoryPage::new();
@@ -198,7 +223,7 @@ fn build_main_window(
     let toolbar = adw::ToolbarView::builder().content(&stack).build();
     toolbar.add_top_bar(&header);
     toolbar.add_bottom_bar(&switcher_bar);
-    if !live && smoke_dir.is_none() {
+    if demo {
         toolbar.add_top_bar(
             &adw::Banner::builder()
                 .title("Demo: this window cannot reach another computer")
@@ -245,11 +270,11 @@ fn build_main_window(
             button.set_tooltip_text(Some(tooltip));
         }
     });
-    add_actions(app, &window, &rt);
+    add_actions(app, &window, rt);
     set_shortcuts_enabled(app, &menu, true);
     window.present();
 
-    let widgets = Rc::new(AppWidgets {
+    Rc::new(AppWidgets {
         app: app.clone(),
         window,
         menu,
@@ -260,17 +285,7 @@ fn build_main_window(
         history,
         question: RefCell::new(None),
         closing: Cell::new(false),
-    });
-    widgets.helper.render(&helper_model.borrow());
-    widgets.sharer.render(&sharer_model.borrow());
-
-    if let Some(out_dir) = smoke_dir {
-        gtk4::glib::idle_add_local_once(move || {
-            run_smoke_walkthrough(&rt, &widgets, &helper_model, &sharer_model, &out_dir);
-        });
-    } else {
-        wire_live_session(&rt, &widgets, &helper_model, &sharer_model, live);
-    }
+    })
 }
 
 fn add_actions(
@@ -396,19 +411,30 @@ fn show_privacy(window: &adw::ApplicationWindow) {
         .present(Some(window));
 }
 
+/// The other person decides when a question appears, which can be under a click that was
+/// meant for something else. So approving takes a moment to become possible.
+const ALLOW_DELAY: Duration = Duration::from_secs(1);
+
+/// `responses` must contain "deny" and "allow".
 fn consent_dialog(
     title: &str,
     body: &str,
-    deny: &str,
-    allow: &str,
-    on_response: impl Fn(bool) + 'static,
+    responses: &[(&str, &str)],
+    on_response: impl Fn(&str) + 'static,
 ) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(Some(title), Some(body));
-    dialog.add_responses(&[("deny", deny), ("allow", allow)]);
+    dialog.add_responses(responses);
     dialog.set_response_appearance("allow", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("deny"));
     dialog.set_close_response("deny");
-    dialog.connect_response(None, move |_, id| on_response(id == "allow"));
+    dialog.connect_response(None, move |_, id| on_response(id));
+    dialog.set_response_enabled("allow", false);
+    let weak = dialog.downgrade();
+    gtk4::glib::timeout_add_local_once(ALLOW_DELAY, move || {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.set_response_enabled("allow", true);
+        }
+    });
     dialog
 }
 
@@ -419,9 +445,8 @@ fn view_question(
     let dialog = consent_dialog(
         VIEW_CONSENT_TITLE,
         VIEW_CONSENT_BODY,
-        "_Decline",
-        "_Share Screen",
-        answer,
+        &[("deny", "_Decline"), ("allow", "_Share Screen")],
+        move |id| answer(id == "allow"),
     );
     if let Some(identity) = identity {
         let rows = IdentityRows::new();
@@ -431,14 +456,26 @@ fn view_question(
     dialog
 }
 
-fn control_question(answer: impl Fn(bool) + 'static) -> adw::AlertDialog {
-    consent_dialog(
+/// The question covers the window, so it offers to end the session too.
+fn control_question(answer: impl Fn(SharerCommand) + 'static) -> adw::AlertDialog {
+    let dialog = consent_dialog(
         CONTROL_CONSENT_TITLE,
         CONTROL_CONSENT_BODY,
-        "_Keep View Only",
-        "_Allow Control",
-        answer,
-    )
+        &[
+            ("end", "_End Session"),
+            ("deny", "_Keep View Only"),
+            ("allow", "_Allow Control"),
+        ],
+        move |id| {
+            answer(match id {
+                "allow" => SharerCommand::GrantControl,
+                "end" => SharerCommand::Revoke,
+                _ => SharerCommand::DenyControl,
+            });
+        },
+    );
+    dialog.set_response_appearance("end", adw::ResponseAppearance::Destructive);
+    dialog
 }
 
 /// Feeds untrusted H.264 access units (already bounds-checked by the bridge) into a
@@ -899,6 +936,10 @@ fn wire_bridges<P, B>(
             }
         });
     }
+    w.sharer.stop_control.connect_activated({
+        let sharer = sharer.clone();
+        move |_| sharer.send(SharerCommand::StopControl)
+    });
     w.sharer.banner.connect_button_clicked({
         let (sm, w) = (sharer_model.clone(), w.clone());
         move |_| {
@@ -979,6 +1020,7 @@ fn wire_bridges<P, B>(
                         viewer.grab_focus();
                     }
                     HelperEvent::ControlResponse(false) => w.toast("Control Declined"),
+                    HelperEvent::ControlStopped => w.toast("Control Stopped"),
                     HelperEvent::Chat { .. } if !w.helper.split.shows_sidebar() => {
                         w.helper.split.set_show_sidebar(true);
                     }
@@ -1026,13 +1068,7 @@ fn wire_bridges<P, B>(
                     }
                     SharerEvent::ControlRequested => {
                         let sharer = sharer.clone();
-                        w.ask(control_question(move |ok| {
-                            sharer.send(if ok {
-                                SharerCommand::GrantControl
-                            } else {
-                                SharerCommand::DenyControl
-                            });
-                        }));
+                        w.ask(control_question(move |answer| sharer.send(answer)));
                         w.notify(
                             "Allow Control?",
                             "Your helper asks to use your mouse and keyboard.",
@@ -1079,19 +1115,23 @@ fn wire_close(
     helper: &Rc<HelperBridge>,
     sharer: &Rc<SharerBridge>,
 ) {
-    w.window.connect_close_request({
+    let running = {
         let (hm, sm) = (helper_model.clone(), sharer_model.clone());
-        let (helper, sharer) = (helper.clone(), sharer.clone());
-        let w = w.clone();
-        move |window| {
-            let running = matches!(
+        move || {
+            matches!(
                 hm.borrow().page(),
                 HelperPage::Connected | HelperPage::Viewer
             ) || matches!(
                 sm.borrow().page(),
                 SharerPage::Connected | SharerPage::Sharing
-            );
-            if !running {
+            )
+        }
+    };
+    w.window.connect_close_request({
+        let (helper, sharer) = (helper.clone(), sharer.clone());
+        let w = w.clone();
+        move |window| {
+            if !running() {
                 return gtk4::glib::Propagation::Proceed;
             }
             if w.closing.get() {
@@ -1107,7 +1147,13 @@ fn wire_close(
             dialog.set_close_response("cancel");
             dialog.connect_response(Some("end"), {
                 let (helper, sharer, w) = (helper.clone(), sharer.clone(), w.clone());
+                let running = running.clone();
                 move |_, _| {
+                    if !running() {
+                        // It ended while the question was open.
+                        w.window.destroy();
+                        return;
+                    }
                     w.closing.set(true);
                     helper.send(HelperCommand::End);
                     sharer.send(SharerCommand::Revoke);
@@ -1362,7 +1408,7 @@ fn run_smoke_walkthrough(
         sm.identity.clone()
     };
     w.ask(view_question(identity.as_ref(), |_| ()));
-    pump_gtk_events(500);
+    pump_gtk_events(ALLOW_DELAY.as_millis() as u64 + 500);
     capture_window_png(&w.window, &out_dir.join("03-sharer-identity-consent.png"));
     w.withdraw_question();
 
@@ -1446,7 +1492,7 @@ fn run_smoke_walkthrough(
         w.sharer.render(&sm);
     }
     w.ask(control_question(|_| ()));
-    pump_gtk_events(500);
+    pump_gtk_events(ALLOW_DELAY.as_millis() as u64 + 500);
     capture_window_png(&w.window, &out_dir.join("05-sharer-control-prompt.png"));
     w.withdraw_question();
 
@@ -1537,5 +1583,9 @@ fn run_smoke_walkthrough(
     w.app.quit();
 }
 
+#[cfg(test)]
+mod session_window_tests;
+#[cfg(test)]
+mod test_display;
 #[cfg(test)]
 mod viewer_input_tests;

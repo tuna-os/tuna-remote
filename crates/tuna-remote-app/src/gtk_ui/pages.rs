@@ -254,7 +254,9 @@ pub(super) struct SharerPages {
     pub(super) connect: gtk4::Button,
     pub(super) cancel: gtk4::Button,
     identity: IdentityRows,
-    sharing: adw::ActionRow,
+    pub(super) sharing: adw::ActionRow,
+    /// Shown while the helper has control.
+    pub(super) stop_control: adw::ButtonRow,
     /// One on the page before sharing, one while sharing.
     pub(super) end: [gtk4::Button; 2],
     pub(super) chat: ChatView,
@@ -336,6 +338,12 @@ impl SharerPages {
             .margin_end(12)
             .build();
         status.add(&sharing);
+        let stop_control = adw::ButtonRow::builder()
+            .title("_Stop Control")
+            .use_underline(true)
+            .visible(false)
+            .build();
+        status.add(&stop_control);
         let chat = ChatView::new();
         let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         content.append(&status);
@@ -358,6 +366,7 @@ impl SharerPages {
             cancel,
             identity,
             sharing,
+            stop_control,
             end: [end_connected, end_sharing],
             chat,
         }
@@ -383,7 +392,9 @@ impl SharerPages {
         if let Some(identity) = &m.identity {
             self.identity.show(identity);
         }
-        let (title, subtitle) = if m.state == SessionState::Controlling {
+        let controlling = m.state == SessionState::Controlling;
+        self.stop_control.set_visible(controlling);
+        let (title, subtitle) = if controlling {
             (
                 "Your Helper Has Control",
                 "They can see your screen and use your mouse and keyboard.",

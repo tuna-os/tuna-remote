@@ -24,7 +24,7 @@ use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
 use futures_util::StreamExt;
 use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::{watch, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex, Notify};
 use tracing::debug;
 use tuna_remote_protocol::InputEvent;
 
@@ -349,6 +349,23 @@ async fn monitor_screen_lock(
     Ok(())
 }
 
+/// Create the session in a task of its own. If the caller gives up meanwhile, the session
+/// that still arrives is closed: nobody else would know that it exists.
+async fn create_session(
+    rd: RemoteDesktop,
+) -> Result<(RemoteDesktop, Session<RemoteDesktop>), PortalError> {
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let created = rd.create_session(CreateSessionOptions::default()).await;
+        if let Err(Ok((_, unwanted))) = tx.send(created.map(|session| (rd, session))) {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, unwanted.close()).await;
+        }
+    });
+    rx.await
+        .map_err(|_| PortalError::Failed("no portal session was created".into()))?
+        .map_err(classify_ashpd_error)
+}
+
 /// Whether the portal says that the session object does not exist.
 fn is_unknown_object(e: &zbus::Error) -> bool {
     use zbus::fdo::Error;
@@ -438,10 +455,7 @@ impl PortalBackend for AshpdPortalBackend {
                 .await
                 .map_err(classify_ashpd_error)?;
 
-            let session = rd
-                .create_session(CreateSessionOptions::default())
-                .await
-                .map_err(classify_ashpd_error)?;
+            let (rd, session) = create_session(rd).await?;
             let session_handle = session_path(&session)?;
 
             // Record the session at once: if anything below fails, or this future is
