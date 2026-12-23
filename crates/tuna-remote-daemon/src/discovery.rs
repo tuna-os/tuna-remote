@@ -203,7 +203,14 @@ impl RendezvousBackend for P2pandaNetRendezvous {
         encrypted_blob: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), DiscoveryError>> {
         Box::pin(async move {
-            let node = self.node().await?;
+            // The sharer calls this node by the identity that the topic gives it, so it needs
+            // one of its own.
+            let node = match &self.config {
+                Some(config) => LiveRendezvousNode::spawn_for_topic(config.clone(), &topic)
+                    .await
+                    .map_err(|e| DiscoveryError::NodeFailed(e.to_string()))?,
+                None => self.node().await?,
+            };
             node.publish(topic, encrypted_blob)
                 .await
                 .map_err(|e| DiscoveryError::PublishFailed(e.to_string()))?;
@@ -464,29 +471,104 @@ mod tests {
         assert_eq!(resolved.session_id, inv.session_id);
     }
 
+    async fn local_relay() -> (iroh_relay::server::Server, String) {
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(config).await.unwrap();
+        let url = format!("http://{}", server.http_addr().unwrap());
+        (server, url)
+    }
+
+    /// Publish on one node and look up from another, which know each other only by the code.
+    async fn pair(config: LiveNodeConfig) -> Duration {
+        let service = || {
+            DiscoveryService::new(
+                Arc::new(P2pandaNetRendezvous::on_demand(
+                    config.clone(),
+                    Duration::from_secs(20),
+                )),
+                Argon2Params::TEST_FAST,
+            )
+        };
+        let (helper, mut sharer) = (service(), service());
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0x11; 16]),
+            [0x22; 32],
+            [0x33; 32],
+            [0x44; 32],
+            1_700_000_000_000,
+        );
+        helper.publish_invitation(&code, &inv).await.unwrap();
+        let started = std::time::Instant::now();
+        let (_, found) = sharer
+            .resolve_code("7K3Q-9F2M", 1_700_000_002_000)
+            .await
+            .unwrap();
+        assert_eq!(found.session_id, inv.session_id);
+        started.elapsed()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_needs_only_a_relay_and_no_bootstrap_peer() {
+        let (_relay, url) = local_relay().await;
+        let took = pair(LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            relays: vec![url],
+            ..LiveNodeConfig::default()
+        })
+        .await;
+        eprintln!("paired after {took:?}");
+    }
+
+    /// A bootstrap peer remembers everyone who ever paired. The sharer must not have to go
+    /// through them to find the helper.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_works_when_the_bootstrap_peer_knows_many_gone_nodes() {
+        let (_relay, url) = local_relay().await;
+        let config = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            relays: vec![url],
+            ..LiveNodeConfig::default()
+        };
+        let hub = LiveRendezvousNode::spawn(config.clone()).await.unwrap();
+        let config = LiveNodeConfig {
+            bootstrap: vec![BootstrapPeer {
+                node_id: hub.node_id(),
+                addr: hub.bound_addrs().await.unwrap()[0],
+            }],
+            ..config
+        };
+        let mut gone = Vec::new();
+        for _ in 0..20 {
+            gone.push(LiveRendezvousNode::spawn(config.clone()).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(gone);
+        let took = pair(config).await;
+        eprintln!("paired after {took:?}");
+    }
+
     /// Manual two-machine check; see `docs/internet-pairing.md`.
     /// Role `TUNA_REMOTE_TEST_ROLE=share` publishes, anything else (default) resolves.
     #[tokio::test]
-    #[ignore = "needs network and TUNA_REMOTE_BOOTSTRAP + TUNA_REMOTE_TEST_TOPIC"]
-    async fn internet_pairing_via_bootstrap() {
-        let (Ok(_), Ok(code_str)) = (
-            std::env::var("TUNA_REMOTE_BOOTSTRAP"),
-            std::env::var("TUNA_REMOTE_TEST_TOPIC"),
-        ) else {
-            eprintln!("skipping: set TUNA_REMOTE_BOOTSTRAP and TUNA_REMOTE_TEST_TOPIC (pairing code, e.g. 7K3Q-9F2M)");
+    #[ignore = "needs the internet and TUNA_REMOTE_TEST_TOPIC"]
+    async fn internet_pairing() {
+        let Ok(code_str) = std::env::var("TUNA_REMOTE_TEST_TOPIC") else {
+            eprintln!("skipping: set TUNA_REMOTE_TEST_TOPIC (pairing code, e.g. 7K3Q-9F2M)");
             return;
         };
-        let bootstrap = tuna_remote_protocol::p2panda_boundary::live::default_bootstrap().unwrap();
-        let node = LiveRendezvousNode::spawn(LiveNodeConfig {
-            bootstrap,
-            relays: tuna_remote_protocol::p2panda_boundary::live::default_relays(),
-            ..LiveNodeConfig::default()
-        })
-        .await
-        .unwrap();
-        let t = Duration::from_secs(60);
         let mut svc = DiscoveryService::new(
-            Arc::new(P2pandaNetRendezvous::new(node, t)),
+            Arc::new(P2pandaNetRendezvous::on_demand(
+                LiveNodeConfig {
+                    bootstrap: tuna_remote_protocol::p2panda_boundary::live::default_bootstrap()
+                        .unwrap(),
+                    relays: tuna_remote_protocol::p2panda_boundary::live::default_relays(),
+                    ..LiveNodeConfig::default()
+                },
+                Duration::from_secs(60),
+            )),
             Argon2Params::default(),
         );
         let code = PairingCode::parse(&code_str).unwrap();

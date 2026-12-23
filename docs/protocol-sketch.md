@@ -58,8 +58,12 @@ topic   = BLAKE3(domain || "/discovery/" || root)        # 32 bytes
 enc_key = BLAKE3(domain || "/invitation-key/" || root)   # 32 bytes
 ```
 
+The helper's rendezvous node uses the Ed25519 key
+`BLAKE3-derive-key("tuna-remote/v1/rendezvous-holder-key", topic)`. The sharer
+derives the same key, so it knows the node ID and calls it through the relays.
+
 **Nothing that leaves the computer may be derived from the code without
-Argon2id.** p2panda's topic matching sends salted hashes of the topic, and
+Argon2id.** The relay sees the node ID above. p2panda's topic matching sends salted hashes of the topic, and
 every peer that takes part, including a bootstrap node, knows the salts. It
 can test guesses offline. If the topic were a plain hash of the code, all
 2^40 codes could be tried in minutes, and whoever finds the code can publish

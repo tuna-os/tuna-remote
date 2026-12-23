@@ -37,6 +37,7 @@ use crate::wire::DEFAULT_PUBLIC_RELAYS;
 const TAG_REQUEST: u8 = 1;
 const TAG_BLOB: u8 = 2;
 const REQUEST_INTERVAL: Duration = Duration::from_millis(250);
+const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn net_err(e: impl std::fmt::Display) -> BoundaryError {
     BoundaryError::Network(e.to_string())
@@ -84,10 +85,9 @@ pub const BOOTSTRAP_ENV: &str = "TUNA_REMOTE_BOOTSTRAP";
 
 /// Built-in bootstrap peers (`<node id hex>@<ip:port>`).
 ///
-/// Maintainer decision: the project runs no public bootstrap host yet, so this stays
-/// empty until one is deployed. Peers find each other through bootstrap peers that
-/// operators configure (see [`BOOTSTRAP_ENV`]); connections go through the public iroh
-/// relays defined in `wire.rs`.
+/// The project runs no public bootstrap host, and pairing does not need one: the sharer
+/// calls the helper by the identity that the code gives it ([`LiveRendezvousNode::lookup`]),
+/// through the relays in `wire.rs`. Operators can still add their own ([`BOOTSTRAP_ENV`]).
 pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[];
 
 /// Merge `defaults` with an optional comma-separated `extra` list.
@@ -100,15 +100,6 @@ pub fn bootstrap_from_sources(
         out.extend(parse_bootstrap_list(extra)?);
     }
     Ok(out)
-}
-
-/// Fail with [`BoundaryError::NoBootstrap`] instead of letting every pairing end in
-/// "that code did not work": without a bootstrap peer no code can ever work.
-pub fn require_bootstrap(peers: Vec<BootstrapPeer>) -> Result<Vec<BootstrapPeer>, BoundaryError> {
-    if peers.is_empty() {
-        return Err(BoundaryError::NoBootstrap);
-    }
-    Ok(peers)
 }
 
 /// Bootstrap peers from [`DEFAULT_BOOTSTRAP_PEERS`] plus `TUNA_REMOTE_BOOTSTRAP`.
@@ -152,6 +143,7 @@ pub struct LiveRendezvousNode {
     signing_key: SigningKey,
     address_book: AddressBook,
     endpoint: Endpoint,
+    relays: Vec<iroh::RelayUrl>,
     _discovery: Discovery,
     gossip: Gossip,
     holders: Mutex<HashMap<[u8; 32], Holder>>,
@@ -170,6 +162,34 @@ impl LiveRendezvousNode {
         secret: &[u8; 32],
     ) -> Result<Arc<Self>, BoundaryError> {
         Self::spawn_inner(config, SigningKey::from_bytes(secret)).await
+    }
+
+    /// Start the node that holds the invitation for `topic`. Its identity follows from the
+    /// topic, so whoever knows the code can call it directly ([`Self::lookup`]). Nobody else
+    /// can: the topic takes an Argon2id run per guess, and only a hash of it leaves the process.
+    ///
+    /// With relays configured this returns once one of them is connected, so that a code is
+    /// not given out before it can work.
+    pub async fn spawn_for_topic(
+        config: LiveNodeConfig,
+        topic: &[u8; 32],
+    ) -> Result<Arc<Self>, BoundaryError> {
+        Self::spawn_for_topic_within(config, topic, RELAY_TIMEOUT).await
+    }
+
+    async fn spawn_for_topic_within(
+        config: LiveNodeConfig,
+        topic: &[u8; 32],
+        relay_timeout: Duration,
+    ) -> Result<Arc<Self>, BoundaryError> {
+        let node = Self::spawn_inner(config, holder_key(topic)).await?;
+        if !node.relays.is_empty() {
+            let endpoint = node.endpoint.endpoint().await.map_err(net_err)?;
+            tokio::time::timeout(relay_timeout, endpoint.online())
+                .await
+                .map_err(|_| BoundaryError::NoRelay)?;
+        }
+        Ok(node)
     }
 
     async fn spawn_inner(
@@ -200,8 +220,8 @@ impl LiveRendezvousNode {
         let mut builder = Endpoint::builder(address_book.clone())
             .network_id(ConfidentialTopic::network_id())
             .signing_key(signing_key);
-        for url in relays {
-            builder = builder.relay_url(url);
+        for url in &relays {
+            builder = builder.relay_url(url.clone());
         }
         let mut net = IrohConfig::default();
         if let Some(ip) = config.bind_v4 {
@@ -234,6 +254,7 @@ impl LiveRendezvousNode {
             signing_key: log_key,
             address_book,
             endpoint,
+            relays,
             _discovery: discovery,
             gossip,
             holders: Mutex::new(HashMap::new()),
@@ -455,13 +476,44 @@ impl LiveRendezvousNode {
         Ok(received)
     }
 
-    /// Ask the overlay for blobs under `topic`, collecting until `timeout`
+    /// Make the holder of `topic` known here, so that gossip calls it right away. Finding it
+    /// through discovery instead means trying the nodes a bootstrap peer knows, one by one.
+    async fn add_holder(&self, topic: &[u8; 32]) -> Result<(), BoundaryError> {
+        let id = holder_key(topic).verifying_key();
+        if id == self.node_id {
+            return Ok(());
+        }
+        let info = if self.relays.is_empty() {
+            // An address without content would count as newer than what a bootstrap peer says.
+            NodeInfo::new(id)
+        } else {
+            // It is connected to one of the relays that both sides use. Iroh tries them all.
+            let addr = iroh::EndpointAddr::new(from_verifying_key(id));
+            NodeInfo::from(
+                self.relays
+                    .iter()
+                    .fold(addr, |addr, url| addr.with_relay_url(url.clone())),
+            )
+        };
+        // Marked as a bootstrap peer so that one failed attempt does not write it off.
+        self.address_book
+            .insert_node_info(info.bootstrap())
+            .await
+            .map_err(net_err)?;
+        self.address_book
+            .add_topic(id, overlay_topic(topic))
+            .await
+            .map_err(net_err)
+    }
+
+    /// Ask the holder of `topic`, and anyone else on its overlay, for blobs until `timeout`
     /// (returns early once at least one blob arrived).
     pub async fn lookup(
         &self,
         topic: [u8; 32],
         timeout: Duration,
     ) -> Result<Vec<Vec<u8>>, BoundaryError> {
+        self.add_holder(&topic).await?;
         let handle = self
             .gossip
             .stream(overlay_topic(&topic))
@@ -535,6 +587,14 @@ fn record_sync_topic(topic: &[u8; 32], session_id: &str) -> Topic {
     h.update(topic);
     h.update(session_id.as_bytes());
     Topic::from(*h.finalize().as_bytes())
+}
+
+/// The key of the node that holds the invitation for `topic`.
+fn holder_key(topic: &[u8; 32]) -> SigningKey {
+    SigningKey::from_bytes(&blake3::derive_key(
+        "tuna-remote/v1/rendezvous-holder-key",
+        topic,
+    ))
 }
 
 fn overlay_topic(topic: &[u8; 32]) -> Topic {
@@ -909,13 +969,38 @@ mod tests {
         assert!(matches!(res, Err(BoundaryError::PortUnavailable(p)) if p == port));
     }
 
+    #[tokio::test]
+    async fn no_code_is_held_without_a_relay_to_reach_it_through() {
+        let config = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            relays: vec!["http://127.0.0.1:1".into()],
+            ..LiveNodeConfig::default()
+        };
+        let node =
+            LiveRendezvousNode::spawn_for_topic_within(config, &[7; 32], REQUEST_INTERVAL).await;
+        assert!(matches!(node, Err(BoundaryError::NoRelay)));
+    }
+
+    /// What the network sees of a topic must not be enough to take over its holder's identity.
     #[test]
-    fn no_bootstrap_peer_is_a_clear_error() {
-        let err = require_bootstrap(vec![]).unwrap_err();
-        assert!(matches!(err, BoundaryError::NoBootstrap));
-        assert!(err.to_string().contains(BOOTSTRAP_ENV));
-        let peer = format!("{}@1.2.3.4:1", "01".repeat(32)).parse().unwrap();
-        assert_eq!(require_bootstrap(vec![peer]).unwrap().len(), 1);
+    fn holder_identity_needs_the_topic_itself() {
+        let topic = [7u8; 32];
+        assert_eq!(
+            holder_key(&topic).as_bytes(),
+            holder_key(&topic).as_bytes(),
+            "both sides must get the same identity"
+        );
+        assert_ne!(holder_key(&topic).as_bytes(), &topic);
+        for seen in [overlay_topic(&topic), signaling_topic(&topic)] {
+            assert_ne!(
+                holder_key(&topic).as_bytes(),
+                holder_key(seen.as_bytes()).as_bytes()
+            );
+        }
+        assert_ne!(
+            holder_key(&topic).as_bytes(),
+            holder_key(&[8u8; 32]).as_bytes()
+        );
     }
 
     #[test]

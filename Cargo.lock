@@ -5874,6 +5874,7 @@ dependencies = [
  "gstreamer-app",
  "gtk4",
  "hex",
+ "iroh-relay",
  "libadwaita",
  "thiserror 2.0.21",
  "tokio",

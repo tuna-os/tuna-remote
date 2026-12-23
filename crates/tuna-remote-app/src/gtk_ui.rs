@@ -25,7 +25,7 @@ use tuna_remote_daemon::transport::{
     AuthenticatedChannel, ReceivedVideoFrame, RelayPolicy, SessionEndpoint,
 };
 use tuna_remote_daemon::tuna_desktop::probe_desktop_capabilities;
-use tuna_remote_daemon::{default_bootstrap, default_relays, require_bootstrap};
+use tuna_remote_daemon::{default_bootstrap, default_relays};
 use tuna_remote_protocol::{
     compare_peer_logs, Argon2Params, InputEvent, InvitationPayload, LogComparison, SessionState,
     VideoFramePacket, RELAY_CONSENT_NOTICE, USER_FACING_CODE_ERROR, V1_LIMITS_NOTICE,
@@ -471,7 +471,6 @@ fn wire_live_session(
     }
 
     let live = default_bootstrap()
-        .and_then(require_bootstrap)
         .map_err(|e| e.to_string())
         .and_then(|bootstrap| {
             let dir = gtk4::glib::user_data_dir().join("tuna-remote");
