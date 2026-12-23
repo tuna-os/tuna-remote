@@ -351,6 +351,7 @@ pub struct SessionLogBuilder {
     key: Option<SessionIdentityKey>,
     next_seq: u64,
     last_hash: Option<[u8; 32]>,
+    unsent: Vec<SessionEvent>,
 }
 
 impl SessionLogBuilder {
@@ -362,11 +363,22 @@ impl SessionLogBuilder {
             key: Some(key),
             next_seq: 0,
             last_hash: None,
+            unsent: Vec::new(),
         }
+    }
+
+    /// Events appended since the last call, for sending to the peer.
+    pub fn take_unsent(&mut self) -> Vec<SessionEvent> {
+        std::mem::take(&mut self.unsent)
     }
 
     pub fn author_public_bytes(&self) -> [u8; 32] {
         self.public_key
+    }
+
+    /// Sequence number that the next appended event will get.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
     }
 
     /// Discard and zeroize the per-session Ed25519 identity key on session end/revoke.
@@ -399,6 +411,7 @@ impl SessionLogBuilder {
         event.sig = key.sign(&unsigned).to_vec();
         self.last_hash = Some(event.event_hash()?);
         self.next_seq += 1;
+        self.unsent.push(event.clone());
         Ok(event)
     }
 }

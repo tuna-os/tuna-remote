@@ -878,6 +878,13 @@ fn wire_bridges<P, B>(
                             d.push(pkt);
                         }
                     }
+                    HelperEvent::LogComplete => {
+                        populate_audit_group(
+                            &w.audit_group,
+                            &w.audit_rows,
+                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
+                        );
+                    }
                     HelperEvent::Ended { .. } => {
                         *decoder.borrow_mut() = None;
                         *decode_failed.borrow_mut() = false;
@@ -963,6 +970,13 @@ fn wire_bridges<P, B>(
                     SharerEvent::ViewGranted => w
                         .sharer_status_label
                         .set_text("Sharing your screen (view-only)."),
+                    SharerEvent::LogComplete => {
+                        populate_audit_group(
+                            &w.audit_group,
+                            &w.audit_rows,
+                            &[("Sharer", sstore.clone()), ("Helper", hstore.clone())],
+                        );
+                    }
                     SharerEvent::Ended { .. } => {
                         w.sharer_revoke_btn.set_visible(false);
                         w.sharer_status_label
