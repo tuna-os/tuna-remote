@@ -85,6 +85,11 @@ helper then sees an empty viewer until something moves, for example the
 sharer's pointer. When the driver meets this, it prints a `NOTE` and moves that
 pointer; the scenario still fails if no picture follows.
 
+**Pairing uses public servers:** the sharer finds the helper's address through
+iroh's public address lookup, where it appears some seconds after the code. The
+app keeps looking for up to 20 seconds. The driver enters the code up to three
+times and prints why an attempt failed.
+
 It does **not** cover:
 
 - physical desktops, or a person using the app

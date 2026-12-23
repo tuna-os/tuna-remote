@@ -329,7 +329,9 @@ impl SharerUiModel {
     pub fn validate_code_input(&mut self, raw: &str) -> Option<PairingCode> {
         match PairingCode::parse(raw) {
             Ok(code) => {
+                // A new attempt starts; the last one's failure would hide its outcome.
                 self.code_error = None;
+                self.failure_notice = None;
                 Some(code)
             }
             Err(_) => {

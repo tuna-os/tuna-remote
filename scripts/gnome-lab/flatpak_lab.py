@@ -19,7 +19,9 @@ MANIFEST = pathlib.Path(__file__).parents[2] / "packaging/flatpak/org.tunaos.Rem
 
 CODE = r"^[0-9A-Z]{4}-[0-9A-Z]{4}$"
 CODE_FIELD = "Code (e.g. 7K3Q-9F2M)"
-BAD_CODE = "that code did not work"
+# What the sharer's page says between "Connect" and the question whether to share.
+CONNECTING = r"^(Connecting…|Connected —)"
+CONNECT_FAILED = r"(?i).*(did not work|failed|error|not the one).*"
 REQUEST_CONTROL = "Request Mouse & Keyboard Control"
 REVOKE = "End & Revoke Session"
 END = "End Session"
@@ -124,12 +126,13 @@ def connect(helper, sharer, bootstrap):
     for attempt in range(1, 4):
         sharer.enter(CODE_FIELD, code)
         sharer.press("Connect")
-        # Looking for the helper takes a while, and says so when it finds nobody.
+        sharer.wait_to_see(CONNECTING, 10)
+        # Looking for the helper takes a while, and ends with a text when it finds nobody.
         wait("an answer to the code",
-             lambda: sharer.can_press("Allow View-Only") or sharer.sees(BAD_CODE), 90)
+             lambda: sharer.can_press("Allow View-Only") or not sharer.sees(CONNECTING), 90)
         if sharer.can_press("Allow View-Only"):
             break
-        step(f"attempt {attempt}: {BAD_CODE!r}")
+        step(f"attempt {attempt}: {sharer.sees(CONNECT_FAILED)!r}")
     assert sharer.can_press("Allow View-Only"), "the sharer never found the helper"
     helper.wait_to_see("waiting for the sharer to approve viewing")
     assert sharer.sharing() is False, "shared before anyone agreed"
@@ -253,7 +256,7 @@ def main():
             print(f"PASS {name}\n", flush=True)
             return
         except Exception as e:  # Whatever went wrong, the other scenarios still count.
-            failed.append(name)
+            failed.append(f"{name}: {e!r}")
             print(f"FAIL {name}: {e!r}", flush=True)
         for desktop in both:
             try:
@@ -282,7 +285,7 @@ def main():
                 try:
                     desktop.stop()
                 except AssertionError as e:
-                    failed.append(f"stop after {scenario.__name__}")
+                    failed.append(f"stop after {scenario.__name__}: {e!r}")
                     print(e)
     out.mkdir(parents=True, exist_ok=True)
     for desktop in both:
@@ -291,7 +294,8 @@ def main():
         except AssertionError as e:
             print(e)
     if failed:
-        sys.exit(f"FAIL: {', '.join(failed)}")
+        # With the reasons: this may be all that is left of a long log.
+        sys.exit("\n".join(f"FAIL: {f}" for f in failed))
     print("PASS: all scenarios")
 
 

@@ -516,3 +516,13 @@ fn the_helper_still_sees_why_a_session_ended() {
     let text = banner_after(&mut m, &[HelperEvent::ViewDenied, ended(Some("x"))]);
     assert!(text.contains("could not be verified"), "{text}");
 }
+
+/// The page shows the failure first, so an old one would hide everything that follows.
+#[test]
+fn a_new_attempt_to_connect_forgets_the_last_failure() {
+    let mut m = SharerUiModel::default();
+    apply_sharer_event(&mut m, &SharerEvent::Failed("connection failed".into()));
+    assert!(m.failure_notice.is_some());
+    assert!(m.validate_code_input("7K3Q-9F2M").is_some());
+    assert_eq!(m.failure_notice, None);
+}
