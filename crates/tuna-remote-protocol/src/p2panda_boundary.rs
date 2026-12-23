@@ -56,7 +56,7 @@ pub enum BoundaryError {
 
     #[error(
         "no bootstrap node is set, so this computer cannot find the other one. \
-         Set TUNA_REMOTE_BOOTSTRAP to <node id>@<ip:port> of a bootstrap node"
+         Set TUNA_REMOTE_BOOTSTRAP to <node id>@<ip:port or relay URL> of a bootstrap node"
     )]
     NoBootstrap,
 

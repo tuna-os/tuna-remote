@@ -9,20 +9,21 @@ use tokio::signal::unix::{signal, SignalKind};
 use tuna_remote_protocol::p2panda_boundary::live::{
     default_bootstrap, default_relays, LiveNodeConfig, LiveRendezvousNode, BOOTSTRAP_ENV,
 };
-use tuna_remote_relay::{load_or_create_key, parse_args, Options, USAGE};
+use tuna_remote_relay::{client_lines, load_or_create_key, parse_args, Options, USAGE};
 
 async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
     let key = load_or_create_key(&opts.key_file)?;
+    let (port, relays) = (opts.port, opts.relays);
     let node = LiveRendezvousNode::spawn_with_key(
         LiveNodeConfig {
-            port: Some(opts.port),
+            port: Some(port),
             // Other bootstrap nodes, if the operator runs more than one.
             bootstrap: default_bootstrap()?,
-            relays: if opts.relays.is_empty() {
+            relays: if relays.is_empty() {
                 default_relays()
             } else {
-                opts.relays
+                relays.clone()
             },
             ..LiveNodeConfig::default()
         },
@@ -33,7 +34,9 @@ async fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
 
     let id = hex::encode(node.node_id());
     println!("node id: {id}");
-    println!("clients: {BOOTSTRAP_ENV}={id}@<public ip>:{}", opts.port);
+    for line in client_lines(BOOTSTRAP_ENV, &id, port, &relays) {
+        println!("{line}");
+    }
 
     tokio::select! {
         r = tokio::signal::ctrl_c() => r?,

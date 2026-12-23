@@ -64,7 +64,7 @@ async fn live_mode_contacts_nobody_until_the_user_starts_pairing() {
     let url = format!("http://{}", relay.local_addr().unwrap());
     let bootstrap = BootstrapPeer {
         node_id: SessionIdentityKey::from_bytes([7; 32]).public_bytes(),
-        addr: node.local_addr().unwrap(),
+        addr: node.local_addr().unwrap().into(),
     };
     let (relay_calls, node_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let before = internet_sockets();

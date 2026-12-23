@@ -3,8 +3,9 @@
 #
 # Three network namespaces: helper -- hub -- sharer. The hub does not forward packets.
 # It runs a local iroh relay and tuna-remote-bootstrap, so nothing here uses the internet.
-# Two runs: without a relay on the rendezvous node pairing must fail (which proves that
-# the networks really are isolated), and with one it must succeed.
+# Three runs: without a relay on the rendezvous node pairing must fail (which proves that
+# the networks really are isolated), and with one it must succeed. In the third run the
+# clients know the bootstrap node only by its relay, not by its IP address.
 #
 # Runs as a normal user (it enters a user namespace) or as root.
 set -euo pipefail
@@ -65,29 +66,31 @@ start_bootstrap() { # output file
   echo "FAIL: the bootstrap node did not start"; exit 1
 }
 
-pair() { # mode
+pair() { # name of the run, mode, address of the bootstrap node
   local dir="$work/$1" rc=0
   mkdir "$dir"
-  "$bin" relay "$dir" "$hub_ip" "$1" & local relay=$!
+  "$bin" relay "$dir" "$hub_ip" "$2" & local relay=$!
   local bootstrap_pid node_id
   start_bootstrap "$work/$1.out"
-  echo "$node_id@$hub_ip:$port" >"$dir/bootstrap"
-  ip netns exec helper "$bin" helper "$dir" "$hub_ip" "$1" & local helper=$!
-  ip netns exec sharer "$bin" sharer "$dir" "$hub_ip" "$1" || rc=$?
+  echo "$node_id@$3" >"$dir/bootstrap"
+  ip netns exec helper "$bin" helper "$dir" "$hub_ip" "$2" & local helper=$!
+  ip netns exec sharer "$bin" sharer "$dir" "$hub_ip" "$2" || rc=$?
   kill "$relay" "$bootstrap_pid" "$helper" 2>/dev/null || true
   wait "$relay" "$bootstrap_pid" "$helper" 2>/dev/null || true
   return "$rc"
 }
 
 echo "== without a relay on the rendezvous node (must fail)"
-if out=$(pair no-relay 2>&1); then
+if out=$(pair no-relay no-relay "$hub_ip:$port" 2>&1); then
   echo "$out"; echo "FAIL: paired without a relay"; exit 1
 fi
 echo "$out"
 grep -q 'CodeDidNotWork' <<<"$out" || { echo "FAIL: failed for another reason"; exit 1; }
 echo "== with a relay (must succeed)"
-pair relay
+pair relay relay "$hub_ip:$port"
 # Two starts with one key file, so clients can keep the address they were given.
 [[ $(head -1 "$work/relay.out") == $(head -1 "$work/no-relay.out") ]] ||
   { echo "FAIL: the node id changed after a restart"; exit 1; }
+echo "== with a relay, and the bootstrap node known only by that relay (must succeed)"
+pair relay-address relay "http://$hub_ip:3340"
 echo "PASS"

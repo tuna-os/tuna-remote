@@ -506,7 +506,7 @@ mod tests {
         let na = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let peer = BootstrapPeer {
             node_id: na.node_id(),
-            addr: na.bound_addrs().await.unwrap()[0],
+            addr: na.bound_addrs().await.unwrap()[0].into(),
         };
         let nb = LiveRendezvousNode::spawn(LiveNodeConfig {
             bootstrap: vec![peer],

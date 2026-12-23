@@ -125,7 +125,9 @@ relays. A bootstrap peer sees the node IDs, IP addresses and relay URLs of the
 nodes that contact it, and passes that address information on to others.
 Its operator can deny service but cannot join a session; see
 [bootstrap-node.md](bootstrap-node.md). With no peer set, live mode refuses to
-start and says why, instead of rejecting every code.
+start and says why, instead of rejecting every code. If a bootstrap peer is
+given by a relay URL instead of an IP address, the operator of that relay also
+sees which nodes contact the bootstrap peer.
 
 ### What the relay can do
 

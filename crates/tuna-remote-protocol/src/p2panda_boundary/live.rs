@@ -42,31 +42,80 @@ fn net_err(e: impl std::fmt::Display) -> BoundaryError {
     BoundaryError::Network(e.to_string())
 }
 
-/// A bootstrap peer: its Ed25519 node id and a reachable socket address.
+/// Where a bootstrap peer can be reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootstrapAddr {
+    /// A public socket address.
+    Socket(SocketAddr),
+    /// The peer's home relay; the peer itself then needs no public address.
+    Relay(iroh::RelayUrl),
+}
+
+impl From<SocketAddr> for BootstrapAddr {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Socket(addr)
+    }
+}
+
+impl std::str::FromStr for BootstrapAddr {
+    type Err = BoundaryError;
+
+    /// Parse `<ip:port>` or `<http(s) relay URL>`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = |m: String| BoundaryError::InvalidBootstrap(m);
+        let Some((scheme, _)) = s.split_once("://") else {
+            return s
+                .parse::<SocketAddr>()
+                .map(Self::Socket)
+                .map_err(|_| bad("address is not a valid ip:port or relay URL".into()));
+        };
+        if !["http", "https"].contains(&scheme) {
+            return Err(bad("a relay URL must start with http:// or https://".into()));
+        }
+        s.parse()
+            .map(Self::Relay)
+            .map_err(|e| bad(format!("relay URL is not valid: {e}")))
+    }
+}
+
+/// A bootstrap peer: its Ed25519 node id and where to reach it.
 #[derive(Clone, Debug)]
 pub struct BootstrapPeer {
     pub node_id: [u8; 32],
-    pub addr: SocketAddr,
+    pub addr: BootstrapAddr,
+}
+
+impl BootstrapPeer {
+    /// The address book entry for this peer.
+    fn node_info(&self) -> Result<NodeInfo, BoundaryError> {
+        let id = VerifyingKey::from_bytes(&self.node_id).map_err(|_| BoundaryError::InvalidKey)?;
+        let addr = iroh::EndpointAddr::new(from_verifying_key(id));
+        let addr = match &self.addr {
+            BootstrapAddr::Socket(ip) => addr.with_ip_addr(*ip),
+            BootstrapAddr::Relay(url) => addr.with_relay_url(url.clone()),
+        };
+        Ok(NodeInfo::from(addr).bootstrap())
+    }
 }
 
 impl std::str::FromStr for BootstrapPeer {
     type Err = BoundaryError;
 
-    /// Parse `<64-hex node id>@<ip:port>`.
+    /// Parse `<64-hex node id>@<ip:port>` or `<64-hex node id>@<http(s) relay URL>`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bad = |m: &str| BoundaryError::InvalidBootstrap(m.to_string());
         let (id, addr) = s
             .trim()
             .split_once('@')
-            .ok_or_else(|| bad("expected <node id>@<ip:port>"))?;
+            .ok_or_else(|| bad("expected <node id>@<ip:port or relay URL>"))?;
         let raw = hex::decode(id).map_err(|_| bad("node id is not valid hex"))?;
         let node_id: [u8; 32] = raw
             .try_into()
             .map_err(|_| bad("node id must be 32 bytes (64 hex chars)"))?;
-        let addr = addr
-            .parse::<SocketAddr>()
-            .map_err(|_| bad("address is not a valid ip:port"))?;
-        Ok(Self { node_id, addr })
+        Ok(Self {
+            node_id,
+            addr: addr.parse()?,
+        })
     }
 }
 
@@ -82,7 +131,7 @@ pub fn parse_bootstrap_list(list: &str) -> Result<Vec<BootstrapPeer>, BoundaryEr
 /// Environment variable holding extra comma-separated bootstrap peers.
 pub const BOOTSTRAP_ENV: &str = "TUNA_REMOTE_BOOTSTRAP";
 
-/// Built-in bootstrap peers (`<node id hex>@<ip:port>`).
+/// Built-in bootstrap peers, in the form that [`BootstrapPeer`] parses.
 ///
 /// Maintainer decision: the project runs no public bootstrap host yet, so this stays
 /// empty until one is deployed. Peers find each other through bootstrap peers that
@@ -188,11 +237,8 @@ impl LiveRendezvousNode {
             .collect::<Result<Vec<_>, _>>()?;
         let address_book = AddressBook::builder().spawn().await.map_err(net_err)?;
         for peer in &config.bootstrap {
-            let id =
-                VerifyingKey::from_bytes(&peer.node_id).map_err(|_| BoundaryError::InvalidKey)?;
-            let addr = iroh::EndpointAddr::new(from_verifying_key(id)).with_ip_addr(peer.addr);
             address_book
-                .insert_node_info(NodeInfo::from(addr).bootstrap())
+                .insert_node_info(peer.node_info()?)
                 .await
                 .map_err(net_err)?;
         }
@@ -246,10 +292,8 @@ impl LiveRendezvousNode {
 
     /// Add a bootstrap peer after start-up.
     pub async fn add_bootstrap(&self, peer: &BootstrapPeer) -> Result<(), BoundaryError> {
-        let id = VerifyingKey::from_bytes(&peer.node_id).map_err(|_| BoundaryError::InvalidKey)?;
-        let addr = iroh::EndpointAddr::new(from_verifying_key(id)).with_ip_addr(peer.addr);
         self.address_book
-            .insert_node_info(NodeInfo::from(addr).bootstrap())
+            .insert_node_info(peer.node_info()?)
             .await
             .map_err(net_err)?;
         Ok(())
@@ -557,7 +601,7 @@ mod tests {
         let addr = a.bound_addrs().await.unwrap()[0];
         let peer = BootstrapPeer {
             node_id: a.node_id(),
-            addr,
+            addr: addr.into(),
         };
         let b = LiveRendezvousNode::spawn(LiveNodeConfig {
             bootstrap: vec![peer.clone()],
@@ -570,7 +614,7 @@ mod tests {
         c.add_bootstrap(&peer).await.unwrap();
         let bad = BootstrapPeer {
             node_id: [0xff; 32],
-            addr,
+            addr: addr.into(),
         };
         let _ = c.add_bootstrap(&bad).await;
 
@@ -599,7 +643,7 @@ mod tests {
         let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let peer = BootstrapPeer {
             node_id: a.node_id(),
-            addr: a.bound_addrs().await.unwrap()[0],
+            addr: a.bound_addrs().await.unwrap()[0].into(),
         };
         let b = LiveRendezvousNode::spawn(LiveNodeConfig {
             bootstrap: vec![peer],
@@ -707,7 +751,7 @@ mod tests {
         let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let peer = BootstrapPeer {
             node_id: a.node_id(),
-            addr: a.bound_addrs().await.unwrap()[0],
+            addr: a.bound_addrs().await.unwrap()[0].into(),
         };
         let cfg2 = LiveNodeConfig {
             bootstrap: vec![peer],
@@ -772,7 +816,7 @@ mod tests {
         let a = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
         let peer = BootstrapPeer {
             node_id: a.node_id(),
-            addr: a.bound_addrs().await.unwrap()[0],
+            addr: a.bound_addrs().await.unwrap()[0].into(),
         };
         let b = LiveRendezvousNode::spawn(LiveNodeConfig {
             bootstrap: vec![peer],
@@ -884,7 +928,7 @@ mod tests {
         let with_hub = LiveNodeConfig {
             bootstrap: vec![BootstrapPeer {
                 node_id: hub.node_id(),
-                addr: hub.bound_addrs().await.unwrap()[0],
+                addr: hub.bound_addrs().await.unwrap()[0].into(),
             }],
             ..cfg
         };
@@ -923,7 +967,10 @@ mod tests {
         let id = "ab".repeat(32);
         let p: BootstrapPeer = format!("{id}@203.0.113.5:4433").parse().unwrap();
         assert_eq!(p.node_id, [0xab; 32]);
-        assert_eq!(p.addr, "203.0.113.5:4433".parse().unwrap());
+        assert_eq!(
+            p.addr,
+            BootstrapAddr::Socket("203.0.113.5:4433".parse().unwrap())
+        );
         assert!(format!("{}@1.2.3.4:1", "zz".repeat(32))
             .parse::<BootstrapPeer>()
             .is_err());
@@ -934,6 +981,31 @@ mod tests {
             .parse::<BootstrapPeer>()
             .is_err());
         assert!(id.parse::<BootstrapPeer>().is_err());
+    }
+
+    #[test]
+    fn bootstrap_peer_may_be_given_by_relay_url() {
+        let id = "ab".repeat(32);
+        for url in ["https://relay.example.", "http://10.99.0.1:3340"] {
+            let p: BootstrapPeer = format!("{id}@{url}").parse().unwrap();
+            assert_eq!(p.addr, BootstrapAddr::Relay(url.parse().unwrap()));
+        }
+        for bad in ["https://", "https://[::1", "ftp://relay.example", "://x"] {
+            assert!(
+                matches!(
+                    format!("{id}@{bad}").parse::<BootstrapPeer>(),
+                    Err(BoundaryError::InvalidBootstrap(_))
+                ),
+                "{bad}"
+            );
+        }
+        let mixed = format!("{id}@1.2.3.4:1,{id}@https://relay.example,{id}@[::1]:2");
+        let list = parse_bootstrap_list(&mixed).unwrap();
+        let relays: Vec<_> = list
+            .iter()
+            .map(|p| matches!(p.addr, BootstrapAddr::Relay(_)))
+            .collect();
+        assert_eq!(relays, [false, true, false]);
     }
 
     #[test]
