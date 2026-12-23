@@ -1,0 +1,110 @@
+name: internet-pairing
+
+# Pair two machines over the real internet. The helper, the sharer and the bootstrap node each
+# run on their own runner, know nothing of each other's address, and meet through the public
+# iroh relays. The relays are not ours, so this is not part of ci.yml.
+# To repeat a failed run, re-run all jobs: the three roles must run at the same time.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/internet-pairing.yml
+      - crates/tuna-remote-daemon/examples/internet_pairing.rs
+      - crates/tuna-remote-protocol/src/p2panda_boundary/**
+      - crates/tuna-remote-daemon/src/discovery.rs
+      - crates/tuna-remote-daemon/src/transport.rs
+      - crates/tuna-remote-relay/src/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Smaller binaries: they travel in an artifact.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  prepare:
+    name: build the roles
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - run: cargo build -p tuna-remote-relay --bin tuna-remote-bootstrap
+      - run: cargo build -p tuna-remote-daemon --example internet_pairing
+      # Anybody can download this artifact. The key and the code are made for this run only
+      # and protect nothing.
+      - name: Make a node key and a pairing code
+        run: |
+          mkdir pairing
+          cp target/debug/tuna-remote-bootstrap target/debug/examples/internet_pairing pairing/
+          cd pairing
+          ./internet_pairing code >pairing-code
+          relay=$(./internet_pairing relay)
+          echo "$relay" >relay
+          # The first start creates the key. 124 is the expected end by timeout.
+          rc=0
+          timeout 10 ./tuna-remote-bootstrap --key-file key --port 4433 \
+            --relay "$relay" >bootstrap.out || rc=$?
+          cat bootstrap.out
+          [[ $rc == 124 ]]
+          node_id=$(sed -n 's/^node id: //p' bootstrap.out)
+          [[ $node_id =~ ^[0-9a-f]{64}$ ]]
+          echo "$node_id" >node-id
+      - uses: actions/upload-artifact@v7
+        with:
+          name: internet-pairing
+          path: pairing
+          retention-days: 1
+          if-no-files-found: error
+
+  bootstrap:
+    name: bootstrap node
+    needs: prepare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: internet-pairing
+          path: pairing
+      # One relay only: a node is reachable through its home relay, and the address that the
+      # clients get must name that relay.
+      - name: Run the bootstrap node for 9 minutes
+        working-directory: pairing
+        run: |
+          chmod +x tuna-remote-bootstrap
+          chmod 0600 key
+          rc=0
+          timeout 540 ./tuna-remote-bootstrap --key-file key --port 4433 \
+            --relay "$(cat relay)" || rc=$?
+          [[ $rc == 124 ]] || { echo "the bootstrap node stopped early (exit $rc)"; exit 1; }
+
+  pair:
+    name: ${{ matrix.role }}
+    needs: prepare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      # Let the other side finish: its log is needed too.
+      fail-fast: false
+      matrix:
+        role: [helper, sharer]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: internet-pairing
+          path: pairing
+      - name: Pair
+        working-directory: pairing
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          chmod +x internet_pairing
+          TUNA_REMOTE_BOOTSTRAP="$(cat node-id)@$(cat relay)"
+          TUNA_REMOTE_PAIRING_CODE="$(cat pairing-code)"
+          export TUNA_REMOTE_BOOTSTRAP TUNA_REMOTE_PAIRING_CODE
+          ./internet_pairing "$ROLE"

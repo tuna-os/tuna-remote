@@ -10,7 +10,8 @@ Without a node the app says so at start and disables pairing.
 ## What you need
 
 - A computer with a public IP address that stays the same, and one open UDP
-  port. The examples use 4433.
+  port. The examples use 4433. A node can also do
+  [without](#without-a-public-ip-address).
 - Somewhere safe for a copy of the key file.
 
 ## Start it
@@ -45,6 +46,23 @@ tuna-remote-bootstrap --key-file ./bootstrap.key --port 4433
 
 `--relay <url>` replaces the public iroh relays, and may be repeated. The
 clients still use the public ones.
+
+## Without a public IP address
+
+Start the node with exactly one relay, and give clients that relay instead of
+an IP address:
+
+```sh
+tuna-remote-bootstrap --key-file ./bootstrap.key --port 4433 --relay <url>
+```
+
+```text
+clients, through the relay: TUNA_REMOTE_BOOTSTRAP=<node id>@<url>
+```
+
+The two URLs must be the same: a node can be reached only through the relay it
+is connected to. Clients then cannot find the node while that relay is down.
+For a permanent node, an `<ip>:<port>` address is still better.
 
 ## The key file
 

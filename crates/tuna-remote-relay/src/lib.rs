@@ -90,7 +90,8 @@ pub const USAGE: &str = "\
 Usage: tuna-remote-bootstrap --key-file <path> --port <udp port> [--relay <url>]...
 
   --key-file  the node's private key; created with mode 0600 if it does not exist
-  --port      fixed UDP port; it must be reachable from the internet
+  --port      fixed UDP port; it must be reachable from the internet, unless clients
+              are given the node's relay instead of its address
   --relay     iroh relay to use instead of the public ones; may be repeated";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +100,18 @@ pub struct Options {
     pub port: u16,
     /// Empty means the public relays.
     pub relays: Vec<String>,
+}
+
+/// The settings that clients can use to reach the node `id`, one per line.
+///
+/// With several relays the node picks its home relay itself, so only a single relay is an
+/// address that clients can rely on.
+pub fn client_lines(env: &str, id: &str, port: u16, relays: &[String]) -> Vec<String> {
+    let mut lines = vec![format!("clients: {env}={id}@<public ip>:{port}")];
+    if let [relay] = relays {
+        lines.push(format!("clients, through the relay: {env}={id}@{relay}"));
+    }
+    lines
 }
 
 /// Parse the arguments after the program name.
@@ -194,6 +207,18 @@ mod tests {
             Err(KeyError::Io(..))
         ));
         assert!(load_or_create_key(&dir.0).is_err());
+    }
+
+    #[test]
+    fn the_relay_form_is_printed_only_for_a_single_relay() {
+        let relays = ["https://a".to_string(), "https://b".to_string()];
+        let direct = "clients: E=id@<public ip>:4433";
+        assert_eq!(client_lines("E", "id", 4433, &[]), [direct]);
+        assert_eq!(client_lines("E", "id", 4433, &relays), [direct]);
+        assert_eq!(
+            client_lines("E", "id", 4433, &relays[..1]),
+            [direct, "clients, through the relay: E=id@https://a"]
+        );
     }
 
     fn parse(args: &[&str]) -> Result<Options, String> {

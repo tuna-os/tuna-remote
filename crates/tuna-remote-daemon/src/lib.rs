@@ -33,6 +33,6 @@ pub use tuna_desktop::{
 };
 pub use tuna_remote_protocol::p2panda_boundary::live::{
     bootstrap_from_sources, default_bootstrap, default_relays, parse_bootstrap_list,
-    require_bootstrap, BootstrapPeer, LiveNodeConfig, LiveRendezvousNode, BOOTSTRAP_ENV,
-    DEFAULT_BOOTSTRAP_PEERS,
+    require_bootstrap, BootstrapAddr, BootstrapPeer, LiveNodeConfig, LiveRendezvousNode,
+    BOOTSTRAP_ENV, DEFAULT_BOOTSTRAP_PEERS,
 };

@@ -430,7 +430,7 @@ mod tests {
         let sharer_node = LiveRendezvousNode::spawn(LiveNodeConfig {
             bootstrap: vec![BootstrapPeer {
                 node_id: helper_node.node_id(),
-                addr,
+                addr: addr.into(),
             }],
             ..cfg
         })
@@ -462,6 +462,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resolved.session_id, inv.session_id);
+    }
+
+    /// Both sides know the bootstrap node only by its id and its relay.
+    #[tokio::test]
+    async fn two_nodes_pair_through_a_bootstrap_node_known_by_its_relay() {
+        use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0)));
+        let relay = Server::spawn(config).await.unwrap();
+        let url = format!("http://{}", relay.http_addr().unwrap());
+        let cfg = LiveNodeConfig {
+            bind_v4: Some(std::net::Ipv4Addr::LOCALHOST),
+            relays: vec![url.clone()],
+            ..LiveNodeConfig::default()
+        };
+        let hub = LiveRendezvousNode::spawn(cfg.clone()).await.unwrap();
+        let peer = format!("{}@{url}", hex::encode(hub.node_id()));
+        let with_hub = LiveNodeConfig {
+            bootstrap: vec![peer.parse().unwrap()],
+            ..cfg
+        };
+
+        let service = || {
+            DiscoveryService::new(
+                Arc::new(P2pandaNetRendezvous::on_demand(
+                    with_hub.clone(),
+                    Duration::from_secs(45),
+                )),
+                Argon2Params::TEST_FAST,
+            )
+        };
+        let (helper, mut sharer) = (service(), service());
+        let now = 1_700_000_000_000;
+        let inv = InvitationPayload::new(
+            encode_session_id(&[0x11; 16]),
+            [0x22; 32],
+            [0x33; 32],
+            [0x44; 32],
+            now,
+        );
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        helper.publish_invitation(&code, &inv).await.unwrap();
+        let (_, got) = sharer.resolve_code("7K3Q-9F2M", now).await.unwrap();
+        assert_eq!(got.session_id, inv.session_id);
     }
 
     /// Manual two-machine check; see `docs/internet-pairing.md`.
