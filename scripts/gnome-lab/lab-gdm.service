@@ -1,0 +1,10 @@
+[Unit]
+Description=Stand-in for GDM, so that GNOME Shell can lock the screen
+
+[Service]
+Type=dbus
+BusName=org.gnome.DisplayManager
+ExecStart=/usr/bin/python3 /usr/local/libexec/lab-stand-ins.py gdm
+
+[Install]
+WantedBy=multi-user.target

@@ -202,7 +202,33 @@ def answer_portal(share):
     desktop.answer(desktop.SHARE)
 
 
+def screen_saver(method, *args, check=True):
+    return run("gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver", "--object-path",
+               "/org/gnome/ScreenSaver", "--method", f"org.gnome.ScreenSaver.{method}", *args,
+               check=check)
+
+
+def lock_screen():
+    """What Super+L does."""
+    screen_saver("Lock")
+    wait("the screen to lock", lambda: screen_saver("GetActive").startswith("(true"))
+
+
+def unlock_screen():
+    screen_saver("SetActive", "false")
+    wait("the screen to unlock", lambda: screen_saver("GetActive").startswith("(false"))
+
+
+def dialog_open():
+    """Whether the dialog of the portal is open, also behind a lock screen."""
+    return desktop.dialog() is not None
+
+
 def start_session(*monitors):
+    # Before anything can start the portal, which looks for it only once.
+    OUT.mkdir(exist_ok=True)
+    start("session-manager", "python3", str(desktop.HERE / "stand_ins.py"), "session-manager")
+    run("gdbus", "wait", "--session", "--timeout", "10", "org.gnome.SessionManager")
     desktop.start_session(*monitors)
     # What a screen reader does to make programs describe their widgets.
     run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
@@ -241,7 +267,8 @@ def kill_app():
 
 
 def stop():
-    """Close the app and the target, whatever state they are in."""
+    """Close the app and the target and unlock the screen, whatever state they are in."""
+    screen_saver("SetActive", "false", check=False)
     run("systemctl", "--user", "stop", "lab-app", "lab-target", check=False)
     run("flatpak", "kill", APP, check=False)
     wait("the app to close", lambda: not window(APP_PROGRAM))
@@ -262,9 +289,9 @@ def succeeds(*cmd):
 
 
 CALLS = {f.__name__: f for f in (
-    answer_portal, can_press, click_and_type_in_viewer, command_output, enter, kill_app, launch, logs,
-    move_on_shared_screen, press, screenshot, sees, show_page, show_target, start_session, stop, succeeds,
-    target_events, tree,
+    answer_portal, can_press, click_and_type_in_viewer, command_output, dialog_open, enter,
+    kill_app, launch, lock_screen, logs, move_on_shared_screen, press, screenshot, sees, show_page,
+    show_target, start_session, stop, succeeds, target_events, tree, unlock_screen,
     viewer_colours, desktop.sharing)}
 
 

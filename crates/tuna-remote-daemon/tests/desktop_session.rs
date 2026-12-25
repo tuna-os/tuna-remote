@@ -378,6 +378,8 @@ async fn locking_the_screen_while_the_dialog_is_open_stops_the_wait() {
     );
     // Not asked again.
     assert_eq!(desktop.behaviour.dialogs_shown.load(Ordering::SeqCst), 1);
+    // Closing the session alone leaves GNOME's dialog on the screen.
+    assert_eq!(desktop.behaviour.dialogs_closed.load(Ordering::SeqCst), 1);
     session.revoke("screen locked").await.unwrap();
     assert_nothing_left(&desktop, &portal).await;
 }

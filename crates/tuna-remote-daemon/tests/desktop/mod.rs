@@ -33,6 +33,8 @@ pub struct Behaviour {
     /// Nobody answers the dialog.
     pub leave_dialog_open: AtomicBool,
     pub dialogs_shown: AtomicU32,
+    /// Dialogs that the client closed before anyone answered.
+    pub dialogs_closed: AtomicU32,
     /// Every screen sharing session that was created, also if it is gone now.
     pub created_sessions: Mutex<Vec<String>>,
     /// What the Inhibit portal reports; `None` when it says nothing.
@@ -369,7 +371,12 @@ impl RemoteDesktop {
     ) -> OwnedObjectPath {
         self.0.dialogs_shown.fetch_add(1, Ordering::SeqCst);
         if self.0.leave_dialog_open.load(Ordering::SeqCst) {
-            return path_for("request", &header, &options, "handle_token");
+            let request = path_for("request", &header, &options, "handle_token");
+            conn.object_server()
+                .at(&request, Request(self.0.clone()))
+                .await
+                .unwrap();
+            return request;
         }
         if self.0.user_cancels.load(Ordering::SeqCst) {
             return respond(conn, &header, &options, 1, HashMap::new()).await;
@@ -399,6 +406,16 @@ impl RemoteDesktop {
     #[zbus(property, name = "version")]
     async fn version(&self) -> u32 {
         2
+    }
+}
+
+/// The request behind a dialog that is still open.
+struct Request(Arc<Behaviour>);
+
+#[zbus::interface(name = "org.freedesktop.portal.Request")]
+impl Request {
+    fn close(&self) {
+        self.0.dialogs_closed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
