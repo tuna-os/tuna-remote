@@ -1,0 +1,23 @@
+[package]
+name = "tuna-remote-protocol-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tuna-remote-protocol = { path = "..", default-features = false }
+
+[[bin]]
+name = "wire_frames"
+path = "fuzz_targets/wire_frames.rs"
+test = false
+doc = false
+bench = false
+
+# Kept out of the root workspace: libFuzzer needs nightly Rust.
+[workspace]

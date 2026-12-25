@@ -65,6 +65,17 @@ code merges, not after.
     `gtk_ui::viewer_input_tests` runs with synthetic input under its own `Xvfb`.
     That test is skipped when `Xvfb` is not installed, but fails instead if `CI` is set.
 
+## Fuzzing
+
+`wire_frames` feeds arbitrary bytes to the two decoders of untrusted peer CBOR,
+`decode_control_frame` and `decode_video_frame`. It needs nightly Rust and
+`cargo-fuzz` (`cargo install cargo-fuzz --locked`). CI does not run it.
+From `crates/tuna-remote-protocol`:
+
+```sh
+cargo +nightly fuzz run wire_frames -- -runs=10000
+```
+
 ## PR merge checklist
 
 A PR may merge only when:
