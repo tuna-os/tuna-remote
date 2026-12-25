@@ -1,5 +1,5 @@
 # A GNOME desktop without a screen, and what is needed to build tuna-remote.
-FROM registry.fedoraproject.org/fedora:44
+FROM registry.fedoraproject.org/fedora:46
 
 # x264enc, the software encoder of the app, is only in RPM Fusion.
 RUN dnf -y install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-44.noarch.rpm \
