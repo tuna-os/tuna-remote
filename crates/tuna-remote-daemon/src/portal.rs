@@ -15,18 +15,19 @@ use std::time::Duration;
 use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy, SessionState};
 use ashpd::desktop::notification::{Notification, NotificationProxy};
 use ashpd::desktop::remote_desktop::{
-    ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
+    ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, SelectedDevices,
 };
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
 };
-use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
+use ashpd::desktop::{CreateSessionOptions, PersistMode, Response, ResponseError, Session};
 use futures_util::StreamExt;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::{watch, Mutex, Notify};
 use tracing::debug;
 use tuna_remote_protocol::InputEvent;
+use zbus::{ObjectPath, Variant};
 
 use crate::eis_input::{EisInput, InputGrant};
 
@@ -170,6 +171,7 @@ impl Drop for AbortOnDrop {
 }
 
 const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 const SESSION_INTERFACE: &str = "org.freedesktop.portal.Session";
 
 /// How long the desktop may take to finish closing a session.
@@ -401,6 +403,69 @@ async fn confirm_session_gone(conn: &zbus::Connection, path: &str) -> Result<(),
     }
 }
 
+/// `RemoteDesktop.Start`: shows the dialog and waits for the answer. A person gives it, so
+/// there is no time limit. But nobody can answer on a locked screen, so locking closes the
+/// request, and with it the dialog; closing the session would leave the dialog open. The call
+/// is made here because ashpd hands out a request only once it is answered.
+async fn start_unless_locked(
+    conn: &zbus::Connection,
+    session: &str,
+    parent: &str,
+    screen: &mut ScreenLock,
+) -> Result<SelectedDevices, PortalError> {
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    let token = format!("tuna_start_{}", REQUESTS.fetch_add(1, Ordering::Relaxed));
+    let failed = |e: zbus::Error| classify_ashpd_error(e.into());
+
+    let sender = conn
+        .unique_name()
+        .ok_or_else(|| PortalError::Failed("not connected to a message bus".into()))?
+        .trim_start_matches(':')
+        .replace('.', "_");
+    let request = zbus::Proxy::new(
+        conn,
+        PORTAL_BUS_NAME,
+        format!("{PORTAL_OBJECT_PATH}/request/{sender}/{token}"),
+        "org.freedesktop.portal.Request",
+    )
+    .await
+    .map_err(failed)?;
+    // Subscribe first: the answer can arrive before the call returns.
+    let mut responses = request.receive_signal("Response").await.map_err(failed)?;
+
+    let answer = async {
+        let session = ObjectPath::try_from(session).map_err(failed)?;
+        let options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some("org.freedesktop.portal.RemoteDesktop"),
+            "Start",
+            &(session, parent, options),
+        )
+        .await
+        .map_err(failed)?;
+        let response = responses
+            .next()
+            .await
+            .ok_or_else(|| PortalError::Failed("the portal did not answer".into()))?;
+        match response.body().deserialize().map_err(failed)? {
+            Response::Ok(devices) => Ok(devices),
+            Response::Err(e) => Err(classify_ashpd_error(e.into())),
+        }
+    };
+    tokio::select! {
+        biased;
+        () = screen.locked() => {}
+        answer = answer => return answer,
+    }
+    let close = request.call_method("Close", &());
+    if !matches!(tokio::time::timeout(EXTRAS_TIMEOUT, close).await, Ok(Ok(_))) {
+        debug!("could not close the portal dialog on the locked screen");
+    }
+    Err(PortalError::ScreenLocked)
+}
+
 fn classify_ashpd_error(err: ashpd::Error) -> PortalError {
     // Not the text: "access denied" from the bus is not an answer from the user.
     if matches!(
@@ -488,18 +553,15 @@ impl PortalBackend for AshpdPortalBackend {
                 .filter(|s| !s.is_empty())
                 .map(|s| ashpd::WindowIdentifier::from_xdg_foreign_exported(s.to_owned()));
 
-            // A person answers the dialog, so there is no time limit. But nobody can answer
-            // it on a locked screen.
-            let started = tokio::select! {
-                biased;
-                () = screen.locked() => return Err(PortalError::ScreenLocked),
-                started = rd.start(&session, win_id.as_ref(), StartOptions::default()) => started,
-            };
+            let parent = win_id.as_ref().map(ToString::to_string);
+            let started = start_unless_locked(
+                &conn,
+                &session_handle,
+                parent.as_deref().unwrap_or_default(),
+                &mut screen,
+            )
+            .await?;
             drop(screen);
-            let started = started
-                .map_err(classify_ashpd_error)?
-                .response()
-                .map_err(classify_ashpd_error)?;
 
             let pw_fd = sc
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
