@@ -99,5 +99,83 @@ class Connecting(unittest.TestCase):
             self.connect(*[self.failure] * 3)
 
 
+class LockingDesktop:
+    """A sharer whose screen can lock, and a helper who gets nothing."""
+    wait_to_see = lab.Desktop.wait_to_see
+    name = "fake"
+
+    def __init__(self, flaw=None):
+        self.flaw, self.locked, self.dialog, self.message, self.calls = flaw, False, False, None, []
+
+    def refuse(self):
+        self.message = "Your screen is locked. Unlock your screen before sharing it with a helper."
+        self.dialog = self.flaw == "dialog stays"
+
+    def lock_screen(self):
+        self.calls.append("lock")
+        self.locked = True
+        if self.dialog:
+            self.refuse()
+
+    def unlock_screen(self):
+        self.calls.append("unlock")
+        self.locked = False
+        self.dialog = self.dialog or self.flaw == "retry"
+
+    def press(self, name):
+        self.calls.append(name)
+        if name != "Allow View-Only":
+            return
+        if self.locked and self.flaw != "dialog opens":
+            self.refuse()
+            return
+        if self.locked:  # The flaw: the message, and a dialog all the same.
+            self.refuse()
+        self.dialog = True
+
+    def dialog_open(self):
+        return self.dialog
+
+    def sees(self, pattern):
+        found = self.message and re.search(pattern, self.message)
+        return found and found.group(0)
+
+    def sharing(self):
+        return self.flaw == "shares"
+
+    def can_press(self, _name):
+        return False
+
+    def viewer_colours(self):
+        return []
+
+
+class LockedScreen(unittest.TestCase):
+    scenarios = (lab.locked_before_consent, lab.locked_during_dialog)
+
+    def run_scenario(self, scenario, sharer):
+        clock = iter(range(10_000))
+        with mock.patch.multiple(lab.time, sleep=lambda _s: None, monotonic=lambda: next(clock)), \
+                mock.patch.object(lab, "step"), mock.patch.object(lab, "connect"):
+            scenario(LockingDesktop(), sharer, "bootstrap")
+
+    def test_the_screen_is_locked_at_the_right_time(self):
+        for scenario, order in zip(self.scenarios, (["lock", "Allow View-Only", "unlock"],
+                                                    ["Allow View-Only", "lock", "unlock"])):
+            with self.subTest(scenario.__name__):
+                sharer = LockingDesktop()
+                self.run_scenario(scenario, sharer)
+                self.assertEqual(sharer.calls, order)
+
+    def test_sharing_a_dialog_or_a_retry_fails(self):
+        for scenario in self.scenarios:
+            for flaw in ("shares", "retry"):
+                with self.subTest(scenario.__name__, flaw=flaw), self.assertRaises(AssertionError):
+                    self.run_scenario(scenario, LockingDesktop(flaw))
+        for scenario, flaw in zip(self.scenarios, ("dialog opens", "dialog stays")):
+            with self.subTest(scenario.__name__, flaw=flaw), self.assertRaises(AssertionError):
+                self.run_scenario(scenario, LockingDesktop(flaw))
+
+
 if __name__ == "__main__":
     unittest.main()

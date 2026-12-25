@@ -44,8 +44,8 @@ After each session the shell must stop showing its sharing indicator. The
 workflow `gnome-lab` runs this on pull requests that touch the desktop code, and weekly.
 
 It does **not** cover the GTK app and its dialogs or the Flatpak sandbox (the
-next lane does), a helper on another computer, hardware video encoders, a locked screen, or other
-GNOME versions. For those, use [manual-attended-flow.md](manual-attended-flow.md).
+next lane does), a helper on another computer, hardware video encoders, a locked screen (the
+next lane does), or other GNOME versions. For those, use [manual-attended-flow.md](manual-attended-flow.md).
 
 ## Two-Flatpak lane
 
@@ -66,10 +66,21 @@ real portal dialog.
 | Full session | The code pairs the two apps. After both consents the helper's viewer shows the four colours of a window on the shared screen, each in its place. A click and a key before control do not arrive. After **Allow Control** they arrive once, in the right place. **End & Revoke Session** ends the sharing indicator and the helper's session |
 | Portal dialog cancelled | Nothing is shared, and the helper reads that sharing was declined |
 | Sharer killed during control (`flatpak kill`) | The sharing indicator goes away, and the helper loses the session |
+| Screen locked before **Allow View-Only** | The sharer shows the locked-screen message. No portal dialog opens, nothing is shared, and unlocking brings no second try |
+| Screen locked while the portal dialog is open | The same message. The dialog closes, nothing is shared, and unlocking brings no second try |
 
 The workflow `flatpak-lab` runs this on pull requests that touch the app, the
 desktop code, the manifest or the lab, and weekly. Logs and screenshots are in
 its artifact `flatpak-lab-logs`.
+
+**Locking the screen:** the lab locks GNOME's own lock screen, as `Super+L`
+does, and the real portal reports it to the app. A container has neither GDM nor
+gnome-session, so `scripts/gnome-lab/stand_ins.py` supplies the two things that
+GNOME looks for: GDM's version, without which GNOME Shell has no lock screen,
+and the name `org.gnome.SessionManager`, without which the portal does not ask
+GNOME's screen saver. Unlocking needs no password. In the first locked-screen
+scenario, **Allow View-Only** is pressed through the accessibility bus, behind
+the lock screen, so the outcome does not depend on timing.
 
 **Video in the sandbox:** without a GPU, the app encodes with `x264enc` and
 decodes with `avdec_h264`. The GNOME 51 runtime itself has neither, and no
@@ -96,7 +107,7 @@ It does **not** cover:
 - two computers, or two separate home networks (both containers are on one machine)
 - forced use of a relay: the containers can reach each other directly
 - hardware video encoders and decoders
-- a real lock screen
+- unlocking with a password, and a lock screen with real GDM and gnome-session
 - VM timing
 - GNOME versions other than the one in the lab image
 
@@ -130,7 +141,7 @@ asserts `relay_used == false`. Peers connect directly over local QUIC.
 |---|---|---|
 | Harness design written down, with alternatives | Covered | This document |
 | Full two-guest session with per-step assertions (frames, input) | Partially covered | `full_attended_two_daemon_session_with_three_point_consent_and_revoke` (`cargo test --workspace`, job `fmt, clippy & test`). Two daemons in one process; portal consent, frames and input come from `MockPortalBackend`. The headless GNOME lane covers those three against a live portal with one side only; the two-Flatpak lane covers them with both. |
-| Failure cases (denied consent, locked screen, failed revoke) | Partially covered | `portal_denied_fails_loudly_and_never_opens_session`, `locked_screen_fails_loudly_and_never_opens_session`, `fault_injected_portal_failure_during_revoke_drops_connection_keys_and_fails_loudly` (mock portal). `a_locked_screen_is_reported_without_showing_the_dialog` and `locking_the_screen_while_the_dialog_is_open_stops_the_wait` run the real portal backend against a simulated desktop. A real GNOME lock screen is not covered. |
+| Failure cases (denied consent, locked screen, failed revoke) | Partially covered | `portal_denied_fails_loudly_and_never_opens_session`, `locked_screen_fails_loudly_and_never_opens_session`, `fault_injected_portal_failure_during_revoke_drops_connection_keys_and_fails_loudly` (mock portal). `a_locked_screen_is_reported_without_showing_the_dialog` and `locking_the_screen_while_the_dialog_is_open_stops_the_wait` run the real portal backend against a simulated desktop. The two-Flatpak lane locks a real GNOME screen before consent and while the dialog is open. |
 | Kill daemon mid-revoke, nothing survives | Covered for the portal | `drop_mid_revoke_leaves_no_active_portal_or_control` aborts the revoke task inside the test process and checks the mock portal and QUIC channel are closed. The headless GNOME lane kills a separate process in the middle of a revoke and checks that the desktop ends the session. |
 | Harness runs in CI | Covered (headless suite only) | Job `fmt, clippy & test` in `.github/workflows/ci.yml` |
 | Flatpak build, plus portal-mediated session between two sandboxed instances | Covered (headless, one machine) | Build and install: jobs `flatpak (x86_64)` and `verify & capture screenshots/video`, which run a single-instance Xvfb UI smoke test. Session between two sandboxed instances: workflow `flatpak-lab`. |

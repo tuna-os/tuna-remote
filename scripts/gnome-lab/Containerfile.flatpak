@@ -8,3 +8,9 @@ RUN dnf -y install --setopt=install_weak_deps=False at-spi2-core flatpak && dnf 
 # this file there are no parental controls to ask for, as on a desktop where they are not
 # installed. They are not part of the Flatpak sandbox or of its permissions.
 RUN rm /usr/share/accountsservice/interfaces/com.endlessm.ParentalControls.AppFilter.xml
+
+# For the locked-screen scenarios, see `stand_ins.py`.
+COPY stand_ins.py /usr/local/libexec/lab-stand-ins.py
+COPY lab-gdm.conf /etc/dbus-1/system.d/
+COPY lab-gdm.service /etc/systemd/system/
+RUN systemctl enable lab-gdm

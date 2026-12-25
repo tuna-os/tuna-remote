@@ -25,6 +25,7 @@ CONNECT_FAILED = r"(?i).*(did not work|failed|error|not the one).*"
 REQUEST_CONTROL = "Request Mouse & Keyboard Control"
 REVOKE = "End & Revoke Session"
 END = "End Session"
+LOCKED = r"Your screen is locked\. Unlock your screen before sharing it with a helper\."
 
 # The quarters of the target window (`target.py`), and how far video coding may move a colour.
 COLOURS = [(0xC0, 0x20, 0x20), (0x20, 0xA0, 0x20), (0x20, 0x40, 0xC0), (0xE0, 0xC0, 0x20)]
@@ -222,6 +223,37 @@ def killed_sharer(helper, sharer, bootstrap):
     assert_over(helper, sharer)
 
 
+def assert_refused_for_lock(helper, sharer):
+    """Nothing was shared while locked, and unlocking does not bring a second try."""
+    assert sharer.sharing() is False, "shared a locked screen"
+    sharer.unlock_screen()
+    time.sleep(5)  # Nothing to wait for: it must not happen.
+    assert not sharer.dialog_open(), "a portal dialog after unlocking"
+    assert sharer.sees(LOCKED), "the locked-screen message is gone"
+    assert_over(helper, sharer)
+    step("locked screen: the sharer said so, shared nothing and did not try again")
+
+
+def locked_before_consent(helper, sharer, bootstrap):
+    connect(helper, sharer, bootstrap)
+    sharer.lock_screen()
+    # Pressed as a screen reader does it, which works behind the lock screen.
+    sharer.press("Allow View-Only")
+    sharer.wait_to_see(LOCKED)
+    assert not sharer.dialog_open(), "the portal dialog opened on a locked screen"
+    assert_refused_for_lock(helper, sharer)
+
+
+def locked_during_dialog(helper, sharer, bootstrap):
+    connect(helper, sharer, bootstrap)
+    sharer.press("Allow View-Only")
+    wait("the portal dialog", sharer.dialog_open)
+    sharer.lock_screen()
+    sharer.wait_to_see(LOCKED)
+    wait("the portal dialog to close", lambda: not sharer.dialog_open())
+    assert_refused_for_lock(helper, sharer)
+
+
 def check_sandbox(desktop):
     """What was installed: its permissions, and the video elements that it can use."""
     shown = desktop.command_output("flatpak", "info", "--show-permissions", APP)
@@ -279,7 +311,8 @@ def main():
     attempt("desktops", desktops)
     if not failed:
         attempt("sandbox", sandbox)
-        for scenario in (full_session, cancelled_portal_dialog, killed_sharer):
+        for scenario in (full_session, cancelled_portal_dialog, killed_sharer,
+                         locked_before_consent, locked_during_dialog):
             attempt(scenario.__name__, lambda: scenario(helper, sharer, bootstrap))
             for desktop in both:
                 try:
