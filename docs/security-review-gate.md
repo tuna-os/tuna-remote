@@ -32,17 +32,32 @@ an image. The first release that can satisfy the gate is a later tag.
 
 ### Before the review starts
 
-Two methods have no caller outside their own module and its tests (checked with
-`grep` over `crates/` on 2026-12-22):
+**Decision (2026-12-25, on the maintainer's behalf):** the v1 live session flow
+does not use these two methods:
 
 - `LiveRendezvousNode::setup_channel`
   (`crates/tuna-remote-protocol/src/p2panda_boundary/live.rs`)
 - `LocalAuditStore::sync_session_record`
-  (`crates/tuna-remote-daemon/src/audit.rs`)
+  (`crates/tuna-remote-daemon/src/audit.rs`), and the
+  `LiveRendezvousNode::sync_session_record` it calls (in `live.rs`)
 
-Settle whether the MVP needs them in the live session flow before picking the
-commit to review. Wiring them in later changes code after the reviewed commit,
-which invalidates the sign-off.
+Both sides exchange the session record over the authenticated control stream as
+events happen (see the
+[session record section](protocol-sketch.md#2-session-record-schema) of the
+protocol sketch). A `grep` over `crates/` on 2026-12-25 found no caller of
+either method outside its own module, the thin daemon wrapper and tests.
+
+- **The code stays for now.** It is compiled into the crates, so the reviewer
+  records whether any of it is reachable from a running app or from a peer, and
+  reviews it if it is.
+- **Wiring either method into the app after the reviewed commit needs a new
+  review.**
+
+Before the reviewed commit is picked:
+
+- pull requests #83, #84, #86 and #87 must be merged or closed, because they
+  change code and would void the sign-off;
+- the version bump must already be in (see [Enforcement](#enforcement)).
 
 ## Mandatory review scope
 
