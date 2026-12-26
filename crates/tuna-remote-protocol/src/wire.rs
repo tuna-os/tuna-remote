@@ -241,6 +241,10 @@ mod tests {
             Err(WireError::Codec(_))
         ));
         assert!(matches!(
+            decode_handshake_frame(&vec![0u8; MAX_CONTROL_FRAME_BYTES]),
+            Err(WireError::Codec(_))
+        ));
+        assert!(matches!(
             decode_handshake_frame(&vec![0u8; MAX_CONTROL_FRAME_BYTES + 1]),
             Err(WireError::FrameTooLarge { .. })
         ));
