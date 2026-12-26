@@ -67,13 +67,16 @@ code merges, not after.
 
 ## Fuzzing
 
-`wire_frames` feeds arbitrary bytes to the two decoders of untrusted peer CBOR,
-`decode_control_frame` and `decode_video_frame`. It needs nightly Rust and
-`cargo-fuzz` (`cargo install cargo-fuzz --locked`). CI does not run it.
-From `crates/tuna-remote-protocol`:
+`wire_frames` feeds arbitrary bytes to two decoders of untrusted peer CBOR,
+`decode_control_frame` and `decode_video_frame`. `handshake_proof` feeds them to
+`decode_handshake_frame`, which reads what a peer sends before it has proven that
+it knows the session key. Both need nightly Rust and `cargo-fuzz`
+(`cargo install cargo-fuzz --locked`). CI does not run them. From
+`crates/tuna-remote-protocol`:
 
 ```sh
 cargo +nightly fuzz run wire_frames -- -runs=10000
+cargo +nightly fuzz run handshake_proof -- -runs=10000
 ```
 
 ## PR merge checklist
