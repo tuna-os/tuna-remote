@@ -19,5 +19,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "handshake_proof"
+path = "fuzz_targets/handshake_proof.rs"
+test = false
+doc = false
+bench = false
+
 # Kept out of the root workspace: libFuzzer needs nightly Rust.
 [workspace]

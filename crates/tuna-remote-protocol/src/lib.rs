@@ -31,8 +31,8 @@ pub use record::{
 pub use signaling::{InMemoryGossip, SetupGossip, SetupMessage};
 pub use state::{ConsentTriad, SessionState, SessionStateMachine, StateError};
 pub use wire::{
-    decode_control_frame, decode_video_frame, encode_control_frame, encode_video_frame,
-    ControlMessage, HandshakeProofFrame, InputEvent, VideoFramePacket, WireError,
-    DEFAULT_PUBLIC_RELAYS, MAX_CHAT_TEXT_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES,
-    RELAY_CONSENT_NOTICE, TUNA_REMOTE_ALPN, V1_LIMITS_NOTICE,
+    decode_control_frame, decode_handshake_frame, decode_video_frame, encode_control_frame,
+    encode_video_frame, ControlMessage, HandshakeProofFrame, InputEvent, VideoFramePacket,
+    WireError, DEFAULT_PUBLIC_RELAYS, MAX_CHAT_TEXT_BYTES, MAX_CONTROL_FRAME_BYTES,
+    MAX_VIDEO_FRAME_BYTES, RELAY_CONSENT_NOTICE, TUNA_REMOTE_ALPN, V1_LIMITS_NOTICE,
 };

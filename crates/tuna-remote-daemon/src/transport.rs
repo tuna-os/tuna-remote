@@ -18,10 +18,11 @@ use thiserror::Error;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tuna_remote_protocol::{
-    compute_session_proof, decode_control_frame, decode_video_frame, encode_control_frame,
-    encode_video_frame, verify_session_proof, ControlMessage, HandshakeProofFrame, PeerRole,
-    VideoFramePacket, DEFAULT_PUBLIC_RELAYS, MAX_CONTROL_FRAME_BYTES,
-    MAX_FAILED_ATTEMPTS_PER_TOPIC, MAX_VIDEO_FRAME_BYTES, TUNA_REMOTE_ALPN,
+    compute_session_proof, decode_control_frame, decode_handshake_frame, decode_video_frame,
+    encode_control_frame, encode_video_frame, verify_session_proof, ControlMessage,
+    HandshakeProofFrame, PeerRole, VideoFramePacket, DEFAULT_PUBLIC_RELAYS,
+    MAX_CONTROL_FRAME_BYTES, MAX_FAILED_ATTEMPTS_PER_TOPIC, MAX_VIDEO_FRAME_BYTES,
+    TUNA_REMOTE_ALPN,
 };
 use zeroize::Zeroizing;
 
@@ -94,8 +95,7 @@ impl HelperSide {
             .await
             .map_err(|e| TransportError::StreamIo(e.to_string()))?;
 
-        let peer_frame: HandshakeProofFrame =
-            read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
+        let peer_frame = read_handshake_frame(&mut recv).await?;
         if peer_frame.version != 1 || peer_frame.session_id != self.session_id {
             conn.close(1u32.into(), b"session mismatch");
             return Err(TransportError::OtherSession);
@@ -238,8 +238,7 @@ impl SessionEndpoint {
         };
         write_cbor_framed(&mut send, &frame, MAX_CONTROL_FRAME_BYTES).await?;
 
-        let peer_frame: HandshakeProofFrame =
-            read_cbor_framed(&mut recv, MAX_CONTROL_FRAME_BYTES).await?;
+        let peer_frame = read_handshake_frame(&mut recv).await?;
         if peer_frame.session_id != session_id
             || peer_frame.sender_endpoint != expected_helper_endpoint
             || *conn.remote_id().as_bytes() != expected_helper_endpoint
@@ -645,12 +644,11 @@ async fn write_cbor_framed<T: serde::Serialize>(
     write_length_prefixed(stream, &buf, max_len).await
 }
 
-async fn read_cbor_framed<T: serde::de::DeserializeOwned>(
+async fn read_handshake_frame(
     stream: &mut RecvStream,
-    max_len: usize,
-) -> Result<T, TransportError> {
-    let bytes = read_length_prefixed(stream, max_len).await?;
-    ciborium::de::from_reader(bytes.as_slice()).map_err(|e| TransportError::StreamIo(e.to_string()))
+) -> Result<HandshakeProofFrame, TransportError> {
+    let bytes = read_length_prefixed(stream, MAX_CONTROL_FRAME_BYTES).await?;
+    decode_handshake_frame(&bytes).map_err(|e| TransportError::StreamIo(e.to_string()))
 }
 
 async fn write_length_prefixed(

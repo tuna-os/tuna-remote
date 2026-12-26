@@ -138,6 +138,17 @@ pub struct VideoFramePacket {
     pub h264_au: Vec<u8>,
 }
 
+/// Decode a `HandshakeProofFrame` from the bytes of a peer that has not proven anything yet.
+pub fn decode_handshake_frame(bytes: &[u8]) -> Result<HandshakeProofFrame, WireError> {
+    if bytes.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge {
+            len: bytes.len(),
+            max: MAX_CONTROL_FRAME_BYTES,
+        });
+    }
+    ciborium::de::from_reader(bytes).map_err(|e| WireError::Codec(e.to_string()))
+}
+
 /// Encode a `ControlMessage` with hard size bounds.
 pub fn encode_control_frame(msg: &ControlMessage) -> Result<Vec<u8>, WireError> {
     let mut buf = Vec::new();
@@ -207,6 +218,34 @@ mod tests {
         let oversized_video = vec![0u8; MAX_VIDEO_FRAME_BYTES + 2048];
         assert!(matches!(
             decode_video_frame(&oversized_video),
+            Err(WireError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn handshake_frame_decoder_is_bounded_and_rejects_malformed_input() {
+        let frame = HandshakeProofFrame {
+            version: 1,
+            session_id: "sr-WIRE01".into(),
+            sender_endpoint: [1; 32],
+            sender_identity: [2; 32],
+            sender_x25519: [3; 32],
+            proof: [4; 32],
+        };
+        let mut encoded = Vec::new();
+        ciborium::ser::into_writer(&frame, &mut encoded).unwrap();
+        assert_eq!(decode_handshake_frame(&encoded).unwrap(), frame);
+
+        assert!(matches!(
+            decode_handshake_frame(&encoded[..encoded.len() - 1]),
+            Err(WireError::Codec(_))
+        ));
+        assert!(matches!(
+            decode_handshake_frame(&vec![0u8; MAX_CONTROL_FRAME_BYTES]),
+            Err(WireError::Codec(_))
+        ));
+        assert!(matches!(
+            decode_handshake_frame(&vec![0u8; MAX_CONTROL_FRAME_BYTES + 1]),
             Err(WireError::FrameTooLarge { .. })
         ));
     }
