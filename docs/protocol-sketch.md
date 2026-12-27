@@ -74,7 +74,8 @@ two topics.
 The Argon2id parameters are a starting point, not a benchmark: they
 must be re-tuned on the slowest hardware Tuna ships (a ten-year-old
 laptop must derive the keys in well under a second) and recorded here
-when measured. The point of the KDF is to make offline guessing of the
+when measured (see Q2 under open questions for the CI-runner reference
+timing). The point of the KDF is to make offline guessing of the
 code expensive for a peer that sees the topic hash or the invitation blob; the point of the short
 expiry and the attempt cap is to make online guessing useless.
 
@@ -324,6 +325,20 @@ daemon is in and what the user sees.
    The `argon2-bench` workflow (manual dispatch) gives a CI-runner
    reference number; that number does not stand in for the slowest
    shipped laptop.
+   **CI-runner reference** (report-only `argon2-bench` workflow on main,
+   commit 3cc6eae, GitHub Actions run 52131787526, ubuntu-26.04
+   GitHub-hosted runner, release build, 5 runs):
+
+   | Params | min | median | max |
+   |---|---|---|---|
+   | `DEFAULT_MVP` (m=65536 KiB, t=3, p=4) | 96.3 ms | 98.5 ms | 99.0 ms |
+   | `LOW_SPEC_FALLBACK` (m=32768 KiB, t=3, p=2) | 45.2 ms | 45.3 ms | 46.0 ms |
+
+   This is a CI-runner number only. It does not stand in for the
+   measurement on the slowest shipped laptop, and #19 stays open until
+   that measurement is posted. `DEFAULT_MVP` keeps its place unless the
+   slowest shipped laptop's median is over 400 ms, about 4x the
+   CI-runner median.
    If the `DEFAULT_MVP` median is over 400 ms, a follow-up switches
    `DEFAULT_MVP` to `LOW_SPEC_FALLBACK` and updates these docs and the
    pinned test vectors.
