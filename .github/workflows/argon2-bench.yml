@@ -1,0 +1,40 @@
+name: argon2-bench
+
+# Report-only: prints the release-mode Argon2id timings of the CI runner to
+# the job summary (Q2, #19). It never fails on a FAIL verdict and does not
+# stand in for a measurement on the slowest shipped laptop.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  bench:
+    name: Argon2id release benchmark
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Run argon2_bench and report to the job summary
+        run: |
+          cargo build --release -p tuna-remote-protocol --example argon2_bench
+          status=0
+          cargo run --release -p tuna-remote-protocol --example argon2_bench \
+            > argon2-bench.txt 2>&1 || status=$?
+          {
+            echo '## Argon2id benchmark (CI runner)'
+            echo
+            echo "- nproc: $(nproc)"
+            echo "- CPU: $(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n1)"
+            echo "- exit status: $status"
+            echo
+            echo '```'
+            cat argon2-bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat argon2-bench.txt

@@ -321,6 +321,9 @@ daemon is in and what the user sees.
    To measure, run on the slowest target hardware (or a VM/hardware
    run) and post the output on #19:
    `cargo run --release -p tuna-remote-protocol --example argon2_bench`.
+   The `argon2-bench` workflow (manual dispatch) gives a CI-runner
+   reference number; that number does not stand in for the slowest
+   shipped laptop.
    If the `DEFAULT_MVP` median is over 400 ms, a follow-up switches
    `DEFAULT_MVP` to `LOW_SPEC_FALLBACK` and updates these docs and the
    pinned test vectors.
