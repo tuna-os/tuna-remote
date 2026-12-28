@@ -897,4 +897,258 @@ mod tests {
             Err(RecordVerifyError::KeyDiscarded)
         ));
     }
+
+    // ---- Mutation-testing pins (issue #104) ----
+
+    fn control_payload(sid: &str) -> SessionEventPayload {
+        SessionEventPayload::ControlRequested {
+            session_id: sid.to_owned(),
+        }
+    }
+
+    #[test]
+    fn event_type_names_are_the_wire_names() {
+        let all = [
+            (SessionEventType::CodeIssued, "code.issued"),
+            (SessionEventType::DiscoveryCompleted, "discovery.completed"),
+            (SessionEventType::SessionOpened, "session.opened"),
+            (
+                SessionEventType::ConsentViewRequested,
+                "consent.view.requested",
+            ),
+            (SessionEventType::ConsentViewGranted, "consent.view.granted"),
+            (SessionEventType::ConsentViewDenied, "consent.view.denied"),
+            (SessionEventType::ControlRequested, "control.requested"),
+            (SessionEventType::ControlGranted, "control.granted"),
+            (SessionEventType::ControlDenied, "control.denied"),
+            (SessionEventType::ControlReleased, "control.released"),
+            (SessionEventType::ChatMessage, "chat.message"),
+            (SessionEventType::MediaStarted, "media.started"),
+            (SessionEventType::MediaStopped, "media.stopped"),
+            (SessionEventType::SessionEnded, "session.ended"),
+            (SessionEventType::SessionRevoked, "session.revoked"),
+        ];
+        for (ty, name) in all {
+            assert_eq!(ty.as_str(), name);
+            let cbor = ciborium::value::Value::serialized(&ty).unwrap();
+            assert_eq!(cbor, ciborium::value::Value::Text(name.to_owned()));
+        }
+    }
+
+    #[test]
+    fn canonical_cbor_sorts_map_keys_shortest_first_at_every_depth() {
+        #[derive(Serialize)]
+        struct Inner {
+            zz: u8,
+            a: u8,
+        }
+        #[derive(Serialize)]
+        struct Outer {
+            list: Vec<Inner>,
+            b: u8,
+        }
+        let bytes = encode_canonical_cbor(&Outer {
+            list: vec![Inner { zz: 2, a: 1 }],
+            b: 9,
+        })
+        .unwrap();
+        // {"b": 9, "list": [{"a": 1, "zz": 2}]}
+        assert_eq!(
+            bytes,
+            [
+                0xA2, 0x61, b'b', 0x09, 0x64, b'l', b'i', b's', b't', 0x81, 0xA2, 0x61, b'a', 0x01,
+                0x62, b'z', b'z', 0x02
+            ]
+        );
+    }
+
+    #[test]
+    fn event_bytes_and_hash_cover_the_signed_event() {
+        let (_, events) = sample_log();
+        let ev = &events[0];
+        let unsigned = ev.canonical_unsigned_bytes().unwrap();
+        let full = ev.canonical_bytes().unwrap();
+        assert!(unsigned.len() > 32 && full.len() > unsigned.len());
+        assert_ne!(unsigned, full);
+        assert_eq!(ev.event_hash().unwrap(), *blake3::hash(&full).as_bytes());
+        assert_ne!(ev.event_hash().unwrap(), events[1].event_hash().unwrap());
+        // The signature is not part of the unsigned body but is part of the hash.
+        let mut resigned = ev.clone();
+        resigned.sig[0] ^= 1;
+        assert_eq!(resigned.canonical_unsigned_bytes().unwrap(), unsigned);
+        assert_ne!(resigned.event_hash().unwrap(), ev.event_hash().unwrap());
+    }
+
+    #[test]
+    fn identity_key_exposes_its_real_public_key_and_signs_verifiably() {
+        let secret = [7u8; 32];
+        let key = SessionIdentityKey::from_bytes(secret);
+        let expected = SigningKey::from_bytes(&secret).verifying_key();
+        assert_eq!(key.public_bytes(), expected.to_bytes());
+        assert!(format!("{key:?}").contains(&hex::encode(expected.to_bytes())));
+        assert!(!format!("{key:?}").contains(&hex::encode(secret)));
+
+        let sig = key.sign(b"message");
+        assert_ne!(sig, [0u8; 64]);
+        assert_ne!(sig, [1u8; 64]);
+        expected
+            .verify(b"message", &Signature::from_bytes(&sig))
+            .unwrap();
+        assert!(expected
+            .verify(b"other", &Signature::from_bytes(&sig))
+            .is_err());
+
+        let a = SessionIdentityKey::generate();
+        let b = SessionIdentityKey::generate();
+        assert_ne!(a.public_bytes(), b.public_bytes());
+        assert_ne!(a.public_bytes(), [0; 32]);
+    }
+
+    #[test]
+    fn builder_tracks_sequence_unsent_events_and_author() {
+        let key = SessionIdentityKey::from_bytes([9; 32]);
+        let public = key.public_bytes();
+        let mut b = SessionLogBuilder::new("sr-B".into(), key);
+        assert_eq!(b.author_public_bytes(), public);
+        assert_eq!(b.next_seq(), 0);
+        assert!(b.take_unsent().is_empty());
+
+        let e0 = b.append(1, control_payload("sr-B")).unwrap();
+        assert_eq!((e0.seq, e0.prev, e0.author), (0, None, public));
+        assert_eq!(b.next_seq(), 1);
+        let e1 = b.append(2, control_payload("sr-B")).unwrap();
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e1.prev, Some(e0.event_hash().unwrap()));
+        assert_eq!(b.next_seq(), 2);
+
+        assert_eq!(b.take_unsent(), vec![e0, e1]);
+        assert!(b.take_unsent().is_empty());
+        let e2 = b.append(3, control_payload("sr-B")).unwrap();
+        assert_eq!(b.take_unsent(), vec![e2]);
+        assert!(!b.is_key_discarded());
+    }
+
+    #[test]
+    fn empty_portal_session_handle_is_prohibited() {
+        let mut b = SessionLogBuilder::new("sr-E".into(), SessionIdentityKey::generate());
+        let ev = b
+            .append(
+                1,
+                SessionEventPayload::ConsentViewGranted {
+                    session_id: "sr-E".into(),
+                    portal_session: String::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            verify_single_event(&ev),
+            Err(RecordVerifyError::RestoreTokenProhibited)
+        );
+    }
+
+    #[test]
+    fn first_event_of_an_author_must_start_the_chain() {
+        let sid = "sr-FIRST";
+        let mut b = SessionLogBuilder::new(sid.into(), SessionIdentityKey::from_bytes([5; 32]));
+        let e0 = b.append(1, control_payload(sid)).unwrap();
+        let e1 = b.append(2, control_payload(sid)).unwrap();
+        // Dropping the first event leaves seq 1 as an author's first event.
+        assert_eq!(
+            verify_event_chain(sid, std::slice::from_ref(&e1)),
+            Err(RecordVerifyError::SequenceMismatch {
+                expected: 0,
+                got: 1
+            })
+        );
+        // A first event that claims a predecessor is a broken chain.
+        let mut forged = e0.clone();
+        forged.prev = Some([1; 32]);
+        let key = SessionIdentityKey::from_bytes([5; 32]);
+        forged.sig = key
+            .sign(&forged.canonical_unsigned_bytes().unwrap())
+            .to_vec();
+        assert_eq!(
+            verify_event_chain(sid, &[forged]),
+            Err(RecordVerifyError::BrokenHashChain { seq: 0 })
+        );
+        // A repeated sequence number is a mismatch, a wrong prev a broken chain.
+        assert_eq!(
+            verify_event_chain(sid, &[e0.clone(), e0.clone()]),
+            Err(RecordVerifyError::SequenceMismatch {
+                expected: 1,
+                got: 0
+            })
+        );
+        let mut skewed = e1.clone();
+        skewed.prev = Some(e1.event_hash().unwrap());
+        skewed.sig = key
+            .sign(&skewed.canonical_unsigned_bytes().unwrap())
+            .to_vec();
+        assert_eq!(
+            verify_event_chain(sid, &[e0, skewed]),
+            Err(RecordVerifyError::BrokenHashChain { seq: 1 })
+        );
+    }
+
+    #[test]
+    fn compare_peer_logs_reports_who_is_behind_with_counts() {
+        let sid = "sr-CMP";
+        let mut a = SessionLogBuilder::new(sid.into(), SessionIdentityKey::from_bytes([1; 32]));
+        let a_events: Vec<_> = (0..3)
+            .map(|i| a.append(i, control_payload(sid)).unwrap())
+            .collect();
+        let mut b = SessionLogBuilder::new(sid.into(), SessionIdentityKey::from_bytes([2; 32]));
+        let b0 = b.append(9, control_payload(sid)).unwrap();
+        let author_a = a_events[0].author;
+        let author_b = b0.author;
+
+        assert_eq!(
+            compare_peer_logs(sid, &[], &[]).unwrap(),
+            LogComparison::InSync
+        );
+        assert_eq!(
+            compare_peer_logs(sid, &a_events[..1], &a_events[..3]).unwrap(),
+            LogComparison::LocalBehind {
+                author: author_a,
+                local_count: 1,
+                peer_count: 3
+            }
+        );
+        assert_eq!(
+            compare_peer_logs(sid, &a_events[..3], &a_events[..1]).unwrap(),
+            LogComparison::PeerBehind {
+                author: author_a,
+                local_count: 3,
+                peer_count: 1
+            }
+        );
+        // The peer has an author we have never seen, in both directions of emptiness.
+        assert_eq!(
+            compare_peer_logs(sid, &[], std::slice::from_ref(&b0)).unwrap(),
+            LogComparison::LocalBehind {
+                author: author_b,
+                local_count: 0,
+                peer_count: 1
+            }
+        );
+        let local = &a_events[..1];
+        let peer = [a_events[0].clone(), b0.clone()];
+        assert_eq!(
+            compare_peer_logs(sid, local, &peer).unwrap(),
+            LogComparison::LocalBehind {
+                author: author_b,
+                local_count: 0,
+                peer_count: 1
+            }
+        );
+        // We have an author the peer has not seen.
+        assert_eq!(
+            compare_peer_logs(sid, &peer, local).unwrap(),
+            LogComparison::PeerBehind {
+                author: author_b,
+                local_count: 1,
+                peer_count: 0
+            }
+        );
+    }
 }

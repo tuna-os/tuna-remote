@@ -247,4 +247,126 @@ mod tests {
         assert!(sm.mark_connected().is_err());
         assert_eq!(sm.end(false), SessionState::Ended { revoked: true });
     }
+
+    // ---- Mutation-testing pins (issue #104) ----
+
+    const ALL_STATES: [SessionState; 7] = [
+        SessionState::WaitingForSharer,
+        SessionState::Discovered,
+        SessionState::Connected,
+        SessionState::Viewing,
+        SessionState::Controlling,
+        SessionState::Ended { revoked: false },
+        SessionState::Ended { revoked: true },
+    ];
+
+    #[test]
+    fn every_transition_succeeds_only_from_its_source_states() {
+        use SessionState::*;
+        type Op = fn(&mut SessionStateMachine) -> Result<(), StateError>;
+        let ops: [(&str, Op, &[SessionState], SessionState); 5] = [
+            (
+                "mark_discovered",
+                SessionStateMachine::mark_discovered,
+                &[WaitingForSharer],
+                Discovered,
+            ),
+            (
+                "mark_connected",
+                SessionStateMachine::mark_connected,
+                &[WaitingForSharer, Discovered],
+                Connected,
+            ),
+            (
+                "grant_view",
+                SessionStateMachine::grant_view,
+                &[Connected],
+                Viewing,
+            ),
+            (
+                "grant_control",
+                SessionStateMachine::grant_control,
+                &[Viewing],
+                Controlling,
+            ),
+            (
+                "release_control",
+                SessionStateMachine::release_control,
+                &[Controlling],
+                Viewing,
+            ),
+        ];
+        for (name, op, from, to) in ops {
+            for start in ALL_STATES {
+                let mut sm = SessionStateMachine::new(start);
+                let result = op(&mut sm);
+                if from.contains(&start) {
+                    assert_eq!(result, Ok(()), "{name} from {start:?}");
+                    assert_eq!(sm.state(), to, "{name} from {start:?}");
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(StateError::InvalidTransition { from: start, to }),
+                        "{name} from {start:?}"
+                    );
+                    assert_eq!(sm.state(), start, "{name} must not move {start:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn state_predicates_are_exact_in_every_state() {
+        use SessionState::*;
+        for st in ALL_STATES {
+            let sm = SessionStateMachine::new(st);
+            assert_eq!(sm.state(), st);
+            assert_eq!(sm.is_ended(), matches!(st, Ended { .. }), "{st:?}");
+            assert_eq!(
+                sm.allows_media(),
+                matches!(st, Viewing | Controlling),
+                "{st:?}"
+            );
+            assert_eq!(sm.accepts_remote_input(), st == Controlling, "{st:?}");
+        }
+    }
+
+    #[test]
+    fn end_moves_a_live_session_to_ended_and_reports_it() {
+        for st in &ALL_STATES[..5] {
+            for revoked in [false, true] {
+                let mut sm = SessionStateMachine::new(*st);
+                assert_eq!(sm.end(revoked), SessionState::Ended { revoked });
+                assert_eq!(sm.state(), SessionState::Ended { revoked });
+                assert!(sm.is_ended());
+            }
+        }
+    }
+
+    #[test]
+    fn consent_gates_follow_their_truth_tables() {
+        for st in ALL_STATES {
+            for portal in [false, true] {
+                for group in [false, true] {
+                    let triad = ConsentTriad {
+                        portal_control_active: portal,
+                        group_control_granted: group,
+                        daemon_state: st,
+                    };
+                    assert_eq!(
+                        triad.is_control_allowed(),
+                        portal && group && st == SessionState::Controlling,
+                        "control {triad:?}"
+                    );
+                    assert_eq!(
+                        triad.is_view_allowed(portal, group),
+                        portal
+                            && group
+                            && matches!(st, SessionState::Viewing | SessionState::Controlling),
+                        "view {st:?} portal={portal} group={group}"
+                    );
+                }
+            }
+        }
+    }
 }

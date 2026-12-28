@@ -79,6 +79,32 @@ cargo +nightly fuzz run wire_frames -- -runs=10000
 cargo +nightly fuzz run handshake_proof -- -runs=10000
 ```
 
+## Mutation testing
+
+Line coverage does not show whether a test would notice a changed comparison or a
+flipped boundary. `cargo-mutants` rewrites the security-critical code of
+`tuna-remote-protocol` (`record.rs`, `pairing.rs`, `state.rs`, `wire.rs`) one
+operator at a time and reruns the tests. A mutant that no test fails on has
+"survived" and points at a missing assertion. CI does not run it. From the
+workspace root:
+
+```sh
+cargo install cargo-mutants --locked
+cargo mutants -p tuna-remote-protocol --in-place -- --lib -- --skip p2panda_boundary
+```
+
+The scope is set in `.cargo/mutants.toml`. It leaves out `src/p2panda_boundary*`
+and the `argon2_bench` example. The trailing arguments run only the unit tests of
+the four files, without the live networking tests, which keeps a full run to about
+half an hour on two cores. Tests use `Argon2Params::TEST_FAST`. The same command runs
+from the manual `mutation-testing` workflow in the Actions tab, which is not a
+required check.
+
+The run must report no surviving mutants. A mutant that cannot be killed, because
+it behaves identically to the original, goes into `exclude_re` in
+`.cargo/mutants.toml` with a comment giving the reason. Otherwise add a test that
+fails on it. Rerun this after changing the four files.
+
 ## PR merge checklist
 
 A PR may merge only when:
