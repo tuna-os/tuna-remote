@@ -321,4 +321,102 @@ mod tests {
             Err(WireError::Codec(_))
         ));
     }
+
+    // ---- Mutation-testing pins (issue #104) ----
+
+    #[test]
+    fn size_limits_are_pinned() {
+        assert_eq!(MAX_CONTROL_FRAME_BYTES, 65_536);
+        assert_eq!(MAX_VIDEO_FRAME_BYTES, 8_388_608);
+    }
+
+    /// A control message whose encoding is exactly `target` bytes long.
+    fn control_message_encoding_to(target: usize) -> ControlMessage {
+        let msg = |n: usize| ControlMessage::SessionEnd {
+            revoked: false,
+            reason: "x".repeat(n),
+        };
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(&msg(60_000), &mut out).unwrap();
+        let built = msg(target - (out.len() - 60_000));
+        out.clear();
+        ciborium::ser::into_writer(&built, &mut out).unwrap();
+        assert_eq!(out.len(), target);
+        built
+    }
+
+    #[test]
+    fn control_frame_size_limit_is_inclusive_on_encode_and_decode() {
+        let at_limit = control_message_encoding_to(MAX_CONTROL_FRAME_BYTES);
+        let encoded = encode_control_frame(&at_limit).unwrap();
+        assert_eq!(encoded.len(), MAX_CONTROL_FRAME_BYTES);
+        assert_eq!(decode_control_frame(&encoded).unwrap(), at_limit);
+
+        let over = control_message_encoding_to(MAX_CONTROL_FRAME_BYTES + 1);
+        assert_eq!(
+            encode_control_frame(&over),
+            Err(WireError::FrameTooLarge {
+                len: MAX_CONTROL_FRAME_BYTES + 1,
+                max: MAX_CONTROL_FRAME_BYTES
+            })
+        );
+
+        assert!(matches!(
+            decode_control_frame(&vec![0u8; MAX_CONTROL_FRAME_BYTES]),
+            Err(WireError::Codec(_))
+        ));
+        assert_eq!(
+            decode_control_frame(&vec![0u8; MAX_CONTROL_FRAME_BYTES + 1]),
+            Err(WireError::FrameTooLarge {
+                len: MAX_CONTROL_FRAME_BYTES + 1,
+                max: MAX_CONTROL_FRAME_BYTES
+            })
+        );
+        assert_eq!(
+            decode_handshake_frame(&vec![0u8; MAX_CONTROL_FRAME_BYTES + 1]),
+            Err(WireError::FrameTooLarge {
+                len: MAX_CONTROL_FRAME_BYTES + 1,
+                max: MAX_CONTROL_FRAME_BYTES
+            })
+        );
+    }
+
+    #[test]
+    fn video_frame_size_limits_are_inclusive_on_encode_and_decode() {
+        let pkt = |n: usize| VideoFramePacket {
+            seq: 1,
+            pts_us: 2,
+            width: 3,
+            height: 4,
+            keyframe: false,
+            h264_au: vec![0xAB; n],
+        };
+        // The largest access unit is accepted and round-trips.
+        let encoded = encode_video_frame(&pkt(MAX_VIDEO_FRAME_BYTES)).unwrap();
+        assert_eq!(
+            decode_video_frame(&encoded).unwrap(),
+            pkt(MAX_VIDEO_FRAME_BYTES)
+        );
+        assert_eq!(
+            encode_video_frame(&pkt(MAX_VIDEO_FRAME_BYTES + 1)),
+            Err(WireError::FrameTooLarge {
+                len: MAX_VIDEO_FRAME_BYTES + 1,
+                max: MAX_VIDEO_FRAME_BYTES
+            })
+        );
+
+        // The decoder allows 1 KiB of framing on top of the payload limit.
+        let limit = MAX_VIDEO_FRAME_BYTES + 1024;
+        assert!(matches!(
+            decode_video_frame(&vec![0u8; limit]),
+            Err(WireError::Codec(_))
+        ));
+        assert_eq!(
+            decode_video_frame(&vec![0u8; limit + 1]),
+            Err(WireError::FrameTooLarge {
+                len: limit + 1,
+                max: limit
+            })
+        );
+    }
 }

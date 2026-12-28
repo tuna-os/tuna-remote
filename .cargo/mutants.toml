@@ -1,0 +1,38 @@
+# cargo-mutants configuration for tuna-remote-protocol (issue #104).
+# Run from the workspace root: cargo mutants -p tuna-remote-protocol --in-place
+# See docs/testing.md, "Mutation testing".
+
+# Only the security-critical modules named in docs/testing.md.
+examine_globs = [
+    "crates/tuna-remote-protocol/src/record.rs",
+    "crates/tuna-remote-protocol/src/pairing.rs",
+    "crates/tuna-remote-protocol/src/state.rs",
+    "crates/tuna-remote-protocol/src/wire.rs",
+]
+
+# The p2panda boundary and the Argon2 benchmark example are out of scope.
+exclude_globs = [
+    "crates/tuna-remote-protocol/src/p2panda_boundary*",
+    "crates/tuna-remote-protocol/examples/**",
+]
+
+# Mutants that cannot be killed, one per entry, each with its reason.
+exclude_re = [
+    # Equivalent mutant: in `(val << 8) | u64::from(b)` the low 8 bits of `val << 8` are
+    # always zero, so `|` and `^` give identical results for every input.
+    'replace \| with \^ in PairingCode::from_entropy_bytes',
+    # The zeroize-on-drop of the session key cannot be observed: the crate forbids
+    # unsafe_code, so a test cannot read the memory of a dropped value, and Rust rejects
+    # an explicit call of Drop::drop.
+    'replace <impl Drop for InvitationPayload>::drop with \(\)',
+    # Same for the per-session Ed25519 secret, zeroized in SessionIdentityKey::drop.
+    'replace <impl Drop for SessionIdentityKey>::drop with \(\)',
+    # encode_video_frame re-checks the encoded size against MAX_VIDEO_FRAME_BYTES + 1024
+    # (wire.rs lines 186 and 189). The payload is already capped at MAX_VIDEO_FRAME_BYTES
+    # and the CBOR header of a VideoFramePacket is under 100 bytes, so this check cannot
+    # fire and every mutant that keeps it from firing is equivalent. The patterns name the
+    # line, so a shifted line makes the mutants show up again instead of staying hidden.
+    'wire\.rs:186:18: replace > with (==|>=) in encode_video_frame',
+    'wire\.rs:186:42: replace \+ with \* in encode_video_frame',
+    'wire\.rs:189:40: replace \+ with [-*] in encode_video_frame',
+]

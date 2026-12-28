@@ -752,4 +752,225 @@ mod tests {
             Err(PairingError::DecryptFailed)
         );
     }
+
+    // ---- Mutation-testing pins (issue #104) ----
+
+    #[test]
+    fn code_bytes_map_to_pinned_crockford_digits() {
+        let code = |b: [u8; 5]| PairingCode::from_entropy_bytes(b);
+        assert_eq!(code([0x12, 0x34, 0x56, 0x78, 0x9A]).as_str(), "28T5CY4T");
+        assert_eq!(code([0; 5]).as_str(), "00000000");
+        assert_eq!(code([0xFF; 5]).as_str(), "ZZZZZZZZ");
+        // The lowest and highest of the 40 bits land in the last and first digit.
+        assert_eq!(code([0, 0, 0, 0, 1]).as_str(), "00000001");
+        assert_eq!(code([0x80, 0, 0, 0, 0]).as_str(), "G0000000");
+    }
+
+    #[test]
+    fn session_ids_are_pinned_26_digit_crockford() {
+        assert_eq!(encode_session_id(&[0; 16]), "sr-00000000000000000000000000");
+        assert_eq!(
+            encode_session_id(&[0xFF; 16]),
+            "sr-7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+        );
+        let mut seq = [0u8; 16];
+        for (i, b) in seq.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        assert_eq!(encode_session_id(&seq), "sr-00041061050R3GG28A1C60T3GF");
+        assert_eq!(generate_session_id().len(), 3 + 26);
+    }
+
+    #[test]
+    fn benchmark_measures_a_real_derivation() {
+        assert!(benchmark_argon2id(Argon2Params::TEST_FAST).unwrap() > Duration::ZERO);
+    }
+
+    #[test]
+    fn debug_output_names_public_values_and_hides_secrets() {
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        let shown = format!("{code:?}");
+        assert!(
+            shown.contains("REDACTED") && !shown.contains("7K3Q"),
+            "{shown}"
+        );
+
+        let keys = derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap();
+        let shown = format!("{keys:?}");
+        assert!(shown.contains(&hex::encode(keys.topic)), "{shown}");
+        assert!(shown.contains("REDACTED"), "{shown}");
+        assert!(!shown.contains(&hex::encode(keys.enc_key)), "{shown}");
+
+        let inv = InvitationPayload::new("sr-DBG".into(), [0x11; 32], [0x22; 32], [0x33; 32], 5);
+        let shown = format!("{inv:?}");
+        assert!(shown.contains("sr-DBG") && shown.contains(&hex::encode([0x11u8; 32])));
+        assert!(shown.contains("REDACTED"), "{shown}");
+        assert!(!shown.contains(&hex::encode([0x33u8; 32])), "{shown}");
+    }
+
+    fn keys_for_tests() -> PairingKeys {
+        let code = PairingCode::parse("7K3Q-9F2M").unwrap();
+        derive_pairing_keys(&code, EPOCH, Argon2Params::TEST_FAST).unwrap()
+    }
+
+    const T0: u64 = 1_700_000_000_000;
+
+    fn blob_for(keys: &PairingKeys, mutate: impl FnOnce(&mut InvitationPayload)) -> Vec<u8> {
+        let mut inv = InvitationPayload::new("sr-EDGE".into(), [1; 32], [2; 32], [3; 32], T0);
+        mutate(&mut inv);
+        encrypt_invitation(keys, &inv).unwrap()
+    }
+
+    #[test]
+    fn invitation_with_empty_plaintext_is_malformed_not_undecryptable() {
+        // 24-byte nonce + 16-byte tag is the shortest blob that can authenticate.
+        let keys = keys_for_tests();
+        let nonce = [7u8; 24];
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(&keys.enc_key));
+        let mut blob = nonce.to_vec();
+        blob.extend(
+            cipher
+                .encrypt(XNonce::from_slice(&nonce), &b""[..])
+                .unwrap(),
+        );
+        assert_eq!(blob.len(), 40);
+        assert_eq!(
+            decrypt_invitation(&keys, &blob, T0, None),
+            Err(PairingError::MalformedInvitation)
+        );
+    }
+
+    #[test]
+    fn invitation_lifetime_bounds_are_exact() {
+        let keys = keys_for_tests();
+        let decrypt = |blob: &[u8]| decrypt_invitation(&keys, blob, T0, None);
+
+        // Zero lifetime and the full TTL are both accepted.
+        assert!(decrypt(&blob_for(&keys, |i| i.expires_at = i.issued_at)).is_ok());
+        assert!(decrypt(&blob_for(&keys, |i| i.expires_at = T0 + PAIRING_TTL_MS)).is_ok());
+        // One millisecond more than the TTL, or expiry before issue, is malformed.
+        assert_eq!(
+            decrypt(&blob_for(&keys, |i| i.expires_at = T0 + PAIRING_TTL_MS + 1)),
+            Err(PairingError::MalformedInvitation)
+        );
+        assert_eq!(
+            decrypt(&blob_for(&keys, |i| i.expires_at = T0 - 1)),
+            Err(PairingError::MalformedInvitation)
+        );
+        // A long lifetime is malformed even when the end is far above the start.
+        assert_eq!(
+            decrypt(&blob_for(&keys, |i| i.expires_at = 3 * T0)),
+            Err(PairingError::MalformedInvitation)
+        );
+        // An empty session id is malformed on its own.
+        assert_eq!(
+            decrypt(&blob_for(&keys, |i| i.session_id.clear())),
+            Err(PairingError::MalformedInvitation)
+        );
+    }
+
+    #[test]
+    fn invitation_time_window_edges_are_exact() {
+        let keys = keys_for_tests();
+        let blob = blob_for(&keys, |_| {});
+        let at = |now: u64| decrypt_invitation(&keys, &blob, now, None);
+
+        // Valid through the last millisecond of the TTL, expired one later.
+        assert!(at(T0 + PAIRING_TTL_MS).is_ok());
+        assert_eq!(at(T0 + PAIRING_TTL_MS + 1), Err(PairingError::Expired));
+        // A clock up to MAX_CLOCK_SKEW_MS behind the issuer is tolerated, more is not.
+        assert!(at(T0 - MAX_CLOCK_SKEW_MS).is_ok());
+        assert_eq!(at(T0 - MAX_CLOCK_SKEW_MS - 1), Err(PairingError::Expired));
+        assert_eq!(at(0), Err(PairingError::Expired));
+    }
+
+    #[test]
+    fn replay_guard_rejects_a_reused_topic_or_session_alone_and_release_reopens() {
+        let (t1, t2) = ([1u8; 32], [2u8; 32]);
+        let mut tracker = UsedInvitationTracker::new();
+        tracker.mark_used(&t1, "sr-A").unwrap();
+        assert_eq!(
+            tracker.mark_used(&t1, "sr-B"),
+            Err(PairingError::AlreadyUsed)
+        );
+        assert_eq!(
+            tracker.mark_used(&t2, "sr-A"),
+            Err(PairingError::AlreadyUsed)
+        );
+        tracker.mark_used(&t2, "sr-C").unwrap();
+
+        tracker.release(&t1, "sr-A");
+        assert!(!tracker.is_topic_used(&t1));
+        assert!(tracker.is_topic_used(&t2));
+        tracker.mark_used(&t1, "sr-A").unwrap();
+    }
+
+    #[test]
+    fn decrypt_marks_the_invitation_used_only_on_success() {
+        let keys = keys_for_tests();
+        let blob = blob_for(&keys, |_| {});
+        let mut tracker = UsedInvitationTracker::new();
+        assert_eq!(
+            decrypt_invitation(&keys, &blob, T0 + PAIRING_TTL_MS + 1, Some(&mut tracker)),
+            Err(PairingError::Expired)
+        );
+        assert!(!tracker.is_topic_used(&keys.topic));
+        decrypt_invitation(&keys, &blob, T0, Some(&mut tracker)).unwrap();
+        assert!(tracker.is_topic_used(&keys.topic));
+    }
+
+    #[test]
+    fn session_proof_is_bound_to_key_role_and_endpoint() {
+        let (key, ep) = ([0x44u8; 32], [0xAAu8; 32]);
+        let proof = compute_session_proof(&key, PeerRole::Helper, &ep);
+        assert_ne!(proof, [0; 32]);
+        assert_ne!(proof, [1; 32]);
+        assert_ne!(proof, compute_session_proof(&key, PeerRole::Sharer, &ep));
+        assert_ne!(
+            proof,
+            compute_session_proof(&key, PeerRole::Helper, &[0xBB; 32])
+        );
+        assert_ne!(
+            proof,
+            compute_session_proof(&[0x45; 32], PeerRole::Helper, &ep)
+        );
+        verify_session_proof(&key, PeerRole::Helper, &ep, &proof).unwrap();
+        for wrong in [[0u8; 32], [1u8; 32]] {
+            assert_eq!(
+                verify_session_proof(&key, PeerRole::Helper, &ep, &wrong),
+                Err(PairingError::SessionProofMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn attempt_limiter_counts_per_topic() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut limiter = AttemptLimiter::new();
+        assert_eq!(limiter.failure_count(&a), 0);
+        for i in 1..MAX_FAILED_ATTEMPTS_PER_TOPIC {
+            assert_eq!(limiter.record_failure(&a), i);
+            assert_eq!(limiter.failure_count(&a), i);
+            limiter.check_allowed(&a).unwrap();
+        }
+        assert_eq!(limiter.failure_count(&b), 0);
+        assert_eq!(limiter.record_failure(&a), MAX_FAILED_ATTEMPTS_PER_TOPIC);
+        assert_eq!(
+            limiter.check_allowed(&a),
+            Err(PairingError::AttemptLimitExceeded)
+        );
+        limiter.check_allowed(&b).unwrap();
+    }
+
+    #[test]
+    fn blobs_shorter_than_nonce_plus_tag_are_rejected_without_panicking() {
+        let keys = keys_for_tests();
+        for len in 0..40 {
+            assert_eq!(
+                decrypt_invitation(&keys, &vec![0u8; len], T0, None),
+                Err(PairingError::DecryptFailed),
+                "len {len}"
+            );
+        }
+    }
 }
