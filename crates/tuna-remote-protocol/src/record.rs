@@ -1,7 +1,7 @@
 //! Session record schema: canonical CBOR events, Ed25519 signatures,
 //! BLAKE3 hash chaining, and strict verification (`docs/protocol-sketch.md` §2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -561,8 +561,8 @@ pub fn compare_peer_logs(
     verify_event_chain(session_id, local)?;
     verify_event_chain(session_id, peer)?;
 
-    let mut local_by_author: HashMap<[u8; 32], Vec<&SessionEvent>> = HashMap::new();
-    let mut peer_by_author: HashMap<[u8; 32], Vec<&SessionEvent>> = HashMap::new();
+    let mut local_by_author: BTreeMap<[u8; 32], Vec<&SessionEvent>> = BTreeMap::new();
+    let mut peer_by_author: BTreeMap<[u8; 32], Vec<&SessionEvent>> = BTreeMap::new();
     for ev in local {
         local_by_author.entry(ev.author).or_default().push(ev);
     }
@@ -570,6 +570,8 @@ pub fn compare_peer_logs(
         peer_by_author.entry(ev.author).or_default().push(ev);
     }
 
+    // A contradiction in any author's log outranks a length difference in another's,
+    // so check every shared prefix before reporting who is behind.
     for (author, l_events) in &local_by_author {
         let p_events = peer_by_author.get(author).map(Vec::as_slice).unwrap_or(&[]);
         let shared = l_events.len().min(p_events.len());
@@ -581,6 +583,10 @@ pub fn compare_peer_logs(
                 });
             }
         }
+    }
+    // BTreeMap iterates authors in key order, so the reported author is deterministic.
+    for (author, l_events) in &local_by_author {
+        let p_events = peer_by_author.get(author).map(Vec::as_slice).unwrap_or(&[]);
         if l_events.len() < p_events.len() {
             return Ok(LogComparison::LocalBehind {
                 author: *author,
@@ -756,6 +762,41 @@ mod tests {
             compare_peer_logs(&sid, &events, &events).unwrap(),
             LogComparison::InSync
         ));
+    }
+
+    /// Author A: local has 2 events, peer has 1 (lengths differ, no conflict).
+    /// Author B: both sides have a seq-0 event, but the events differ.
+    fn two_author_logs(sid: &str) -> (Vec<SessionEvent>, Vec<SessionEvent>) {
+        let ctl = |s: &str| SessionEventPayload::ControlRequested {
+            session_id: s.to_owned(),
+        };
+        let mut a = SessionLogBuilder::new(sid.to_owned(), SessionIdentityKey::from_bytes([1; 32]));
+        let a0 = a.append(1000, ctl(sid)).unwrap();
+        let a1 = a.append(2000, ctl(sid)).unwrap();
+        let b_key = [2u8; 32];
+        let b_event = |ts| {
+            let mut b =
+                SessionLogBuilder::new(sid.to_owned(), SessionIdentityKey::from_bytes(b_key));
+            b.append(ts, ctl(sid)).unwrap()
+        };
+        let local = vec![a0.clone(), a1, b_event(3000)];
+        let peer = vec![a0, b_event(4000)];
+        (local, peer)
+    }
+
+    #[test]
+    fn compare_peer_logs_reports_divergence_of_any_author_regardless_of_order() {
+        let sid = "sr-TWOAUTHORS";
+        let (local, peer) = two_author_logs(sid);
+        for _ in 0..50 {
+            for (l, p) in [(&local, &peer), (&peer, &local)] {
+                let cmp = compare_peer_logs(sid, l, p).unwrap();
+                assert!(
+                    matches!(cmp, LogComparison::Diverged { seq: 0, .. }),
+                    "{cmp:?}"
+                );
+            }
+        }
     }
 
     #[test]
