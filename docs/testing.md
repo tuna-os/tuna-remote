@@ -89,7 +89,7 @@ operator at a time and reruns the tests. A mutant that no test fails on has
 workspace root:
 
 ```sh
-cargo install cargo-mutants --locked
+cargo install cargo-mutants --version 27.1.0 --locked
 cargo mutants -p tuna-remote-protocol --in-place -- --lib -- --skip p2panda_boundary
 ```
 
@@ -98,7 +98,8 @@ and the `argon2_bench` example. The trailing arguments run only the unit tests o
 the four files, without the live networking tests, which keeps a full run to about
 half an hour on two cores. Tests use `Argon2Params::TEST_FAST`. The same command runs
 from the manual `mutation-testing` workflow in the Actions tab, which is not a
-required check.
+required check. Both install `cargo-mutants` 27.1.0, the version the clean run
+was made with. Raise the version in both places together.
 
 The run must report no surviving mutants. A mutant that cannot be killed, because
 it behaves identically to the original, goes into `exclude_re` in
