@@ -401,6 +401,33 @@ mod tests {
     }
 
     #[test]
+    fn divergence_of_any_author_blocks_storing_peer_events() {
+        let sid = "sr-TWOAUTHORS";
+        let ctl = || SessionEventPayload::ControlRequested {
+            session_id: sid.into(),
+        };
+        let author_b = |ts| {
+            let mut b = SessionLogBuilder::new(sid.into(), SessionIdentityKey::from_bytes([2; 32]));
+            b.append(ts, ctl()).unwrap()
+        };
+        let mut a = SessionLogBuilder::new(sid.into(), SessionIdentityKey::from_bytes([1; 32]));
+        let a0 = a.append(1_000, ctl()).unwrap();
+        let a1 = a.append(2_000, ctl()).unwrap();
+        // Author A: peer is ahead (a1 is new to the store). Author B: seq 0 differs.
+        let local = [a0.clone(), author_b(3_000)];
+        let peer = [a0, a1, author_b(4_000)];
+        for _ in 0..50 {
+            let store = LocalAuditStore::open_in_memory().unwrap();
+            for ev in &local {
+                store.append_event(ev).unwrap();
+            }
+            let cmp = store.sync_peer_events(sid, &peer).unwrap();
+            assert!(matches!(cmp, LogComparison::Diverged { .. }), "{cmp:?}");
+            assert_eq!(store.load_verified(sid).unwrap().len(), local.len());
+        }
+    }
+
+    #[test]
     fn a_late_peer_event_does_not_bring_back_a_deleted_log() {
         let sid = "sr-DELETED";
         let store = LocalAuditStore::open_in_memory().unwrap();
