@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -33,7 +33,7 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: tuna-os/.github/.github/workflows/publish-flatpak.yml@daff24a06ffa233d22b1882cc3bf0ecf8ce73b4b # main
+    uses: tuna-os/.github/.github/workflows/publish-flatpak.yml@daff24a06ffa233d22b1882cc3bf0ecf8ce73b4b # main  # zizmor: ignore[ref-version-mismatch] pinned to a reviewed main commit; Renovate bumps the digest
     with:
       app-id: org.tunaos.Remote
       manifest-path: packaging/flatpak/org.tunaos.Remote.yml

@@ -4,7 +4,7 @@ name: Screenshots
 # to the `screenshots` branch (mirroring tuna-os/escape-hatch).
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] only successful non-PR runs of this repository; checks out and runs no code
     workflows: [ci]
     types: [completed]
     branches: [main]
