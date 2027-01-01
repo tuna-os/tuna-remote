@@ -43,6 +43,9 @@ jobs:
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --workspace --all-features --lib
+      # Last, so that a stale file does not hide the results above.
+      - name: Check that the Flatpak crate list matches Cargo.lock
+        run: python3 scripts/test_cargo_sources.py
 
   isolated-pairing:
     name: pairing across isolated networks
