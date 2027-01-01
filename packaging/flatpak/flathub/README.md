@@ -5,7 +5,9 @@ tagged git release (`tag` + `commit`) and uses `../cargo-sources.json`; copy tha
 next to the manifest when submitting. The CI/dev manifest one directory up keeps its
 local `type: dir` source and must not be changed for releases.
 
-On every release, regenerate `cargo-sources.json` before the security review commit, and
+After any change to `Cargo.lock`, including a Renovate update, run
+`scripts/cargo-sources.py` from the repository root and commit the result; CI fails until
+`cargo-sources.json` matches. On every release, do that before the security review commit, and
 bump `tag` and `commit` here once the release is tagged. Any other change to the manifest
 after the review needs a new review.
 
