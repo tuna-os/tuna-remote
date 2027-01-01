@@ -17,13 +17,13 @@ repository = "https://github.com/tuna-os/tuna-remote"
 
 [workspace.dependencies]
 # Core cryptography & encoding
-argon2 = "0.5.3"
+argon2 = "0.6.0"
 blake3 = "1.8.5"
-chacha20poly1305 = "0.10.1"
+chacha20poly1305 = "0.11.0"
 ciborium = "0.2.2"
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 hex = "0.4.3"
-rand = "0.8.5"
+rand = "0.10.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_bytes = "0.11.19"
 subtle = "2.6.1"
