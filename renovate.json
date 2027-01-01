@@ -2,5 +2,27 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>tuna-os/.github"
+  ],
+  "packageRules": [
+    {
+      "description": "Hold rusqlite below 0.44: it needs a newer libsqlite3-sys than sqlx-sqlite 0.9.1 (used by p2panda-store) accepts, and Cargo allows only one libsqlite3-sys, so the lockfile cannot resolve. Lift when sqlx, through p2panda-store, accepts it.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "rusqlite"
+      ],
+      "allowedVersions": "<0.44"
+    },
+    {
+      "description": "Hold the gnome-lab image at Fedora 44: the Containerfile installs the RPM Fusion release package for 44, and the lab clicks the GNOME 50 portal dialog at fixed positions (scripts/gnome-lab/desktop.py). Move all of these together, by hand, once scripts/gnome-lab.sh passes on the newer release.",
+      "matchFileNames": [
+        "scripts/gnome-lab/Containerfile"
+      ],
+      "matchPackageNames": [
+        "registry.fedoraproject.org/fedora"
+      ],
+      "allowedVersions": "<45"
+    }
   ]
 }
