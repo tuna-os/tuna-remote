@@ -23,6 +23,46 @@
         "registry.fedoraproject.org/fedora"
       ],
       "allowedVersions": "<45"
+    },
+    {
+      "description": "Hold ed25519-dalek below 3: p2panda-core 0.8.3 uses ed25519-dalek 2, and 3 needs the rand_core 0.10 generation, so our key generation would have to change. Lift when p2panda moves.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "ed25519-dalek"
+      ],
+      "allowedVersions": "<3"
+    },
+    {
+      "description": "Hold rand below 0.9: from 0.9, OsRng no longer implements RngCore, so our calls do not compile, and 0.10 removes the OsRng and RngCore imports we use. Move together with ed25519-dalek 3.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "rand"
+      ],
+      "allowedVersions": "<0.9"
+    },
+    {
+      "description": "Hold chacha20poly1305 below 0.11: it belongs to the same RustCrypto generation move as ed25519-dalek 3, and it deprecates calls in pairing.rs, which fails clippy with -D warnings. Move together with that generation.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "chacha20poly1305"
+      ],
+      "allowedVersions": "<0.11"
+    },
+    {
+      "description": "Hold argon2 below 0.6: it derives the pairing keys, so it moves with the same RustCrypto generation as ed25519-dalek 3, after a check that the old and new versions derive identical keys. It builds cleanly, so CI alone would not catch a difference.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "argon2"
+      ],
+      "allowedVersions": "<0.6"
     }
   ]
 }
