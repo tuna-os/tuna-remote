@@ -33,6 +33,7 @@ class CargoSources(unittest.TestCase):
         return subprocess.run(
             [sys.executable, SCRIPT, *args, self.lock, self.out],
             capture_output=True,
+            check=False,
             text=True,
         )
 

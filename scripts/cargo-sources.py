@@ -30,7 +30,9 @@ def sources(lock):
             continue
         name, version = package["name"], package["version"]
         if package["source"] != REGISTRY:
-            sys.exit(f"{name} {version}: only crates.io is supported, not {package['source']}")
+            sys.exit(
+                f"{name} {version}: only crates.io is supported, not {package['source']}"
+            )
         checksum = package["checksum"]
         dest = f"cargo/vendor/{name}-{version}"
         entries.append(
@@ -51,7 +53,12 @@ def sources(lock):
             }
         )
     entries.append(
-        {"type": "inline", "contents": CONFIG, "dest": ".cargo", "dest-filename": "config.toml"}
+        {
+            "type": "inline",
+            "contents": CONFIG,
+            "dest": ".cargo",
+            "dest-filename": "config.toml",
+        }
     )
     return json.dumps(entries, indent=2) + "\n"
 
@@ -61,7 +68,10 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("lock", nargs="?", type=Path, default=ROOT / "Cargo.lock")
     parser.add_argument(
-        "out", nargs="?", type=Path, default=ROOT / "packaging/flatpak/cargo-sources.json"
+        "out",
+        nargs="?",
+        type=Path,
+        default=ROOT / "packaging/flatpak/cargo-sources.json",
     )
     args = parser.parse_args()
 
