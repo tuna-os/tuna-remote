@@ -200,7 +200,15 @@ pub fn decode_video_frame(bytes: &[u8]) -> Result<VideoFramePacket, WireError> {
             max: MAX_VIDEO_FRAME_BYTES + 1024,
         });
     }
-    ciborium::de::from_reader(bytes).map_err(|e| WireError::Codec(e.to_string()))
+    let pkt: VideoFramePacket =
+        ciborium::de::from_reader(bytes).map_err(|e| WireError::Codec(e.to_string()))?;
+    if pkt.h264_au.len() > MAX_VIDEO_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge {
+            len: pkt.h264_au.len(),
+            max: MAX_VIDEO_FRAME_BYTES,
+        });
+    }
+    Ok(pkt)
 }
 
 #[cfg(test)]
@@ -416,6 +424,29 @@ mod tests {
             Err(WireError::FrameTooLarge {
                 len: limit + 1,
                 max: limit
+            })
+        );
+    }
+
+    #[test]
+    fn video_decoder_rejects_oversized_access_unit() {
+        let pkt = VideoFramePacket {
+            seq: 1,
+            pts_us: 2,
+            width: 3,
+            height: 4,
+            keyframe: false,
+            h264_au: vec![0xAB; MAX_VIDEO_FRAME_BYTES + 1],
+        };
+        // Serialize directly: the encoder would refuse to build this packet.
+        let mut encoded = Vec::new();
+        ciborium::ser::into_writer(&pkt, &mut encoded).unwrap();
+        assert!(encoded.len() <= MAX_VIDEO_FRAME_BYTES + 1024);
+        assert_eq!(
+            decode_video_frame(&encoded),
+            Err(WireError::FrameTooLarge {
+                len: MAX_VIDEO_FRAME_BYTES + 1,
+                max: MAX_VIDEO_FRAME_BYTES
             })
         );
     }
