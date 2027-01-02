@@ -70,13 +70,15 @@ code merges, not after.
 `wire_frames` feeds arbitrary bytes to two decoders of untrusted peer CBOR,
 `decode_control_frame` and `decode_video_frame`. `handshake_proof` feeds them to
 `decode_handshake_frame`, which reads what a peer sends before it has proven that
-it knows the session key. Both need nightly Rust and `cargo-fuzz`
+it knows the session key. `bootstrap_list` feeds arbitrary UTF-8-lossy input to
+the parser for configured bootstrap peers. All need nightly Rust and `cargo-fuzz`
 (`cargo install cargo-fuzz --locked`). CI does not run them. From
 `crates/tuna-remote-protocol`:
 
 ```sh
 cargo +nightly fuzz run wire_frames -- -runs=10000
 cargo +nightly fuzz run handshake_proof -- -runs=10000
+cargo +nightly fuzz run bootstrap_list -- -runs=10000
 ```
 
 ## Mutation testing
