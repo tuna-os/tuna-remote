@@ -1,4 +1,9 @@
 target
-corpus
+/corpus/*
+!/corpus/bootstrap_list/
+/corpus/bootstrap_list/*
+!/corpus/bootstrap_list/valid_socket
+!/corpus/bootstrap_list/valid_relay
+!/corpus/bootstrap_list/invalid_entries
 artifacts
 coverage
