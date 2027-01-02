@@ -61,7 +61,7 @@ impl LocalAuditStore {
     pub fn open_path(path: &Path) -> Result<Self, AuditError> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            std::fs::create_dir_all(parent)?;
         }
         // SQLite gives its journal files the permissions of the database.
         let file = std::fs::OpenOptions::new()
@@ -595,6 +595,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn opening_the_store_returns_error_when_parent_is_not_a_directory() {
+        let t = TempStore::new("invalid-parent");
+        let parent = t.0.join("not-a-directory");
+        std::fs::write(&parent, b"").unwrap();
+
+        let err = match LocalAuditStore::open_path(&parent.join("audit.db")) {
+            Err(AuditError::File(err)) => err,
+            Err(err) => panic!("unexpected error: {err}"),
+            Ok(_) => panic!("opening the store unexpectedly succeeded"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     }
 
     #[test]
